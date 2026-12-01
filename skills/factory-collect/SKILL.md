@@ -9,7 +9,7 @@ People file issues on GitHub by hand, with a milestone for the version they targ
 
 Two labels tell the issues apart:
 
-- `factory` is on every issue and pull request factory makes. An issue without it was made by a person.
+- `factory` is on every issue and pull request factory makes. An issue without the label or the issue marker was made by a person.
 - `collected` is on a person-made issue that already went into a plan, so it isn't collected twice.
 
 The person names the milestone by its title, for example `v0.3.0`. Below, that is `<version>`.

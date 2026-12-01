@@ -39,7 +39,7 @@ Three independent pieces of work, built in this order on the branch `feat/fold-u
 
 ### The `factory` label
 
-Every issue and pull request factory makes carries the label `factory`. Anything without it was made by a person.
+Every issue and pull request factory makes carries the label `factory`. Anything without the label or the issue marker was made by a person. Older factory issues, and issues from runs where labelling failed, have the marker but no label.
 
 Where it's added:
 
