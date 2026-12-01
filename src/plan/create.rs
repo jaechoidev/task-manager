@@ -333,7 +333,8 @@ pub fn create(
     }
 
     // Pass 3: person-made issues. Only now does every selected plan have its
-    // issues, so a failed create above leaves them open.
+    // issues, so a failed create above leaves them open. An entry in a plan
+    // that wasn't selected and has no issue yet leaves them open too.
     let closed = if dry_run {
         Vec::new()
     } else {
@@ -343,8 +344,10 @@ pub fn create(
     Ok(Outcome { dry_run, warnings, plans, closed })
 }
 
-/// Closes each open person-made issue named in `from:` once every entry that
-/// names it has an issue, after commenting which issues it became.
+/// Closes each open person-made issue named in `from:` by a selected plan,
+/// once every entry that names it has an issue, after commenting which issues
+/// it became. Entries count from every plan in the set, so a plan that wasn't
+/// selected and has no issues yet keeps the issue open.
 fn close_collected(
     set: &PlanSet,
     report: &Report,
@@ -354,10 +357,9 @@ fn close_collected(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Closed>> {
     // Each number with every entry that names it, as plan ID and the issue
-    // the entry became.
+    // the entry became, in plan order.
     let mut named: BTreeMap<u64, Vec<(&str, Option<u64>)>> = BTreeMap::new();
-    for &pi in selected {
-        let plan = &report.plans[pi];
+    for (pi, plan) in report.plans.iter().enumerate() {
         for key in plan.batches.iter().flatten() {
             let spec = spec_for(&set.plans[pi].file.issues, key)?;
             let made = known.get(&(plan.id.clone(), Some(key.clone()))).map(|i| i.number);
@@ -366,9 +368,17 @@ fn close_collected(
             }
         }
     }
+    // Only the numbers this run's plans name are looked at.
+    let wanted: HashSet<u64> = selected
+        .iter()
+        .flat_map(|&pi| set.plans[pi].file.issues.iter().flat_map(|spec| spec.from.iter().copied()))
+        .collect();
 
     let mut closed = Vec::new();
     for (number, entries) in named {
+        if !wanted.contains(&number) {
+            continue;
+        }
         let Some(entries) = entries.into_iter().map(|(id, made)| made.map(|n| (id, n))).collect::<Option<Vec<_>>>()
         else {
             continue;
@@ -1269,6 +1279,59 @@ issues:
         // a-v1 is #13 and #14, b-v1 is #15 and #16.
         assert_eq!(*fake.comments.borrow(), vec![(12, "Planned in `a-v1` as #14, and in `b-v1` as #16.".to_string())]);
         assert_eq!(outcome.closed, vec![Closed { number: 12, plan: "a-v1, b-v1".into(), into: vec![14, 16] }]);
+    }
+
+    #[test]
+    fn an_issue_also_named_by_an_unselected_plan_without_issues_stays_open() {
+        let a = r#"
+plan: a-v1
+title: A
+issues:
+  - {key: a, title: A, scope: [a/], accept: [x], from: [12]}
+"#;
+        let b = r#"
+plan: b-v1
+title: B
+issues:
+  - {key: b, title: B, scope: [b/], accept: [x], from: [12]}
+"#;
+        let (set, report) = load(&[("a-v1", a), ("b-v1", b)]);
+        let fake = Fake { issues: RefCell::new(vec![person_made(12)]), ..Fake::default() };
+
+        // Only b-v1 changed. a-v1 also names #12 but has no issues yet.
+        let outcome = create(&set, &report, &[1], &fake, false).unwrap();
+        assert_eq!(outcome.plans[0].issues[0].number, Some(14));
+        assert!(fake.comments.borrow().is_empty());
+        assert!(fake.closes.borrow().is_empty());
+        assert!(is_open(&fake, 12));
+        assert!(outcome.closed.is_empty());
+
+        // Once a-v1 has its issues too, #12 closes and names both plans.
+        let outcome = create(&set, &report, &[0], &fake, false).unwrap();
+        assert_eq!(*fake.comments.borrow(), vec![(12, "Planned in `a-v1` as #16, and in `b-v1` as #14.".to_string())]);
+        assert_eq!(outcome.closed, vec![Closed { number: 12, plan: "a-v1, b-v1".into(), into: vec![16, 14] }]);
+        assert!(!is_open(&fake, 12));
+    }
+
+    #[test]
+    fn a_run_only_closes_numbers_its_own_plans_name() {
+        let other = r#"
+plan: other-v1
+title: Other
+issues:
+  - {key: other, title: Other, scope: [Sources/Other/], accept: [x]}
+"#;
+        let (set, report) = load(&[("collect-v1", COLLECTED), ("other-v1", other)]);
+        let fake = Fake { issues: RefCell::new(vec![person_made(12)]), ..Fake::default() };
+        create(&set, &report, &[0], &fake, false).unwrap();
+        // A person reopens #12, then an unrelated plan merges.
+        fake.issues.borrow_mut()[0].open = true;
+        let outcome = create(&set, &report, &[1], &fake, false).unwrap();
+
+        assert_eq!(fake.comments.borrow().len(), 1);
+        assert_eq!(*fake.closes.borrow(), vec![12]);
+        assert!(is_open(&fake, 12));
+        assert!(outcome.closed.is_empty());
     }
 
     #[test]
