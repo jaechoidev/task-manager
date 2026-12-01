@@ -51,6 +51,8 @@ Write `plans/<plan-id>.yaml`, then check it. Fix every error before going on:
 factory plan validate plans/
 ```
 
+An "unknown field" error on `milestone` or `from` means the `factory` here is older than this skill. Stop, say so to the person, and never remove those fields.
+
 Check that the `factory` label exists:
 
 ```bash
