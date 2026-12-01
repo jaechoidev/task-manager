@@ -13,27 +13,29 @@ Run this on the Mac Studio in a session started in `~/code/task-manager`. Restar
 curl -s http://127.0.0.1:7878/v1/schedule
 ```
 
-Reinstalling stops both agents. An issue at work is cut off and picks up at the step it was on the next time it runs. The scheduler starts the next issue labelled `today` as soon as one finishes, so a queue doesn't empty by itself. If anything runs, say which issues, and how many wait in each project:
+Reinstalling stops both agents. An issue at work is cut off and picks up at the step it was on the next time it runs. The scheduler starts the next labelled issue as soon as one finishes, so a queue doesn't empty by itself. See what each project runs and what waits:
 
 ```bash
-gh issue list -R <owner>/<name> --label today --state open --json number,title,labels
+curl -s http://127.0.0.1:7878/v1/schedule | jq '.schedulers[].projects[] | {repo: .repo, label: .label, running: [.running[].number], waiting: [.waiting[].number], parked: [.parked[].number]}'
 ```
 
-Then let the person choose:
+`label` is the label that project's issues need in order to run, `today` unless the project set another. If anything runs, say which issues, and how many wait. Then let the person choose:
 
-- **Wait** until nothing is labelled `today`.
+- **Wait** until the schedule shows nothing running, waiting or parked.
 - **Go ahead** now. The running issues are cut off and resume later.
-- **Hold the queue.** Take `today` off every waiting issue, leaving the ones labelled `in-progress`, and write down which:
+- **Hold the queue.** Before touching a label, write every waiting issue to `~/.factory/held-issues.txt`, one `<owner>/<name> <number> <label>` line each. Then take each one's label off:
 
   ```bash
-  gh issue edit <number> -R <owner>/<name> --remove-label today
+  gh issue edit <number> -R <owner>/<name> --remove-label <label>
   ```
 
-  When the running issues finish, go on with step 2. After step 3's `factory service status` passes, put `today` back on exactly the issues written down:
+  When nothing runs, go on with step 2. Put every label in the file back, then delete the file:
 
   ```bash
-  gh issue edit <number> -R <owner>/<name> --add-label today
+  gh issue edit <number> -R <owner>/<name> --add-label <label>
   ```
+
+  Do it after step 3's `factory service status` passes, and on every way out of this skill once a label is off: a failed pull or build, a "no" to the restart, a failed `status`, or stopping early. A file left from an earlier run means its labels are still off: put them back first.
 
 Changing the labels needs the person's word, like the restart.
 

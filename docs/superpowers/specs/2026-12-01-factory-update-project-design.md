@@ -56,17 +56,18 @@ Projects can be several, so the skill takes any of them.
 
 1. Build the latest factory: `git -C ~/code/task-manager pull --ff-only`, then `cargo install --path ~/code/task-manager`.
 2. `factory repo preflight <repo>`, and report what fails or warns.
-3. `factory repo init <repo>` with the project's current collaborators (read from GitHub) and the secret it checks. It adds missing labels and converges settings.
-4. The file sync, in a temporary git worktree from the project's default branch, on a branch `chore/template-sync-<sha7>`. One commit and one pull request into the default branch, both titled `chore(template): sync from <template>@<sha7>`. The body lists each file and how it was handled. With nothing to carry, no pull request.
-5. `factory skills check <repo>`, reported only.
+3. `factory skills check <repo>`. `repo init` ends by writing the factory skills, so when they differ (the engine hasn't been updated yet) step 4 is skipped and the report says so.
+4. `factory repo init <repo>` with the collaborators who have write access now (it sets each one it is given to write). It adds missing labels and converges settings.
+5. The file sync, in a temporary git worktree from the project's default branch, on a branch `chore/template-sync-<sha7>`. One commit and one pull request into the default branch, both titled `chore(template): sync from <template>@<sha7>`. The body lists each file and how it was handled. With nothing to carry, no pull request.
 6. `factory repo preflight <repo>` again. Report per project: settings changed, the pull request, conflicts, skills drift.
 
 ## Rollout order this time
 
 1. Build this skill, update app-template's `plans/README.md` for `milestone:` and `from:` (a pull request into app-template `main`), and add a "hold the queue" option to `factory-update-engine` step 1: take `today` off the waiting issues, put it back after the restart.
 2. Push task-manager `main`, on Jae's word.
-3. Run this skill for every project. Its sync pull requests stay open.
+3. Run this skill for every project. It opens the sync pull requests, which stay open, and skips `repo init` because the skills still differ.
 4. NEO-TaskManager runs `factory-update-engine` on the Studio at a cut point Jae picks, which also updates every project's factory skills.
+4b. Run this skill again for every project. The skills now match, so `repo init` adds the labels and converges settings. The open sync pull requests are found and reported, not opened twice.
 5. Merge the sync pull requests, on Jae's word. Waiting until after step 4 keeps the `milestone:` docs away from projects until the engine can read them.
 6. Tell PROJ-myfavoritething to pull `dev` and start a fresh session, so it loads the new skills.
 7. Plans may use `milestone:` and `from:`.

@@ -28,10 +28,14 @@ Say the list, then go on.
 ## 2. Build the latest factory
 
 ```bash
+git -C ~/code/task-manager fetch origin
+```
+
+```bash
 git -C ~/code/task-manager status -sb
 ```
 
-Stop if `main` is ahead of or behind `origin/main`: the projects' workflows build from `origin/main`, and this build must match it. Then:
+Stop unless it is on `main`, with no changes, and neither ahead of nor behind `origin/main`: the projects' workflows build from `origin/main`, and this build must match it. Then:
 
 ```bash
 cargo install --path ~/code/task-manager
@@ -47,21 +51,32 @@ factory repo preflight <owner>/<name>
 
 Note each Fail and Warn.
 
-## 4. Converge settings and labels
-
-`repo init` is safe to rerun on an existing repository. It adds collaborators and never removes one, and it creates missing labels. Pass the current collaborators so the preflight checks their access:
+## 4. Check the factory skills first
 
 ```bash
-gh api repos/<owner>/<name>/collaborators --jq '.[] | select(.login != "<owner>") | .login'
+factory skills check <owner>/<name>
+```
+
+`repo init` ends by writing this build's factory skills to the project's default branch. They belong there only once the engine that runs the project is this version, and `factory-update-engine` writes them as its last step. So:
+
+- They match: go on with step 5.
+- They differ: the engine hasn't been updated for this project yet. Skip `repo init`: say that its settings and labels wait for the engine update, and go on with step 6. Run this skill again after `factory-update-engine`. Never update the skills here.
+
+## 5. Converge settings and labels
+
+`repo init` is safe to rerun on an existing repository. It creates missing labels and never removes a collaborator, but it sets each `--collaborator` it is given to write access. Pass only the collaborators who have write access now, so the preflight checks them:
+
+```bash
+gh api --paginate repos/<owner>/<name>/collaborators --jq '.[] | select(.login != "<owner>" and .role_name == "write") | .login'
 ```
 
 ```bash
 factory repo init <owner>/<name> --collaborator <login>
 ```
 
-Repeat `--collaborator` for each login.
+Repeat `--collaborator` for each login. Name any other collaborator (admin, maintain, triage, read) in the report, and leave them as they are.
 
-## 5. Sync the template's files
+## 6. Sync the template's files
 
 The template is the one GitHub recorded when the project was made:
 
@@ -69,7 +84,7 @@ The template is the one GitHub recorded when the project was made:
 gh api repos/<owner>/<name> --jq .template_repository.full_name
 ```
 
-With none, skip to step 6 and say so. Otherwise clone both into a new scratch folder:
+With none, skip to step 7 and say so. Otherwise clone both into a new scratch folder:
 
 ```bash
 gh repo clone <template> <scratch>/template -- --quiet
@@ -79,13 +94,13 @@ gh repo clone <template> <scratch>/template -- --quiet
 gh repo clone <owner>/<name> <scratch>/project -- --quiet
 ```
 
-**Base:** the template commit the project last took. Look for the newest sync commit in the project:
+**Base:** the template commit the project last took. Look for the newest sync line in the project's history:
 
 ```bash
-git -C <scratch>/project log -1 --format=%s --grep '^chore(template): sync from <template>@'
+git -C <scratch>/project log -1 --format=%B --grep '^chore(template): sync from <template>@' | grep -m1 -o '^chore(template): sync from <template>@[0-9a-f]*'
 ```
 
-Its subject reads `chore(template): sync from <template>@<sha7>`, sometimes with ` (#N)` after it from a squash merge. The base is that `<sha7>`. With no sync commit, the base is the last template commit before the project was made:
+It prints `chore(template): sync from <template>@<sha7>` whether the sync pull request was squashed, merged with a merge commit or rebased. The base is that `<sha7>`. With nothing printed, the base is the last template commit before the project was made:
 
 ```bash
 gh api repos/<owner>/<name> --jq .created_at
@@ -95,9 +110,16 @@ gh api repos/<owner>/<name> --jq .created_at
 git -C <scratch>/template log --first-parent -1 --format=%H --before=<created_at>
 ```
 
-**Head:** `git -C <scratch>/template rev-parse HEAD`, and `<sha7>` is its first seven characters. When the base is the head, there is nothing to carry: skip to step 6.
+**Head:** `git -C <scratch>/template rev-parse HEAD`, and `<sha7>` is its first seven characters. When the base is the head, there is nothing to carry: skip to step 7.
 
-When `gh pr list -R <owner>/<name> --head chore/template-sync-<sha7> --state open` lists a pull request, this sync is already open. Report it and skip to step 6.
+**An earlier sync still open.** List the project's open sync pull requests, for any head:
+
+```bash
+gh pr list -R <owner>/<name> --state open --json number,headRefName,url --jq '.[] | select(.headRefName | startswith("chore/template-sync-")) | .url'
+```
+
+- One for this `<sha7>`: this sync is already open. Report it and skip to step 7.
+- One for another head: report it and stop for this project. The person merges or closes it first, because the next sync starts from what merged.
 
 **Files:** every path the template changed:
 
@@ -105,7 +127,7 @@ When `gh pr list -R <owner>/<name> --head chore/template-sync-<sha7> --state ope
 git -C <scratch>/template diff --name-status --no-renames <base> HEAD
 ```
 
-Skip `README.md`: it is the project's own. Files the template didn't change are never touched, even when they differ. For each other path:
+Skip the root `README.md`: it is the project's own. `plans/README.md` is synced like any other file. Files the template didn't change are never touched, even when they differ. For each other path:
 
 | Template change | Project has the file | Action |
 |---|---|---|
@@ -140,7 +162,13 @@ A clean merge can still be wrong. When the project already made the template's c
 
 Write down each conflict and how it was settled.
 
-**Pull request.** With nothing changed after the merges, there is nothing to carry: skip to step 6. Otherwise:
+**Pull request.** With nothing changed after the merges, there is nothing to carry: skip to step 7. Otherwise check that no branch is left from an earlier run:
+
+```bash
+git -C <scratch>/project ls-remote --heads origin chore/template-sync-<sha7>
+```
+
+When it prints a line, that branch has no open pull request. Report it and stop for this project: never push over it. Otherwise:
 
 ```bash
 git -C <scratch>/project switch -c chore/template-sync-<sha7>
@@ -166,14 +194,6 @@ gh pr create -R <owner>/<name> --base <default-branch> --head chore/template-syn
 
 The body lists, in order: the template commits carried (`git -C <scratch>/template log --oneline <base>..HEAD`), each file and what was done to it, each conflict and how it was settled, and each file left out. Don't merge it: it waits for the person's word. Delete the scratch folder after.
 
-## 6. Factory skills
-
-```bash
-factory skills check <owner>/<name>
-```
-
-Report what differs. Don't update them here.
-
 ## 7. Check again
 
 ```bash
@@ -182,7 +202,7 @@ factory repo preflight <owner>/<name>
 
 ## Report
 
-Per project: the settings and labels `repo init` changed, the pull request (or "nothing to carry"), each conflict and how it was settled, the files left out, the skills that differ, and the final preflight.
+Per project: the skills check and whether `repo init` ran, the settings and labels it changed, the collaborators left alone, the pull request (or "nothing to carry", or the earlier one that stopped it), each conflict and how it was settled, the files left out, and the final preflight.
 
 ## Common mistakes
 
@@ -192,4 +212,6 @@ Per project: the settings and labels `repo init` changed, the pull request (or "
 | Syncing every file that differs | Project edits the template never touched get reverted | Only paths the template changed since the base |
 | Re-adding a file the project deleted | Removed flows or docs come back | Leave it out and name it |
 | Running `factory skills update` here | An older engine meets plan fields it can't read | Report only. `factory-update-engine` updates them |
+| Running `repo init` while the skills differ | It writes the new skills before the engine can read their plans | Check the skills first (step 4) |
+| Passing every collaborator to `repo init` | Admins lose admin, readers gain write | Pass only those with write access |
 | Merging the pull request | The person loses the review | Leave it open |
