@@ -26,7 +26,19 @@ final class AppModel: ObservableObject {
     /// What the last retry or drop did.
     @Published var notice: String?
     /// Only this repository's issues are listed. Nil lists every project's.
-    @Published var project: String?
+    /// Another project clears the usage, so the old project's numbers never
+    /// show under the new title. The hours wait for the engine again, unless
+    /// it is known to have none.
+    @Published var project: String? {
+        didSet {
+            guard project != oldValue else { return }
+            usage = []
+            if usageHours != nil {
+                usageHours = nil
+                usageHoursAnswered = false
+            }
+        }
+    }
 
     @AppStorage("address") var address = "http://127.0.0.1:7878"
     @AppStorage("token") var token = ""
@@ -111,7 +123,8 @@ final class AppModel: ObservableObject {
                 self.detail = nil
                 self.log = nil
             }
-            // A project picked while this was asked gets its own answer.
+            // An answer for a project no longer picked is dropped. Picking
+            // another project starts a refresh that asks for it.
             let asked = project
             let usage: [UsageRow] = (try? await client.get(usagePath("usage", project: asked))) ?? []
             if project == asked { self.usage = usage }

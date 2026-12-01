@@ -366,16 +366,16 @@ final class ModelTests: XCTestCase {
         let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
         XCTAssertEqual(usageCSV(hours, calendar: utc, range: .week, now: now), """
             day,project,vendor,calls,tokens_in,tokens_cached,tokens_out,estimated_cost_usd
-            2026-11-30,o/a,claude,1,100,0,10,0.50
-            2026-11-30,o/a,glm,1,7,0,1,0.00
-            2026-11-30,o/b,claude,2,250,30,25,0.31
+            2026-11-30,o/a,claude,1,100,0,10,0.5000
+            2026-11-30,o/a,glm,1,7,0,1,0.0040
+            2026-11-30,o/b,claude,2,250,30,25,0.3100
 
             """)
         // Days are on the viewer's clock, as in the chart: 07:00 UTC on
         // December 1 is still November 30 in Los Angeles.
         let local = calendar("America/Los_Angeles")
         let lines = usageCSV([hour("2026-12-01T07")], calendar: local, range: .all, now: now).split(separator: "\n")
-        XCTAssertEqual(lines.last, "2026-11-30,o/r,claude,1,100,0,10,1.00")
+        XCTAssertEqual(lines.last, "2026-11-30,o/r,claude,1,100,0,10,1.0000")
         // No calls give the header alone.
         XCTAssertEqual(usageCSV([], calendar: utc, range: .all, now: now), "day,project,vendor,calls,tokens_in,tokens_cached,tokens_out,estimated_cost_usd\n")
     }
@@ -386,8 +386,21 @@ final class ModelTests: XCTestCase {
         let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 1))!
         let lines = usageCSV(hours, calendar: utc, range: .all, now: now).split(separator: "\n")
         // A quote inside a quoted field is doubled.
-        XCTAssertEqual(lines[1], #"2026-11-30,"o/""q""",claude,1,100,0,10,1.00"#)
-        XCTAssertEqual(lines[2], #"2026-11-30,"o/a,b",claude,1,100,0,10,1.00"#)
+        XCTAssertEqual(lines[1], #"2026-11-30,"o/""q""",claude,1,100,0,10,1.0000"#)
+        XCTAssertEqual(lines[2], #"2026-11-30,"o/a,b",claude,1,100,0,10,1.0000"#)
+    }
+
+    func testCSVDaysAreISODatesWhateverTheCalendar() {
+        // A Mac set to the Buddhist or Japanese calendar counts years its own
+        // way. The CSV still says 2026, on that calendar's clock.
+        let now = calendar("UTC").date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+        for identifier in [Calendar.Identifier.buddhist, .japanese] {
+            var local = Calendar(identifier: identifier)
+            local.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+            let lines = usageCSV([hour("2026-12-01T07")], calendar: local, range: .all, now: now).split(separator: "\n")
+            XCTAssertEqual(lines.last, "2026-11-30,o/r,claude,1,100,0,10,1.0000", "\(identifier)")
+            XCTAssertEqual(usageCSVFileName(project: nil, calendar: local, now: now), "factory-usage-all-2026-12-01.csv", "\(identifier)")
+        }
     }
 
     func testCSVFileNameSaysTheProjectAndTheDay() {
@@ -397,6 +410,31 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(usageCSVFileName(project: nil, calendar: local, now: now), "factory-usage-all-2026-12-01.csv")
         // A file name cannot hold the slash in owner/name.
         XCTAssertEqual(usageCSVFileName(project: "o/r", calendar: local, now: now), "factory-usage-o-r-2026-12-01.csv")
+    }
+
+    @MainActor
+    func testPickingAnotherProjectForgetsTheOldOnesUsage() throws {
+        let model = AppModel()
+        let rows = try JSONDecoder.api.decode([UsageRow].self, from: Data(#"[{"vendor":"claude","calls":1,"seconds":1.0,"rate_limited":0}]"#.utf8))
+        model.usage = rows
+        model.usageHours = [hour("2026-11-30T14")]
+        model.usageHoursAnswered = true
+        model.project = "o/a"
+        // Nothing of the old project shows under the new title, and the
+        // hours wait for the engine instead of saying it is too old.
+        XCTAssertTrue(model.usage.isEmpty)
+        XCTAssertNil(model.usageHours)
+        XCTAssertFalse(model.usageHoursAnswered)
+        // Picking the project already shown keeps what is there.
+        model.usage = rows
+        model.project = "o/a"
+        XCTAssertEqual(model.usage.count, 1)
+        // An engine without the hours stays known as one.
+        model.usageHoursAnswered = true
+        model.project = nil
+        XCTAssertTrue(model.usage.isEmpty)
+        XCTAssertNil(model.usageHours)
+        XCTAssertTrue(model.usageHoursAnswered)
     }
 
     func testProvidersDecodeAndATiersLineSaysWhetherTheEngineMayUseIt() throws {

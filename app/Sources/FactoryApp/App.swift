@@ -68,10 +68,16 @@ struct RootView: View {
                 Button { sidebarShown.toggle() } label: { Image(systemName: "sidebar.left") }
                     .help("Show or hide the sidebar")
                 Menu(model.project ?? "All projects") {
-                    Button("All projects") { model.project = nil }
+                    Button("All projects") {
+                        model.project = nil
+                        Task { await model.refresh() }
+                    }
                     Divider()
                     ForEach(model.projects, id: \.self) { repo in
-                        Button(repo) { model.project = repo }
+                        Button(repo) {
+                            model.project = repo
+                            Task { await model.refresh() }
+                        }
                     }
                 }
                 .help("Which project's issues, schedule and workflow are shown")

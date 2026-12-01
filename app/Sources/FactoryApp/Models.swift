@@ -428,7 +428,8 @@ private func localDay(_ hour: UsageHour, calendar: Calendar, from first: Date?) 
 
 /// The hours in the range as a CSV file: one row per local day, project and
 /// vendor, sorted that way. Days are counted as the chart counts them.
-/// Costs are the estimates in US dollars, with cents.
+/// Costs are the estimates in US dollars, to four decimals, so a small one
+/// does not show as 0.00.
 func usageCSV(_ hours: [UsageHour], calendar: Calendar, range: UsageRange, now: Date) -> String {
     struct Key: Hashable { var day: Date; var repo: String; var vendor: String }
     struct Sum { var calls = 0, tokensIn = 0, tokensCached = 0, tokensOut = 0, costUsd = 0.0 }
@@ -449,7 +450,7 @@ func usageCSV(_ hours: [UsageHour], calendar: Calendar, range: UsageRange, now: 
     for (key, sum) in sums.sorted(by: { ($0.key.day, $0.key.repo, $0.key.vendor) < ($1.key.day, $1.key.repo, $1.key.vendor) }) {
         let fields = [
             dayName(key.day, calendar: calendar), key.repo, key.vendor, "\(sum.calls)",
-            "\(sum.tokensIn)", "\(sum.tokensCached)", "\(sum.tokensOut)", String(format: "%.2f", sum.costUsd),
+            "\(sum.tokensIn)", "\(sum.tokensCached)", "\(sum.tokensOut)", String(format: "%.4f", sum.costUsd),
         ]
         lines.append(fields.map(csvField).joined(separator: ","))
     }
@@ -464,9 +465,13 @@ func usageCSVFileName(project: String?, calendar: Calendar, now: Date) -> String
     return "factory-usage-\(who)-\(dayName(now, calendar: calendar)).csv"
 }
 
-/// A day on the calendar's clock, such as `2026-11-30`.
+/// A day on the calendar's clock as an ISO date, such as `2026-11-30`. The
+/// date is Gregorian whatever the calendar, so a Mac set to the Buddhist or
+/// Japanese calendar still writes 2026.
 private func dayName(_ date: Date, calendar: Calendar) -> String {
-    let parts = calendar.dateComponents([.year, .month, .day], from: date)
+    var gregorian = Calendar(identifier: .gregorian)
+    gregorian.timeZone = calendar.timeZone
+    let parts = gregorian.dateComponents([.year, .month, .day], from: date)
     return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
 }
 
