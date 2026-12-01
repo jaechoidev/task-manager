@@ -388,6 +388,8 @@ echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"s
 const VERIFY: &str = r#"#!/bin/sh
 # Passes only when the developer's file carries the marker. In red mode it
 # reports that the named flows fail, as they do before development.
+# Each call leaves its arguments as one line of verify.args.
+echo "$*" >> "$STUB_DIR/verify.args"
 if [ "$1" = "--red" ]; then echo "red: $*"; exit 0; fi
 if [ -f "$STUB_DIR/issues.json" ]; then
   # Several issues share this "simulator". Leave a trace of who used it when.
@@ -934,6 +936,26 @@ fn a_developer_that_writes_null_as_text_asks_for_no_flow_change() {
     assert_eq!(trial.stub("claude.roles"), "acceptance\nreview");
     assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 1"]);
     assert!(!text.contains("Flow change requested"), "{text}");
+}
+
+#[test]
+fn a_scoped_round_runs_only_the_issues_flows() {
+    let workflow = WORKFLOW_WITH_ACCEPTANCE.replace("module: check/verify }", "module: check/verify-flows }");
+    assert!(workflow.contains("check/verify-flows"), "{workflow}");
+    let trial = Trial::build("scoped", &workflow, ISSUE_WITH_FLOW);
+    let (output, text) = trial.factory(&["--no-pr"], &[("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve")]);
+    assert!(output.status.success(), "{text}");
+    let args = trial.stub("verify.args");
+    assert!(args.lines().any(|line| line == "--only .maestro/a.yaml"), "{args}");
+}
+
+#[test]
+fn a_round_for_an_issue_without_flows_runs_no_flow() {
+    let workflow = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n  - verify:  { module: check/verify-flows }\n  - review:  { module: agent/review, vendor: claude }\non_fail:\n  verify: develop\n  review: develop\n";
+    let trial = Trial::build("no-flows", workflow, ISSUE_BODY);
+    let (output, text) = trial.run("right-first-time", "approve");
+    assert!(output.status.success(), "{text}");
+    assert_eq!(trial.stub("verify.args"), "--only");
 }
 
 /// A workflow that follows the pull request on GitHub, with `rounds` GitHub

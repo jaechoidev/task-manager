@@ -862,6 +862,18 @@ impl Run<'_> {
         self.issue.marker.flows.iter().filter(|f| f.new == new).map(|f| flows::path(&f.file)).collect()
     }
 
+    /// The flows a scoped verify round runs, as repo paths: the issue's new
+    /// flows, then those it keeps. Each one appears once.
+    fn issue_flows(&self) -> Vec<String> {
+        let mut paths: Vec<String> = Vec::new();
+        for path in self.flow_paths(true).into_iter().chain(self.flow_paths(false)) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
     fn issue_values(&self) -> Vec<(&'static str, String)> {
         let marker = &self.issue.marker;
         let new = self.flow_paths(true);
@@ -1331,8 +1343,8 @@ impl Run<'_> {
             return Ok(Outcome::Pass);
         }
         // Flow names were checked to be plain file names before the run began.
-        let quoted: Vec<String> = new.iter().map(|f| format!("'{f}'")).collect();
-        let command = template.replace("{{new_flows}}", &quoted.join(" "));
+        let quoted = |paths: &[String]| paths.iter().map(|f| format!("'{f}'")).collect::<Vec<_>>().join(" ");
+        let command = template.replace("{{new_flows}}", &quoted(&new)).replace("{{issue_flows}}", &quoted(&self.issue_flows()));
         let judges_code = step.def.produces.iter().any(|p| p == "verify_log");
         // Shared resources the module names, such as the simulator. Each is a
         // pool on this machine, and the step takes one slot of it. Taken in
