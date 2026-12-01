@@ -3,7 +3,8 @@ import SwiftUI
 
 /// Draws one of the app's screens to a PNG from live data, with no window.
 /// For a check of what the app shows:
-/// `FactoryApp --render out.png --api <address> --screen schedule`.
+/// `FactoryApp --render out.png --api <address> --screen schedule`. The
+/// usage screen shows every project, or the one `--project` names.
 enum Render {
     /// Set while drawing to an image. Views that need a window to work, such
     /// as a scroll view, draw their content plainly instead.
@@ -46,7 +47,7 @@ enum Render {
         }
     }
 
-    static func run(to path: String, address: String, issue: String?, screen: Screen, draftFile: String?) -> Int32 {
+    static func run(to path: String, address: String, issue: String?, screen: Screen, draftFile: String?, project: String? = nil) -> Int32 {
         _ = NSApplication.shared
         drawing = true
         guard let issues: [Issue] = fetch(address, "issues") else {
@@ -59,7 +60,8 @@ enum Render {
         let repo = selected?.repo
         let query = repo.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) }.map { "?repo=\($0)" } ?? ""
         let workflow: Workflow? = fetch(address, "workflow" + query)
-        let usage: [UsageRow] = fetch(address, "usage") ?? []
+        let usage: [UsageRow] = fetch(address, usagePath("usage", project: project)) ?? []
+        let hours: [UsageHour]? = screen == .usage ? fetch(address, usagePath("usage/hours", project: project)) : nil
         let schedule: Schedule? = fetch(address, "schedule")
         let modules: [ModuleInfo] = screen == .editor ? (fetch(address, "modules" + query) ?? []) : []
         let providers: ProvidersReport? = screen == .providers ? fetch(address, "providers") : nil
@@ -101,7 +103,7 @@ enum Render {
                             if let workflow { WorkflowPane(workflow: workflow, repo: repo, edit: {}) } else { Text("No workflow.") }
                         }
                     case .usage:
-                        padded { UsagePane(usage: usage, schedule: schedule) }
+                        padded { UsagePane(usage: usage, schedule: schedule, project: project, hours: hours) }
                     case .providers:
                         padded {
                             if let providers { ProvidersPane(report: providers) } else { Text("This engine does not report its providers.") }

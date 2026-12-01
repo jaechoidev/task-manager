@@ -287,7 +287,12 @@ func clockTime(_ seconds: Int, in zone: TimeZone = .current) -> String {
 }
 
 struct UsageRow: Codable, Equatable, Identifiable {
+    /// `claude`, `chatgpt`, `glm`, or a provider's own name. An older engine
+    /// sends the program's name, such as `codex`.
     var vendor: String
+    /// The vendor's name for a person: `Claude`, `ChatGPT`, `Z.ai`. Missing
+    /// from an engine older than the per-project usage.
+    var name: String?
     var calls: Int
     var seconds: Double
     var rateLimited: Int
@@ -299,6 +304,11 @@ struct UsageRow: Codable, Equatable, Identifiable {
     var tokensOut: Int?
     /// How many of the calls have a count. A call that failed early has none.
     var tokenCalls: Int?
+    /// What the priced calls would cost at the vendor's API list prices, in
+    /// US dollars. Missing from an engine that does not price calls.
+    var costUsd: Double?
+    /// How many of the calls have no price.
+    var unpricedCalls: Int?
     var id: String { vendor }
 
     /// Input and output together, when the engine counted any.
@@ -306,6 +316,107 @@ struct UsageRow: Codable, Equatable, Identifiable {
         guard let tokensIn, let tokensOut, (tokenCalls ?? 0) > 0 else { return nil }
         return tokensIn + tokensOut
     }
+}
+
+/// A vendor's estimated cost as the table shows it: `about $12.40`, or `no
+/// price` when none of its calls has one. Nil from an engine that does not
+/// price calls.
+func estimatedCost(_ row: UsageRow) -> String? {
+    guard let cost = row.costUsd else { return nil }
+    if (row.unpricedCalls ?? 0) >= row.calls { return "no price" }
+    return "about " + dollars(cost)
+}
+
+/// US dollars with cents: `$1,234.50`.
+func dollars(_ value: Double) -> String {
+    let formatter = NumberFormatter()
+    formatter.locale = Locale(identifier: "en_US")
+    formatter.numberStyle = .decimal
+    formatter.minimumFractionDigits = 2
+    formatter.maximumFractionDigits = 2
+    return "$" + (formatter.string(from: NSNumber(value: value)) ?? String(format: "%.2f", value))
+}
+
+/// An API path that asks for one project's usage, or every project's when
+/// there is none. The engine answers an empty `repo=` with nothing, so All
+/// projects leaves the parameter out.
+func usagePath(_ path: String, project: String?) -> String {
+    guard let project else { return path }
+    return path + "?repo=" + (project.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? project)
+}
+
+/// One hour of one project's calls to one vendor, from `GET /v1/usage/hours`.
+struct UsageHour: Codable, Equatable {
+    /// The hour in UTC, such as `2026-11-30T14`.
+    var hour: String
+    var repo: String
+    var vendor: String
+    var calls: Int
+    var tokensIn: Int
+    var tokensCached: Int
+    var tokensOut: Int
+    var costUsd: Double
+    var unpricedCalls: Int
+
+    /// When the hour starts. Nil for a value that is not an hour.
+    var start: Date? {
+        let parts = hour.split(whereSeparator: { $0 == "-" || $0 == "T" }).compactMap { Int($0) }
+        guard parts.count == 4 else { return nil }
+        return utcCalendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: parts[3]))
+    }
+}
+
+private let utcCalendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "UTC") ?? .gmt
+    return calendar
+}()
+
+/// One local day of calls to one vendor, every project's added together.
+struct UsageDay: Equatable {
+    /// The start of the day on the viewer's clock.
+    var day: Date
+    var vendor: String
+    /// Input and output together.
+    var tokens: Int
+    var costUsd: Double
+}
+
+/// How far back the usage chart goes.
+enum UsageRange: String, CaseIterable {
+    case week = "7 days", month = "30 days", quarter = "90 days", all = "Everything"
+
+    /// The first local day it keeps, counting today as one. Nil keeps every day.
+    func firstDay(calendar: Calendar, now: Date) -> Date? {
+        let days: Int
+        switch self {
+        case .week: days = 7
+        case .month: days = 30
+        case .quarter: days = 90
+        case .all: return nil
+        }
+        return calendar.date(byAdding: .day, value: 1 - days, to: calendar.startOfDay(for: now))
+    }
+}
+
+/// Sums hours into the viewer's local days, one element per day and vendor
+/// that has calls, oldest first. A call at 23:30 counts on the day it was
+/// 23:30 on, whatever the UTC date.
+func usageDays(_ hours: [UsageHour], calendar: Calendar, range: UsageRange, now: Date) -> [UsageDay] {
+    struct Key: Hashable { var day: Date; var vendor: String }
+    let first = range.firstDay(calendar: calendar, now: now)
+    var sums: [Key: UsageDay] = [:]
+    for hour in hours where hour.calls > 0 {
+        guard let start = hour.start else { continue }
+        let day = calendar.startOfDay(for: start)
+        if let first, day < first { continue }
+        let key = Key(day: day, vendor: hour.vendor)
+        var sum = sums[key] ?? UsageDay(day: day, vendor: hour.vendor, tokens: 0, costUsd: 0)
+        sum.tokens += hour.tokensIn + hour.tokensOut
+        sum.costUsd += hour.costUsd
+        sums[key] = sum
+    }
+    return sums.values.sorted { ($0.day, $0.vendor) < ($1.day, $1.vendor) }
 }
 
 /// A token count in a few characters: `812`, `45.3k`, `2.1M`.

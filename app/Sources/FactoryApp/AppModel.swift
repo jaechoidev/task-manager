@@ -10,7 +10,14 @@ final class AppModel: ObservableObject {
     @Published var detail: IssueDetail?
     @Published var log: LogTail?
     @Published var workflow: Workflow?
+    /// Calls, tokens and cost per vendor, for the project picked.
     @Published var usage: [UsageRow] = []
+    /// Calls per hour, project and vendor, for the project picked. Asked only
+    /// while the Usage tab is open. Nil when the engine has no hours.
+    @Published var usageHours: [UsageHour]?
+    /// Whether the engine has answered for the hours yet, so the tab can tell
+    /// an engine without them from one that has not answered.
+    @Published var usageHoursAnswered = false
     /// Who has each place and each slot. Nil when the engine is older than this.
     @Published var schedule: Schedule?
     @Published var repos: [String] = []
@@ -104,7 +111,10 @@ final class AppModel: ObservableObject {
                 self.detail = nil
                 self.log = nil
             }
-            self.usage = (try? await client.get("usage")) ?? []
+            // A project picked while this was asked gets its own answer.
+            let asked = project
+            let usage: [UsageRow] = (try? await client.get(usagePath("usage", project: asked))) ?? []
+            if project == asked { self.usage = usage }
             self.schedule = try? await client.get("schedule")
             if let repo = project ?? selectedIssue?.repo ?? health.repos.first, health.repos.contains(repo) {
                 let query = repo.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? repo
@@ -115,6 +125,24 @@ final class AppModel: ObservableObject {
         } catch {
             self.problem = "Can't reach the engine at \(address). Start it with `factory serve`. (\(error.localizedDescription))"
         }
+    }
+
+    /// Asks for the hours of the project picked. They scan every call on the
+    /// engine, so only the Usage tab asks, and not every two seconds. An
+    /// engine older than the hours answers 404. Any other failure keeps the
+    /// last answer.
+    func loadUsageHours() async {
+        let asked = project
+        do {
+            let hours: [UsageHour] = try await client.get(usagePath("usage/hours", project: asked))
+            guard project == asked else { return }
+            usageHours = hours
+            usageHoursAnswered = true
+        } catch let error as APIError where error.status == 404 {
+            guard project == asked else { return }
+            usageHours = nil
+            usageHoursAnswered = true
+        } catch {}
     }
 
     /// Tells the person once when an issue newly needs them.

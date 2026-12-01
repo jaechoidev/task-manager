@@ -150,7 +150,20 @@ struct RootView: View {
             }
         case .usage:
             page {
-                UsagePane(usage: model.usage, schedule: model.schedule, refreshQuota: { Task { await model.refreshQuota() } }, refreshing: model.quotaRefreshing)
+                UsagePane(
+                    usage: model.usage, schedule: model.schedule, project: model.project,
+                    hours: model.usageHours, hoursPending: !model.usageHoursAnswered,
+                    refreshQuota: { Task { await model.refreshQuota() } }, refreshing: model.quotaRefreshing
+                )
+            }
+            // The hours scan every call on the engine, so they are asked only
+            // while this screen is open, every 30 seconds, and at once when
+            // another project is picked.
+            .task(id: model.project) {
+                while !Task.isCancelled {
+                    await model.loadUsageHours()
+                    try? await Task.sleep(for: .seconds(30))
+                }
             }
         case .issue:
             page {
@@ -255,8 +268,9 @@ enum Entry {
             let issue = arguments.firstIndex(of: "--issue").flatMap { arguments.count > $0 + 1 ? arguments[$0 + 1] : nil }
             let draft = arguments.firstIndex(of: "--draft").flatMap { arguments.count > $0 + 1 ? arguments[$0 + 1] : nil }
             let named = arguments.firstIndex(of: "--screen").flatMap { arguments.count > $0 + 1 ? Screen(rawValue: arguments[$0 + 1]) : nil }
+            let project = arguments.firstIndex(of: "--project").flatMap { arguments.count > $0 + 1 ? arguments[$0 + 1] : nil }
             let screen = arguments.contains("--editor") ? Screen.editor : (named ?? .issue)
-            exit(Render.run(to: arguments[index + 1], address: address, issue: issue, screen: screen, draftFile: draft))
+            exit(Render.run(to: arguments[index + 1], address: address, issue: issue, screen: screen, draftFile: draft, project: project))
         }
         FactoryApp.main()
     }

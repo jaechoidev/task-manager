@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 /// A workflow's steps as a row of boxes, with a dashed red line from each
@@ -156,23 +157,40 @@ struct WorkflowPane: View {
 }
 
 /// What each plan has left and what was spent: a card per provider's plan
-/// with a button that reads them again, then calls and tokens per vendor.
-/// An engine that does not count tokens gets the calls and the limits only.
+/// with a button that reads them again, then calls, tokens and estimated
+/// cost per vendor for the project picked, and a chart of them per day.
+/// An engine that does not count tokens gets the calls and the limits only,
+/// and one without the hours gets no chart.
 struct UsagePane: View {
     var usage: [UsageRow]
     /// Where the plans' readings come from. Nil when the engine has none.
     var schedule: Schedule?
+    /// The project picked in the toolbar. Nil is every project.
+    var project: String?
+    /// Calls per hour for the project picked. Nil when the engine has none.
+    var hours: [UsageHour]?
+    /// Set until the engine has answered for the hours, so the chart's place
+    /// stays empty instead of saying the engine is too old.
+    var hoursPending = false
     /// Asks every provider for its plan again. Nil leaves the button out.
     var refreshQuota: (() -> Void)?
     /// Set while the providers are being asked.
     var refreshing = false
 
+    @State private var measure: UsageMeasure = .tokens
+    @State private var range: UsageRange = .month
+
     var body: some View {
         let most = usage.compactMap(\.tokens).max() ?? 0
         let counted = most > 0
+        let priced = usage.contains { $0.costUsd != nil }
         let missing = usage.map { $0.calls - ($0.tokenCalls ?? $0.calls) }.reduce(0, +)
+        let unpriced = usage.compactMap(\.unpricedCalls).reduce(0, +)
+        // An engine without the hours counts every project together.
+        let perProject = hours != nil || hoursPending
+        let one = perProject ? project : nil
         VStack(alignment: .leading, spacing: 28) {
-            ScreenTitle(over: "each provider's plan, and what every issue on this machine used", title: "Usage")
+            ScreenTitle(over: "each provider's plan, and what the agents used", title: "Usage")
             if let schedule {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
@@ -199,36 +217,77 @@ struct UsagePane: View {
                 .frame(maxWidth: 1080, alignment: .leading)
             }
             VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(title: "Usage by vendor")
+                SectionTitle(title: one ?? "All projects", note: "usage by vendor")
                 if usage.isEmpty {
-                    Text("No agent has been called yet.").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                    Text(one == nil ? "No agent has been called yet." : "No agent has been called for this project yet.")
+                        .font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 } else {
                     Boxed {
                         VStack(spacing: 0) {
-                            row("Vendor", "Calls", nil, counted ? "Tokens" : "", "", "Usage limits hit", header: true, counted: counted)
+                            row("Vendor", "Calls", nil, counted ? "Tokens" : "", "", priced ? "Estimated cost" : nil, "Usage limits hit", header: true, counted: counted)
                             ForEach(usage) { entry in
                                 Rectangle().fill(Theme.hairline).frame(height: 1)
                                 row(
-                                    entry.vendor, "\(entry.calls)",
+                                    entry.name ?? entry.vendor, "\(entry.calls)",
                                     entry.tokens.map { (Double($0) / Double(most), Theme.vendor(entry.vendor).bar) },
-                                    entry.tokens.map(tokenCount) ?? "", tokenDetail(entry), "\(entry.rateLimited)",
+                                    entry.tokens.map(tokenCount) ?? "", tokenDetail(entry),
+                                    priced ? (estimatedCost(entry) ?? "") : nil, "\(entry.rateLimited)",
                                     header: false, counted: counted, warn: entry.rateLimited > 0
                                 )
                             }
                         }
                     }
-                    if counted {
-                        Text("Tokens are what each program counted for its own calls: everything sent to the model, cached or not, and everything it wrote." + (missing > 0 ? " \(missing) call\(missing == 1 ? " has" : "s have") no count." : ""))
-                            .font(.system(size: 12)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if counted {
+                            Text("Tokens are what each program counted for its own calls: everything sent to the model, cached or not, and everything it wrote." + (missing > 0 ? " \(missing) call\(missing == 1 ? " has" : "s have") no count." : ""))
+                        }
+                        if priced {
+                            Text("Costs are estimates at each vendor's API list prices." + (unpriced > 0 ? " \(unpriced) call\(unpriced == 1 ? " has" : "s have") no price." : ""))
+                        }
+                        if !perProject {
+                            Text("Per-day usage needs a newer `factory` on the engine.") + Text(project == nil ? "" : " This engine counts every project together.")
+                        }
                     }
+                    .font(.system(size: 12)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .frame(maxWidth: 860, alignment: .leading)
+            .frame(maxWidth: 980, alignment: .leading)
+            if !usage.isEmpty, let hours {
+                daily(hours)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func row(_ vendor: String, _ calls: String, _ bar: (Double, Color)?, _ tokens: String, _ detail: String, _ limits: String, header: Bool, counted: Bool, warn: Bool = false) -> some View {
+    /// The chart of the days in the range picked, with the pickers above it.
+    private func daily(_ hours: [UsageHour]) -> some View {
+        let calendar = Calendar.current
+        let now = Date()
+        let days = usageDays(hours, calendar: calendar, range: range, now: now)
+        let today = calendar.startOfDay(for: now)
+        let first = range.firstDay(calendar: calendar, now: now) ?? days.first?.day ?? today
+        let end = calendar.date(byAdding: .day, value: 1, to: today) ?? now
+        let names = Dictionary(usage.map { ($0.vendor, $0.name ?? $0.vendor) }, uniquingKeysWith: { kept, _ in kept })
+        let vendors = Set(days.map(\.vendor)).sorted().map { (id: $0, name: names[$0] ?? $0) }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                SectionTitle(title: measure == .tokens ? "Tokens per day" : "Estimated cost per day", note: "on this Mac's clock", size: 15)
+                Spacer(minLength: 0)
+                Segmented(label: "What the chart shows", picked: $measure)
+                Segmented(label: "How far back", picked: $range)
+            }
+            if days.isEmpty {
+                Text(range == .all ? "No call has a time to chart yet." : "No agent was called in the last \(range.rawValue).")
+                    .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+            } else {
+                UsageChart(days: days, measure: measure, domain: first...end, vendors: vendors, everyDay: range == .week)
+                    .frame(height: 240)
+            }
+        }
+        .frame(maxWidth: 980, alignment: .leading)
+    }
+
+    private func row(_ vendor: String, _ calls: String, _ bar: (Double, Color)?, _ tokens: String, _ detail: String, _ cost: String?, _ limits: String, header: Bool, counted: Bool, warn: Bool = false) -> some View {
         HStack(spacing: 14) {
             Text(vendor).fontWeight(header ? .semibold : .medium).frame(width: 110, alignment: .leading)
             Text(calls).frame(width: 60, alignment: .trailing)
@@ -243,12 +302,111 @@ struct UsagePane: View {
             } else {
                 Spacer(minLength: 0)
             }
+            if let cost {
+                Text(cost).foregroundStyle(header || cost == "no price" ? Theme.secondary : Theme.text).frame(width: 110, alignment: .trailing)
+            }
             Text(limits).foregroundStyle(warn ? Theme.amber : (header ? Theme.secondary : Theme.text)).frame(width: 120, alignment: .trailing)
         }
         .font(.system(size: header ? 12 : 13, weight: header ? .semibold : .regular).monospacedDigit())
         .foregroundStyle(header ? Theme.secondary : Theme.text)
         .padding(.horizontal, 14).padding(.vertical, 8)
         .background(header ? Theme.band : Color.clear)
+    }
+}
+
+/// What the usage chart counts.
+enum UsageMeasure: String, CaseIterable {
+    case tokens = "Tokens", cost = "Cost"
+}
+
+/// Tokens or estimated cost per local day, stacked by vendor in each
+/// vendor's color. A day with no calls is a gap.
+struct UsageChart: View {
+    var days: [UsageDay]
+    var measure: UsageMeasure
+    /// From the first day shown to the end of today.
+    var domain: ClosedRange<Date>
+    /// Vendor ids in the order they stack, with the names the legend shows.
+    var vendors: [(id: String, name: String)]
+    /// Labels every day, for a short range.
+    var everyDay: Bool
+
+    var body: some View {
+        let names = Dictionary(vendors.map { ($0.id, $0.name) }, uniquingKeysWith: { kept, _ in kept })
+        Chart {
+            ForEach(Array(days.enumerated()), id: \.offset) { _, day in
+                BarMark(
+                    x: .value("Day", day.day, unit: .day),
+                    y: .value(measure.rawValue, measure == .tokens ? Double(day.tokens) : day.costUsd)
+                )
+                .foregroundStyle(by: .value("Vendor", names[day.vendor] ?? day.vendor))
+            }
+        }
+        .chartForegroundStyleScale(domain: vendors.map(\.name), range: vendors.map { Theme.vendor($0.id).bar })
+        .chartXScale(domain: domain)
+        .chartXAxis {
+            if everyDay {
+                AxisMarks(values: .stride(by: .day)) { _ in
+                    AxisValueLabel(format: .dateTime.month(.abbreviated).day(), centered: true)
+                }
+            } else {
+                AxisMarks(values: .automatic(desiredCount: 8)) { _ in
+                    AxisGridLine()
+                    AxisTick()
+                    AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                }
+            }
+        }
+        .chartYAxis {
+            AxisMarks { value in
+                AxisGridLine()
+                AxisValueLabel {
+                    if let amount = value.as(Double.self) {
+                        Text(axisLabel(amount))
+                    }
+                }
+            }
+        }
+        .chartLegend(position: .bottom, alignment: .leading, spacing: 12)
+    }
+
+    private func axisLabel(_ amount: Double) -> String {
+        switch measure {
+        case .tokens: return tokenCount(Int(amount))
+        case .cost: return amount == amount.rounded() ? String(format: "$%.0f", amount) : String(format: "$%.2f", amount)
+        }
+    }
+}
+
+/// A row of choices with one picked, drawn as the design's segmented
+/// control. Plain buttons, so it also draws to an image.
+struct Segmented<Choice: CaseIterable & RawRepresentable & Hashable>: View where Choice.RawValue == String, Choice.AllCases: RandomAccessCollection {
+    /// What the choices are about, for assistive tools.
+    var label: String
+    @Binding var picked: Choice
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(Choice.allCases), id: \.self) { choice in
+                let on = choice == picked
+                Button { picked = choice } label: {
+                    Text(choice.rawValue)
+                        .font(.system(size: 12, weight: on ? .semibold : .regular))
+                        .foregroundStyle(on ? Theme.text : Theme.tertiary)
+                        .padding(.horizontal, 10).frame(height: 22)
+                        .background(on ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(on ? Theme.control : Color.clear, lineWidth: 1))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Theme.hairline, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.border, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
     }
 }
 

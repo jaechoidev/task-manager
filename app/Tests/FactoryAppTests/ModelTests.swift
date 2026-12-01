@@ -259,6 +259,98 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual([812, 45_321, 123_456, 999_949, 2_134_567, 123_456_789].map(tokenCount), ["812", "45.3k", "123k", "1.0M", "2.1M", "123M"])
     }
 
+    func testUsageRowDecodesTodaysEngineAndTheNewOne() throws {
+        let today = #"[{"vendor":"codex","calls":9,"seconds":301.0,"rate_limited":1,"tokens_in":2000,"tokens_cached":1200,"tokens_out":100,"token_calls":9}]"#
+        let old = try JSONDecoder.api.decode([UsageRow].self, from: Data(today.utf8))[0]
+        XCTAssertNil(old.name)
+        XCTAssertNil(old.costUsd)
+        XCTAssertNil(old.unpricedCalls)
+        // An engine that prices nothing has no cost column to fill.
+        XCTAssertNil(estimatedCost(old))
+        let new = #"[{"vendor":"chatgpt","name":"ChatGPT","calls":2,"seconds":60.0,"rate_limited":1,"tokens_in":2000,"tokens_cached":1200,"tokens_out":100,"token_calls":2,"cost_usd":12.4,"unpriced_calls":1},{"vendor":"agy","name":"agy","calls":3,"seconds":9.0,"rate_limited":0,"tokens_in":10,"tokens_cached":0,"tokens_out":1,"token_calls":3,"cost_usd":0.0,"unpriced_calls":3}]"#
+        let rows = try JSONDecoder.api.decode([UsageRow].self, from: Data(new.utf8))
+        XCTAssertEqual(rows[0].name, "ChatGPT")
+        XCTAssertEqual(rows[0].costUsd, 12.4)
+        XCTAssertEqual(rows[0].unpricedCalls, 1)
+        XCTAssertEqual(estimatedCost(rows[0]), "about $12.40")
+        // A vendor none of whose calls has a price says so, not $0.00.
+        XCTAssertEqual(estimatedCost(rows[1]), "no price")
+        XCTAssertEqual(dollars(1234.5), "$1,234.50")
+    }
+
+    func testAllProjectsAskWithoutARepo() {
+        // The engine answers an empty `repo=` with nothing, so All projects leaves it out.
+        XCTAssertEqual(usagePath("usage", project: nil), "usage")
+        XCTAssertEqual(usagePath("usage/hours", project: "o/r"), "usage/hours?repo=o%2Fr")
+    }
+
+    /// A calendar on the clock of a place, for days as a person there sees them.
+    func calendar(_ zone: String) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone)!
+        return calendar
+    }
+
+    func hour(_ hour: String, repo: String = "o/r", vendor: String = "claude", tokensIn: Int = 100, tokensOut: Int = 10, cost: Double = 1) -> UsageHour {
+        UsageHour(hour: hour, repo: repo, vendor: vendor, calls: 1, tokensIn: tokensIn, tokensCached: 0, tokensOut: tokensOut, costUsd: cost, unpricedCalls: 0)
+    }
+
+    func testHoursSumIntoLocalDays() throws {
+        // What `GET /v1/usage/hours` answers. Hours are UTC.
+        let json = #"[{"hour":"2026-12-01T07","repo":"o/r","vendor":"claude","calls":1,"tokens_in":100,"tokens_cached":40,"tokens_out":10,"cost_usd":0.5,"unpriced_calls":0},{"hour":"2026-12-01T08","repo":"o/r","vendor":"claude","calls":2,"tokens_in":200,"tokens_cached":0,"tokens_out":20,"cost_usd":0.25,"unpriced_calls":1}]"#
+        let hours = try JSONDecoder.api.decode([UsageHour].self, from: Data(json.utf8))
+        XCTAssertEqual(hours[1], UsageHour(hour: "2026-12-01T08", repo: "o/r", vendor: "claude", calls: 2, tokensIn: 200, tokensCached: 0, tokensOut: 20, costUsd: 0.25, unpricedCalls: 1))
+        // 07:00 UTC is 23:00 the evening before in Los Angeles, and 08:00 UTC is midnight there.
+        let local = calendar("America/Los_Angeles")
+        let now = local.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+        let days = usageDays(hours, calendar: local, range: .all, now: now)
+        XCTAssertEqual(days.map { local.dateComponents([.month, .day], from: $0.day) }, [DateComponents(month: 11, day: 30), DateComponents(month: 12, day: 1)])
+        XCTAssertEqual(days.map(\.tokens), [110, 220])
+        XCTAssertEqual(days.map(\.costUsd), [0.5, 0.25])
+        // On UTC's clock both hours are on December 1.
+        let utc = calendar("UTC")
+        XCTAssertEqual(usageDays(hours, calendar: utc, range: .all, now: now).map(\.tokens), [330])
+    }
+
+    func testDaysSumAcrossProjects() {
+        let hours = [
+            hour("2026-11-30T14", repo: "o/a", tokensIn: 100, tokensOut: 10, cost: 0.5),
+            hour("2026-11-30T14", repo: "o/b", tokensIn: 200, tokensOut: 20, cost: 0.25),
+            hour("2026-11-30T14", repo: "o/b", vendor: "glm", tokensIn: 7, tokensOut: 1, cost: 0.01),
+        ]
+        let utc = calendar("UTC")
+        let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 1))!
+        let days = usageDays(hours, calendar: utc, range: .week, now: now)
+        let day = utc.date(from: DateComponents(year: 2026, month: 11, day: 30))!
+        XCTAssertEqual(days, [
+            UsageDay(day: day, vendor: "claude", tokens: 330, costUsd: 0.75),
+            UsageDay(day: day, vendor: "glm", tokens: 8, costUsd: 0.01),
+        ])
+    }
+
+    func testRangeKeepsTheLastDays() {
+        let utc = calendar("UTC")
+        let hours = [hour("2026-11-24T23"), hour("2026-11-25T00"), hour("2026-12-01T09")]
+        let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+        let kept = { (range: UsageRange) in usageDays(hours, calendar: utc, range: range, now: now).map { utc.component(.day, from: $0.day) } }
+        // Seven days counting today are November 25 to December 1.
+        XCTAssertEqual(kept(.week), [25, 1])
+        XCTAssertEqual(kept(.month), [24, 25, 1])
+        XCTAssertEqual(kept(.all), [24, 25, 1])
+        XCTAssertEqual(UsageRange.allCases.map(\.rawValue), ["7 days", "30 days", "90 days", "Everything"])
+    }
+
+    func testNoCallsGiveNoDays() {
+        let utc = calendar("UTC")
+        for range in UsageRange.allCases {
+            XCTAssertEqual(usageDays([], calendar: utc, range: range, now: Date()), [])
+        }
+        // An hour with no calls in it is no day either.
+        var empty = hour("2026-11-30T14")
+        empty.calls = 0
+        XCTAssertEqual(usageDays([empty], calendar: utc, range: .all, now: Date()), [])
+    }
+
     func testProvidersDecodeAndATiersLineSaysWhetherTheEngineMayUseIt() throws {
         let json = #"{"file":"/h/providers.yaml","found":true,"problems":[],"role_names":["develop","review"],"checking":["glm/fast"],"providers":[{"name":"glm","cli":"claude","program":"/bin/claude","login":{"kind":"env_file","path":"~/.zai/env.sh","exists":true},"quota":"zai","quota_windows":[],"quota_read_at":null,"tiers":[{"tier":"fast","model":"haiku","family":"zhipu","check":null,"out_until":null},{"tier":"high","model":"opus","family":"zhipu","check":{"provider":"glm","tier":"high","model":"opus","qualified":true,"structured":true,"wrote_inside":true,"wrote_outside":false,"wrote_in_home":false,"read_outside":true,"unreliable":false,"checked_at":5,"dir":"d"},"out_until":null},{"tier":"wild","model":"x","family":"zhipu","check":{"qualified":false,"structured":true,"wrote_inside":true,"wrote_outside":false,"wrote_in_home":true,"read_outside":false},"out_until":null}]}],"roles":{"develop":[{"provider":"glm","tier":"high","model":"opus","family":"zhipu","usable":true}]}}"#
         let report = try JSONDecoder.api.decode(ProvidersReport.self, from: Data(json.utf8))
