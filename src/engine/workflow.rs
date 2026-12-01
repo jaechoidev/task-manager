@@ -187,8 +187,6 @@ pub enum VerifyPlan {
     EveryFlow,
     /// Rounds run the issue's flows, and every flow runs after the review.
     IssueFlowsThenAll,
-    /// Rounds run the issue's flows, and no step runs every flow.
-    IssueFlowsOnly,
     /// No flow runs before the review, and every flow runs after it.
     AllAfterReview,
     /// No step runs flows on the code.
@@ -205,8 +203,9 @@ pub fn verify_plan(steps: &[Step]) -> VerifyPlan {
     let issue = steps.iter().any(|s| s.def.runs_issue_flows());
     match (every_before, issue, every_after) {
         (true, _, _) => VerifyPlan::EveryFlow,
-        (false, true, true) => VerifyPlan::IssueFlowsThenAll,
-        (false, true, false) => VerifyPlan::IssueFlowsOnly,
+        // `parse` refuses a check of the issue's flows with no full run after
+        // it, so with none before the review, there is one after it.
+        (false, true, _) => VerifyPlan::IssueFlowsThenAll,
         (false, false, true) => VerifyPlan::AllAfterReview,
         (false, false, false) => VerifyPlan::NoFlows,
     }
@@ -451,6 +450,22 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
         }
     }
 
+    // A round that runs only the issue's flows leaves the rest of the suite
+    // to a full run after it. Without one, an issue would merge without the
+    // whole suite ever passing on its code. Checked once every step could be
+    // read, since any later step may be that full run.
+    if steps.len() == file.workflow.len() {
+        if let Some(last) = steps.iter().rposition(|s| s.def.runs_issue_flows()) {
+            if !steps[last + 1..].iter().any(|s| s.def.runs_every_flow()) {
+                let step = &steps[last];
+                errors.push(format!(
+                    "step '{}' ({}) runs only the issue's flows, and no step after it runs every flow, so the whole suite would never run before a merge: add `full: {{ module: check/verify-full }}` after the review, with `full: develop` in on_fail",
+                    step.name, step.module
+                ));
+            }
+        }
+    }
+
     // Whoever writes the tests and whoever judges the code must not be the
     // one who wrote the code: both use a different vendor from the developer.
     // Only an acceptance step and its checks may run before development.
@@ -665,19 +680,11 @@ on_fail:
         let review = ("review", "agent/review");
         assert_eq!(plan(&[verify, review]), VerifyPlan::EveryFlow);
         assert_eq!(plan(&[flows, review, full]), VerifyPlan::IssueFlowsThenAll);
-        assert_eq!(plan(&[flows, review]), VerifyPlan::IssueFlowsOnly);
         // A full run before the review, or with no review, runs every round.
         assert_eq!(plan(&[flows, full, review]), VerifyPlan::EveryFlow);
         assert_eq!(plan(&[flows, full]), VerifyPlan::EveryFlow);
         assert_eq!(plan(&[]), VerifyPlan::NoFlows);
 
-        // A repo's own module counts by what it runs, not by its name.
-        let scoped_verify = |name: &str, file: &str| match (name, file) {
-            ("check/verify", "module.yaml") => builtin("check/verify-flows", file).map(|m| m.replace("name: verify-flows", "name: verify")),
-            _ => builtin(name, file),
-        };
-        let steps = parse(&after_develop(&[verify, review]), &scoped_verify).unwrap().steps;
-        assert_eq!(verify_plan(&steps), VerifyPlan::IssueFlowsOnly);
         // A review that needs no verify log may come before every check.
         let early_review = |name: &str, file: &str| match (name, file) {
             ("agent/review", "module.yaml") => builtin(name, file).map(|m| m.replace(", verify_log]", "]")),
@@ -685,6 +692,35 @@ on_fail:
         };
         let steps = parse(&after_develop(&[review, full]), &early_review).unwrap().steps;
         assert_eq!(verify_plan(&steps), VerifyPlan::AllAfterReview);
+    }
+
+    #[test]
+    fn a_check_of_the_issues_flows_needs_a_full_run_after_it() {
+        let refused = |steps: &[(&str, &str)], read: &dyn Fn(&str, &str) -> Option<String>| parse(&after_develop(steps), read).unwrap_err().to_string();
+        let flows = ("verify", "check/verify-flows");
+        let full = ("full", "check/verify-full");
+        let review = ("review", "agent/review");
+        let missing = "step 'verify' (check/verify-flows) runs only the issue's flows, and no step after it runs every flow, so the whole suite would never run before a merge: add `full: { module: check/verify-full }` after the review, with `full: develop` in on_fail";
+        let found = refused(&[flows, review], &builtin);
+        assert!(found.contains(missing), "{found}");
+        // A full run must come after the rounds it backs up.
+        let found = refused(&[full, flows, review], &builtin);
+        assert!(found.contains(missing), "{found}");
+
+        // A repo's own module counts by what it runs, not by its name.
+        let scoped_verify = |name: &str, file: &str| match (name, file) {
+            ("check/verify", "module.yaml") => builtin("check/verify-flows", file).map(|m| m.replace("name: verify-flows", "name: verify")),
+            _ => builtin(name, file),
+        };
+        let found = refused(&[("verify", "check/verify"), review], &scoped_verify);
+        assert!(found.contains("step 'verify' (check/verify) runs only the issue's flows"), "{found}");
+        // So does any check of the code that names no flows.
+        let own_full = |name: &str, file: &str| match (name, file) {
+            ("check/everything", "module.yaml") => builtin("check/verify", file),
+            _ => builtin(name, file),
+        };
+        assert!(parse(&after_develop(&[flows, review, ("full", "check/everything")]), &own_full).is_ok());
+        assert!(parse(&after_develop(&[flows, review, full]), &builtin).is_ok());
     }
 
     #[test]

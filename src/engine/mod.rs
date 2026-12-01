@@ -298,6 +298,9 @@ struct Run<'a> {
     dev_step: Option<Step>,
     /// Which flows the workflow's checks of the code run, and when.
     verify_plan: VerifyPlan,
+    /// Whether a check runs only the issue's flows, so a full run's failed
+    /// flows have rounds to join.
+    scoped_rounds: bool,
     repo: String,
     issue: &'a Issue,
     run_id: String,
@@ -940,10 +943,6 @@ impl Run<'_> {
                 "After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. After the review approves, the whole suite runs once, and a failure comes back to you.",
                 format!("This round ran the issue's flows{carried}, and the whole suite runs once after this review."),
             ),
-            VerifyPlan::IssueFlowsOnly => (
-                "After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. This workflow never runs the whole suite.",
-                format!("This round ran the issue's flows{carried}. This workflow never runs the whole suite."),
-            ),
             VerifyPlan::AllAfterReview => (
                 "No step runs the flows on your work before the review. After the review approves, the whole suite runs once, and a failure comes back to you.",
                 "No flow ran before this review, and the whole suite runs once after it.".to_string(),
@@ -1431,6 +1430,17 @@ impl Run<'_> {
         if !wanted.is_empty() {
             self.store.set_stage(&self.repo, self.issue.number, &step.name, "running", None)?;
         }
+        if full {
+            // The flows a failed full run carries are read from the report it
+            // leaves. An older verify.sh clears the report only once the flows
+            // start, so a build failure would leave an earlier check's behind.
+            let report = self.worktree.join(flows::REPORT);
+            if let Err(e) = std::fs::remove_file(&report) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e).with_context(|| format!("removing {}", report.display()));
+                }
+            }
+        }
         let stem = format!("{:02}-{}{}", index + 1, step.name, self.round_tag());
         let stdout = self.run_dir.join(format!("{stem}.stdout.log"));
         let stderr = self.run_dir.join(format!("{stem}.stderr.log"));
@@ -1472,25 +1482,9 @@ impl Run<'_> {
                 shown.push_str("\n\n--- stderr ---\n");
                 shown.push_str(&errors);
             }
-            let mut carried = String::new();
-            if full {
-                // The flows this run failed join every round until a full
-                // run passes. No report, as when the build failed, names none.
-                let report = std::fs::read_to_string(self.worktree.join("build/verify/report.xml")).unwrap_or_default();
-                let (paths, unmatched) = flows::files_named(&self.worktree, &flows::failed_in_report(&report));
-                for path in &paths {
-                    if !self.carried.contains(path) {
-                        self.carried.push(path.clone());
-                    }
-                }
-                if !paths.is_empty() {
-                    let list = paths.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
-                    carried.push_str(&format!("\n\nThese flows failed and now run in every round until a full run passes: {list}."));
-                }
-                if !unmatched.is_empty() {
-                    carried.push_str(&format!("\n\nMaestro also reported: {}.", unmatched.join(", ")));
-                }
-            }
+            // A workflow whose rounds run every flow has no round for a
+            // failed flow to join.
+            let carried = if full && self.scoped_rounds { self.carry_failed_flows() } else { String::new() };
             return Ok(Outcome::Rework(format!(
                 "`{command}` failed: {why}, on commit `{}`.\n\nThe end of its output:\n\n```\n{shown}\n```\n\nIf flows ran, Maestro's report and its screenshots of each failure are under `build/verify/` in your directory.{carried}\n\n{logs}",
                 self.expected
@@ -1511,6 +1505,28 @@ impl Run<'_> {
         }
         println!("  {}: passed in {}", step.name, seconds(outcome.duration));
         Ok(Outcome::Pass)
+    }
+
+    /// After a failed full run, the flows its report names join every later
+    /// round until a full run passes. No report, as when the build failed,
+    /// names none. Returns what the developer is told about them.
+    fn carry_failed_flows(&mut self) -> String {
+        let report = std::fs::read_to_string(self.worktree.join(flows::REPORT)).unwrap_or_default();
+        let (paths, unmatched) = flows::files_named(&self.worktree, &flows::failed_in_report(&report));
+        for path in &paths {
+            if !self.carried.contains(path) {
+                self.carried.push(path.clone());
+            }
+        }
+        let mut told = String::new();
+        if !paths.is_empty() {
+            let list = paths.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
+            told.push_str(&format!("\n\nThese flows failed and now run in every round until a full run passes: {list}."));
+        }
+        if !unmatched.is_empty() {
+            told.push_str(&format!("\n\nMaestro also reported: {}.", unmatched.join(", ")));
+        }
+        told
     }
 
     /// What the reviewer is told about the acceptance flows.
@@ -2168,6 +2184,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         avoid_dev: avoid_dev.clone(),
         dev_step: steps.get(dev_index).cloned(),
         verify_plan: workflow::verify_plan(&steps),
+        scoped_rounds: steps.iter().any(|s| s.def.runs_issue_flows()),
         repo: repo.clone(),
         issue: &issue,
         run_id: run_id.clone(),

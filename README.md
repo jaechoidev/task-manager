@@ -606,6 +606,7 @@ Before a run, and before a change to the file is proposed, the engine checks tha
 - every module exists, and every step's `needs` is produced by an earlier step
 - every check and every review has an `on_fail`, so every failure has somewhere to go
 - every `on_fail` points at an earlier step, so there is no loop but the fix loops
+- a check that runs only the issue's flows has a full run after it, such as `check/verify-full`, so the whole suite passes before every merge
 - research comes before acceptance and development, and acceptance before development
 - the acceptance writer and the reviewer each use a different vendor from the developer
 - the limits are within what the engine allows
@@ -637,7 +638,7 @@ Before a run, and before a change to the file is proposed, the engine checks tha
 
 A check that holds the simulator gets `FACTORY_SLOT_SIMULATORS`, every simulator slot it holds, comma-separated, the first one first. A round holds one. `check/verify-full` sets `simulators: 3`: it takes its first slot as any check does, then any other free slot up to three, without waiting for more. Plain `./verify.sh` should split the flows across every simulator it is given.
 
-When the full run fails, the engine reads the flows that failed from the JUnit report `verify.sh` leaves at `build/verify/report.xml`. Those flows are carried: they join every later round's `--only` list, after the issue's own, until a full run passes. A restart keeps them. A failure that leaves no report, such as a failed build, carries none.
+When the full run fails, the engine reads the flows that failed from the JUnit report `verify.sh` leaves at `build/verify/report.xml`. It removes that file before every check that runs every flow, so it never reads an earlier check's report. Those flows are carried: they join every later round's `--only` list, after the issue's own, until a full run passes. A restart keeps them. A failure that leaves no report, such as a failed build, carries none. A workflow on `check/verify` carries nothing, since its rounds already run every flow.
 
 The template repo's `verify.sh` does all three for an Xcode project and an iOS simulator. It runs the unit tests only when `Tests/` has a Swift file, one at a time so they stay on the first slot's simulator, and never with `--red`. With more than one simulator, plain `./verify.sh` installs the app on each and splits the flows with `maestro test --shard-split`. It needs Maestro and Java 17 or newer:
 

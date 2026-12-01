@@ -264,6 +264,9 @@ case "$STUB_DEV" in
     git add -A && git commit --quiet -m "by the developer" ;;
   adds-its-id)
     printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift ;;
+  id-then-fixed)
+    # The first attempt adds the ID and fails verify. Each later one adds the marker again.
+    if [ "$n" = 1 ]; then printf 'let id = "a.b"\n' > Sources/A.swift; else echo "// FIXED $n" >> Sources/A.swift; fi ;;
   null-as-text)
     # Some models write the JSON string "null" where the schema allows null.
     printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
@@ -392,7 +395,24 @@ const VERIFY: &str = r#"#!/bin/sh
 # simulator slots it holds as one line of verify.slots.
 echo "$*" >> "$STUB_DIR/verify.args"
 echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
-if [ "$1" = "--red" ]; then echo "red: $*"; exit 0; fi
+# With STUB_RED_REPORT set, red mode leaves the report a real `--red` run
+# leaves: flow a failed, as a new flow must before development.
+if [ "$1" = "--red" ]; then
+  if [ -n "$STUB_RED_REPORT" ]; then
+    mkdir -p build/verify
+    cat > build/verify/report.xml <<'XML'
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="Test Suite" tests="1" failures="1">
+    <testcase id="a" name="a" classname="a" time="1.0" status="ERROR">
+      <failure>Element not found: Id matching regex: a.b</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+XML
+  fi
+  echo "red: $*"; exit 0
+fi
 # With STUB_FULL set, the first full call (no arguments) fails. With
 # `report` it leaves a Maestro report in which flow b failed, and with
 # `no-report` it leaves none, as when the build fails. It also removes the
@@ -986,17 +1006,16 @@ fn a_scoped_round_runs_only_the_issues_flows() {
 
 #[test]
 fn a_round_for_an_issue_without_flows_runs_no_flow() {
-    let workflow = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n  - verify:  { module: check/verify-flows }\n  - review:  { module: agent/review, vendor: claude }\non_fail:\n  verify: develop\n  review: develop\n";
-    let trial = Trial::build("no-flows", workflow, ISSUE_BODY);
+    let trial = Trial::build("no-flows", WORKFLOW_WITH_FULL_RUN, ISSUE_BODY);
     let (output, text) = trial.run("right-first-time", "approve");
     assert!(output.status.success(), "{text}");
-    assert_eq!(trial.stub("verify.args"), "--only");
-    // With no full step, the agents are told the whole suite never runs.
+    // The round names no flow, then the full run names none either: it runs them all.
+    assert_eq!(fs::read_to_string(trial.dir.join("stub/verify.args")).unwrap(), "--only\n\n", "{text}");
     let dev = trial.stub("codex.prompt.1");
-    assert!(dev.contains("runs this issue's flows each round. This workflow never runs the whole suite."), "{dev}");
+    assert!(dev.contains("runs this issue's flows each round. After the review approves, the whole suite runs once"), "{dev}");
     assert_eq!(trial.stub("claude.roles"), "review");
     let review = trial.stub("claude.prompt.1");
-    assert!(review.contains("This round ran the issue's flows. This workflow never runs the whole suite."), "{review}");
+    assert!(review.contains("This round ran the issue's flows, and the whole suite runs once after this review."), "{review}");
 }
 
 #[test]
@@ -1040,18 +1059,23 @@ fn a_full_run_with_one_simulator_takes_just_that() {
 const ISSUE_KEEPING_A_FLOW: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"A.swift carries the marker\"],\"flows\":[{\"file\":\"a.yaml\",\"new\":false}]} -->\n\nAdd the file.\n";
 
 /// A trial of that issue with the full run after review. The repository
-/// has the flows `a.yaml` and `b.yaml`, and ignores `build/` as a project
-/// does, because verify.sh writes its report there.
+/// has the flows `a.yaml` and `b.yaml`.
 fn full_run_trial(name: &str) -> Trial {
-    let trial = Trial::build(name, WORKFLOW_WITH_FULL_RUN, ISSUE_KEEPING_A_FLOW);
+    flows_trial(name, WORKFLOW_WITH_FULL_RUN, ISSUE_KEEPING_A_FLOW, &["a", "b"])
+}
+
+/// A trial whose repository has these flows in `.maestro/`, and ignores
+/// `build/` as a project does, because verify.sh writes its report there.
+fn flows_trial(name: &str, workflow: &str, issue: &str, flows: &[&str]) -> Trial {
+    let trial = Trial::build(name, workflow, issue);
     let repo = trial.dir.join("repo");
     fs::create_dir_all(repo.join(".maestro")).unwrap();
-    for flow in ["a", "b"] {
+    for flow in flows {
         fs::write(repo.join(format!(".maestro/{flow}.yaml")), "appId: com.example.trial\n---\n- launchApp\n").unwrap();
     }
     fs::write(repo.join(".gitignore"), "build/\n").unwrap();
     trial.git(&repo, &["add", "-A"]);
-    trial.git(&repo, &["commit", "--quiet", "-m", "flows a and b"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "flows and build/ ignored"]);
     trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
     trial
 }
@@ -1118,6 +1142,64 @@ fn carried_flows_survive_a_restart() {
     assert!(text.contains("resuming run") && text.contains("at 'verify'"), "{text}");
     assert_eq!(trial.stub("codex.count"), "2");
     assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml .maestro/b.yaml"], "{text}");
+}
+
+#[test]
+fn an_old_workflow_reads_no_failed_flows_from_a_stale_report() {
+    // The red check leaves a report in which flow a failed. The first verify
+    // then fails before any flow runs, as when the build fails.
+    let trial = flows_trial("stale-old", WORKFLOW_WITH_ACCEPTANCE, ISSUE_WITH_FLOW, &[]);
+    let env = [("STUB_DEV", "id-then-fixed"), ("STUB_REVIEW", "approve"), ("STUB_RED_REPORT", "1")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("at the `verify` step") && prompt.contains("lacks the FIXED marker"), "{prompt}");
+    assert!(!prompt.contains("now run in every round"), "{prompt}");
+    assert!(!prompt.contains("Maestro also reported"), "{prompt}");
+}
+
+#[test]
+fn an_old_workflow_carries_no_flows() {
+    // Every round runs every flow, so a failed flow has nothing to join.
+    let workflow = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n  - verify:  { module: check/verify }\n  - review:  { module: agent/review, vendor: claude }\non_fail:\n  verify: develop\n  review: develop\n";
+    let trial = flows_trial("carry-old", workflow, ISSUE_KEEPING_A_FLOW, &["a", "b"]);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_FULL", "report")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("at the `verify` step") && prompt.contains("flows: failed"), "{prompt}");
+    assert!(!prompt.contains("now run in every round"), "{prompt}");
+    assert!(!prompt.contains("Maestro also reported"), "{prompt}");
+}
+
+/// The template's workflow without research: the red check, scoped rounds,
+/// and the full run after review.
+const WORKFLOW_WITH_RED_AND_FULL_RUN: &str = "workflow:
+  - acceptance: { module: agent/acceptance, vendor: claude }
+  - red:        { module: check/acceptance-red }
+  - develop:    { module: agent/dev, vendor: codex }
+  - verify:     { module: check/verify-flows }
+  - review:     { module: agent/review, vendor: claude }
+  - full:       { module: check/verify-full }
+on_fail:
+  red: acceptance
+  verify: develop
+  review: develop
+  full: develop
+";
+
+#[test]
+fn a_full_run_reads_only_the_report_it_wrote() {
+    // The red check leaves a report in which flow a failed. The full run
+    // then fails and leaves none.
+    let trial = flows_trial("stale-full", WORKFLOW_WITH_RED_AND_FULL_RUN, ISSUE_WITH_FLOW, &[]);
+    let env = [("STUB_DEV", "id-then-fixed"), ("STUB_REVIEW", "approve"), ("STUB_RED_REPORT", "1"), ("STUB_FULL", "no-report")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    let prompt = trial.stub("codex.prompt.3");
+    assert!(prompt.contains("at the `full` step"), "{prompt}");
+    assert!(!prompt.contains("now run in every round"), "{prompt}");
+    assert!(!prompt.contains("Maestro also reported"), "{prompt}");
 }
 
 /// A workflow that follows the pull request on GitHub, with `rounds` GitHub

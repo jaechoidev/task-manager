@@ -44,6 +44,9 @@ fn attribute(tag: &str, key: &str) -> Option<String> {
     }
 }
 
+/// Where `verify.sh` leaves Maestro's JUnit report, relative to the worktree.
+pub const REPORT: &str = "build/verify/report.xml";
+
 /// The flows a Maestro JUnit report says failed, by the names it gives them:
 /// each `<testcase>` whose `status` is there and isn't `SUCCESS`, or that
 /// holds a `<failure` or an `<error`. A report cut short gives what it has.
