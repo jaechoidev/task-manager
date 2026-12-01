@@ -33,7 +33,7 @@ The scope gate, the build, the unit tests and the flows have passed. They prove 
 
 The developer writes its own unit tests, unlike the flows. When the change adds or edits tests in `Tests/`, check that they test the acceptance criteria and can fail, not that they repeat what the code returns. A criterion no flow checks is unmet when its test doesn't check it. In a project with `Tests/`, new logic needs a test, as `AGENTS.md` says.
 
-If the flows miss an acceptance criterion, say so in `items` and ask for a flow that covers the gap. Don't ask the developer to edit a flow: it may not.
+If the flows miss an acceptance criterion, say so in `items`, for a person to decide. Don't ask the developer to edit a flow or to request a new one: a flow change request is only for a flow that is wrong.
 
 # How to review
 

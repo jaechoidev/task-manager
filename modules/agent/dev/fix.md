@@ -42,7 +42,7 @@ Each ID must appear in the code as a string literal, exactly as written, for exa
 
 These flows decide pass or fail, and you may not edit them. {{verify_plan}}
 
-If a flow assumes something the acceptance criteria don't require, or can't work as written, still implement the criteria, then describe the change the flow needs in `flow_change_request`, naming the file. Leave it null when the flows are fine.
+If a flow assumes something the acceptance criteria don't require, or can't work as written, still implement the criteria, then describe the change the flow needs in `flow_change_request`, naming the file. Use it only for a flow that is wrong or can't be met as written, never to pass on a reviewer's idea for an extra flow: put such an idea in `notes`. Leave it null when the flows are fine.
 
 # Rules
 

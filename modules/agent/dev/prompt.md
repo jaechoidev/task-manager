@@ -36,7 +36,7 @@ Notes from the acceptance writer, on what its flows assume:
 
 {{acceptance_notes}}
 
-Never create or edit a file in `.maestro/`. If a flow assumes something the acceptance criteria don't require, or can't work as written, still implement the criteria, then describe the change the flow needs in `flow_change_request`, naming the file. The acceptance writer rules on it. Leave it null when the flows are fine.
+Never create or edit a file in `.maestro/`. If a flow assumes something the acceptance criteria don't require, or can't work as written, still implement the criteria, then describe the change the flow needs in `flow_change_request`, naming the file. The acceptance writer rules on it. Use it only for a flow that is wrong or can't be met as written, never to pass on a reviewer's idea for an extra flow: put such an idea in `notes`. Leave it null when the flows are fine.
 
 # Rules
 

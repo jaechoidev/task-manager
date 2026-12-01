@@ -271,6 +271,22 @@ case "$STUB_DEV" in
     # Some models write the JSON string "null" where the schema allows null.
     printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
     request='"null"' ;;
+  asks-and-misses)
+    # The first pass changes code that doesn't pass yet, and asks too.
+    if [ "$n" = 1 ]; then
+      printf 'let id = "a.b"\n' > Sources/A.swift
+      request='"a.yaml: drop the last assertion, the criteria do not ask for it"'
+    else
+      echo "// FIXED" >> Sources/A.swift
+    fi ;;
+  only-asks)
+    # As in my-favorite-thing #116: code that fails verify, then a pass that
+    # changes no file and only asks for a flow change, then a fix.
+    case "$n" in
+      1) printf 'let id = "a.b"\n' > Sources/A.swift ;;
+      2) request='"a.yaml: drop the last assertion, the criteria do not ask for it"' ;;
+      *) echo "// FIXED" >> Sources/A.swift ;;
+    esac ;;
   asks-for-a-flow-change)
     if [ "$n" = 1 ]; then
       printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
@@ -914,20 +930,69 @@ fn an_accepted_flow_change_is_its_own_commit_and_is_what_gets_judged() {
 }
 
 #[test]
-fn a_rejected_flow_change_sends_the_developer_back_to_the_code() {
+fn a_rejected_flow_change_keeps_the_code_the_same_pass_changed() {
+    // The pass that asked also changed the code (my-favorite-thing #95).
+    // A rejection says the flow stands, not that the code is wrong, so the
+    // code goes on to verify instead of back to the developer.
     let trial = Trial::build("reject", WORKFLOW_WITH_ACCEPTANCE, ISSUE_WITH_FLOW);
     let (output, text) = trial.run_ruling("asks-for-a-flow-change", "approve", "reject");
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("passed after 1 fix round(s)"), "{text}");
-    assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 1", "feat(a): attempt 2"]);
+    assert!(!text.contains("fix round"), "a rejection lost a round: {text}");
+    assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 1"]);
     // The flow is untouched since the writer's commit.
     let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
     assert_eq!(trial.git(&worktree, &["log", "--format=%s", "origin/dev..HEAD", "--", ".maestro"]), "test(acceptance): flows for #7");
     assert_eq!(trial.stub("claude.roles"), "acceptance\nruling\nreview");
+    assert_eq!(trial.stub("codex.count"), "1");
+    // A request is only for a flow that is wrong, and the reviewer sends
+    // ideas for new flows to a person, not through the developer.
+    let developer = trial.stub("codex.prompt.1");
+    assert!(developer.contains("never to pass on a reviewer's idea for an extra flow"), "{developer}");
+    let reviewer = trial.stub("claude.prompt.3");
+    assert!(reviewer.contains("Don't ask the developer to edit a flow or to request a new one"), "{reviewer}");
+}
+
+#[test]
+fn a_rejection_the_code_then_fails_on_is_named_in_the_next_round() {
+    // The code went on after the rejection and failed verify. The developer
+    // is told its request was turned down, so it doesn't ask again.
+    let trial = Trial::build("reject-then-fail", WORKFLOW_WITH_ACCEPTANCE, ISSUE_WITH_FLOW);
+    let (output, text) = trial.run_ruling("asks-and-misses", "approve", "reject");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("passed after 1 fix round(s)"), "{text}");
     let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("at the `verify` step"), "{prompt}");
+    assert!(prompt.contains("rejected your flow change request"), "{prompt}");
+    assert!(prompt.contains("the criteria require that assertion"), "{prompt}");
+}
+
+#[test]
+fn a_request_with_no_code_change_is_ruled_on_and_a_rejection_sends_it_back() {
+    // The pass changed no file and only asked (my-favorite-thing #116). The
+    // request is ruled on, not stopped by the changes gate.
+    let trial = Trial::build("asks-only-reject", WORKFLOW_WITH_ACCEPTANCE, ISSUE_WITH_FLOW);
+    let (output, text) = trial.run_ruling("only-asks", "approve", "reject");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("passed after 2 fix round(s)"), "{text}");
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nruling\nreview");
+    assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 1", "feat(a): attempt 3"]);
+    let prompt = trial.stub("codex.prompt.3");
     assert!(prompt.contains("rejected your flow change request"), "{prompt}");
     assert!(prompt.contains("the criteria require that assertion"), "{prompt}");
     assert!(prompt.contains("at the `develop` step"), "{prompt}");
+}
+
+#[test]
+fn a_request_with_no_code_change_is_ruled_on_and_an_acceptance_edits_the_flow() {
+    let trial = Trial::build("asks-only-accept", WORKFLOW_WITH_ACCEPTANCE, ISSUE_WITH_FLOW);
+    let (output, text) = trial.run_ruling("only-asks", "approve", "accept");
+    assert!(output.status.success(), "{text}");
+    assert!(!text.contains("changed no files"), "the changes gate stopped a request: {text}");
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nruling\nreview");
+    assert_eq!(
+        trial.commits(),
+        vec!["test(acceptance): flows for #7", "feat(a): attempt 1", "test(acceptance): accept flow change for #7", "feat(a): attempt 3"]
+    );
 }
 
 /// An issue that adds `a.b` and whose flows also use `tabs.bar.home`, the

@@ -358,11 +358,28 @@ struct Run<'a> {
     /// An accepted or rejected flow change request, with the commit of an
     /// accepted change.
     ruling: Option<(Ruling, Option<String>)>,
+    /// Whether the developer's last pass changed and committed code. A
+    /// rejected flow change request then leaves that code to be judged.
+    dev_changed: bool,
+    /// Whether a flow change request can be ruled on: the workflow has an
+    /// acceptance step with a ruling prompt.
+    can_rule: bool,
+    /// The reason a flow change request was turned down while the code went
+    /// on. The developer's next fix round is told it.
+    rejection: Option<String>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
     /// Flows a full run failed, as repo paths. Every round runs them too,
     /// until a full run passes.
     carried: Vec<String>,
+}
+
+/// A failure's reason, followed by a flow change rejection when there was one.
+fn with_rejection(reason: &str, rejection: Option<&str>) -> String {
+    match rejection {
+        Some(rejection) => format!("{reason}\n\n{rejection}"),
+        None => reason.to_string(),
+    }
 }
 
 fn bullets(items: &[String], code: bool) -> String {
@@ -1152,6 +1169,9 @@ impl Run<'_> {
     /// developer continues its session and is told what failed.
     fn develop(&mut self, index: usize, step: &Step, feedback: Option<&Feedback>) -> Result<Outcome> {
         let mut values = self.issue_values();
+        // A flow change request turned down while the code went on. The
+        // round after it says so once, so the developer doesn't ask again.
+        let rejection = self.rejection.take();
         let prompt = match feedback {
             None => {
                 let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1169,7 +1189,7 @@ impl Run<'_> {
                     ("failed_step", feedback.from.clone()),
                     ("state", state),
                     // Untrusted text, such as a log, goes last.
-                    ("feedback", feedback.reason.clone()),
+                    ("feedback", with_rejection(&feedback.reason, rejection.as_deref())),
                 ]);
                 let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 match step.fix_prompt.as_deref() {
@@ -1178,7 +1198,7 @@ impl Run<'_> {
                         "{}\n\n# Your earlier work did not pass, at the `{}` step\n\n{}\n\nFix it and reply again with the JSON object.",
                         render(step.prompt.as_deref().unwrap_or(""), &pairs),
                         feedback.from,
-                        feedback.reason
+                        with_rejection(&feedback.reason, rejection.as_deref())
                     ),
                 }
             }
@@ -1213,6 +1233,15 @@ impl Run<'_> {
         }
         let changed = git::changed_files(&self.worktree, &self.expected)?;
         if changed.is_empty() {
+            // A pass may change nothing and only say a flow is wrong. When
+            // the acceptance writer can rule, the request goes to it next.
+            if self.can_rule && report.flow_change_request.is_some() {
+                self.gate("changes", None)?;
+                println!("  {}: no file changed, the flow change request goes to the acceptance writer", step.name);
+                self.dev_changed = false;
+                self.dev = Some(report);
+                return Ok(Outcome::Pass);
+            }
             // Trying again would get the same answer, so a person decides.
             return self.gate("changes", Some(format!("the developer changed no files. Its notes: {}", report.notes)));
         }
@@ -1268,6 +1297,7 @@ impl Run<'_> {
         if let Some(feedback) = feedback {
             self.fixes.push(Fix { round: self.round, from: feedback.from.clone(), why: first_line(&feedback.reason), commit: head, subject });
         }
+        self.dev_changed = true;
         self.dev = Some(report);
         Ok(Outcome::Pass)
     }
@@ -1287,7 +1317,8 @@ impl Run<'_> {
     /// acceptance writer rules. `step` is the acceptance step.
     fn rule(&mut self, index: usize, step: &Step, request: &str) -> Result<Outcome> {
         let name = "flow-ruling";
-        let head = self.head_sha.clone().ok_or_else(|| anyhow!("a ruling needs the developer's commit"))?;
+        // A pass that only asked has no commit of its own yet.
+        let head = self.head_sha.clone().unwrap_or_else(|| self.expected.clone());
         let mut values = self.issue_values();
         values.extend([("head_sha", head), ("dev_report", self.dev_report()?), ("request", request.trim().to_string())]);
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1307,12 +1338,21 @@ impl Run<'_> {
                 let problem = self.same_commit("the acceptance writer")?;
                 let reason = ruling.reason.trim().to_string();
                 self.ruling = Some((ruling, None));
-                Ok(match problem {
-                    Some(problem) => Outcome::Stop(problem),
-                    None => Outcome::Rework(format!(
-                        "The acceptance writer rejected your flow change request, so the code must change to meet the flow as it is. Its reason: {reason}"
-                    )),
-                })
+                if let Some(problem) = problem {
+                    return Ok(Outcome::Stop(problem));
+                }
+                let told = format!(
+                    "The acceptance writer rejected your flow change request, so the code must change to meet the flow as it is. Its reason: {reason}"
+                );
+                if self.dev_changed {
+                    // The same pass changed code. A rejection says the flow
+                    // stands, not that the code is wrong, so the code goes on
+                    // to be checked against the flow as it is.
+                    println!("  {name}: the developer's code goes on to be checked against the flow as it is");
+                    self.rejection = Some(told);
+                    return Ok(Outcome::Pass);
+                }
+                Ok(Outcome::Rework(told))
             }
             "accept" => {
                 let allowed: Vec<String> = self.issue.marker.flows.iter().map(|f| flows::path(&f.file)).collect();
@@ -2219,6 +2259,9 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         dev_session: None,
         earlier_review: None,
         ruling: None,
+        dev_changed: false,
+        can_rule: acceptance_step.is_some_and(|s| s.ruling_prompt.is_some()),
+        rejection: None,
         verify: None,
         review: None,
         carried: Vec::new(),

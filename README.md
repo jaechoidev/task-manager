@@ -219,10 +219,11 @@ The plan names the IDs for the elements an issue adds. The acceptance writer use
 
 ### Flow change requests
 
-The developer may not edit a flow. When it thinks one is wrong, it says so in `flow_change_request` in its report. The engine then asks the acceptance writer to rule:
+The developer may not edit a flow. When it thinks one is wrong, it says so in `flow_change_request` in its report. A request is only for a flow that is wrong or can't be met as written, never for an extra flow a reviewer suggested. The engine then asks the acceptance writer to rule, even when that pass changed no file:
 
 - **Accept**: the writer edits the flow. It may change only the flows the issue lists, and only use IDs that are in the code. The engine commits the change as its own commit, and verify and review judge that commit.
-- **Reject**: the code must change. The issue goes back to the developer with the writer's reason, as a fix round.
+- **Reject**, when the same pass changed code: the flow stands, and that code goes on to verify as it is. If a later check fails, the developer's next fix round is told its request was turned down, with the writer's reason.
+- **Reject**, when the pass changed no file: the code must change. The issue goes back to the developer with the writer's reason, as a fix round.
 
 A run that ends blocked records why, labels the issue `blocked` and keeps the worktree.
 
