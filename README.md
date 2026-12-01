@@ -124,7 +124,7 @@ What the engine does itself, and no workflow file can turn off:
 
 - Only the engine commits, pushes and opens pull requests. Agents are confined to the worktree and get no git or network commands. See "How agents are confined".
 - After acceptance: the writer must have written exactly the flow files the issue names as new, and nothing else. A flow may use only plain Maestro commands: no AI commands and no scripts. Every ID a flow looks for must be in the issue's list, declared by the writer as added, or already in the code.
-- After develop: git history must be untouched, `.maestro/` must be untouched, every changed file must be inside the issue's scope, and every accessibility ID must appear as a string literal inside that scope.
+- After develop: git history must be untouched, `.maestro/` must be untouched, every changed file must be inside the issue's scope, and every accessibility ID must appear as a string literal somewhere in the app's code. An ID an earlier issue made on a screen outside the scope, such as a tab bar, counts where it is.
 - After every step: the branch must still be at the engine's latest commit, with a clean tree.
 - The reviewer must name the commit it judged, and it must be that commit.
 - Agent output must match its JSON schema. One retry, then the step fails.

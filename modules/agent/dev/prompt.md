@@ -20,6 +20,8 @@ A change to any other file fails the run. If the work can't be done inside these
 
 {{accessibility_ids}}
 
+Each ID must appear in the code as a string literal, exactly as written, for example `.accessibilityIdentifier("home.screen.title")`. Never build one by string interpolation: the engine and the flows look for the exact text. An ID that a screen outside your scope already has is done: leave it, and add no constant or copy of it.
+
 ## Research
 
 {{research}}

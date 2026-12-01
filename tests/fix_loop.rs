@@ -262,6 +262,8 @@ case "$STUB_DEV" in
   commits-itself)
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
     git add -A && git commit --quiet -m "by the developer" ;;
+  adds-its-id)
+    printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift ;;
   null-as-text)
     # Some models write the JSON string "null" where the schema allows null.
     printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
@@ -877,6 +879,49 @@ fn a_rejected_flow_change_sends_the_developer_back_to_the_code() {
     let prompt = trial.stub("codex.prompt.2");
     assert!(prompt.contains("rejected your flow change request"), "{prompt}");
     assert!(prompt.contains("the criteria require that assertion"), "{prompt}");
+    assert!(prompt.contains("at the `develop` step"), "{prompt}");
+}
+
+/// An issue that adds `a.b` and whose flows also use `tabs.bar.home`, the
+/// ID of a tab bar outside its scope.
+const ISSUE_USING_A_TAB_ID: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"The element can be tapped\"],\"flows\":[],\"accessibility_ids\":[\"a.b\",\"tabs.bar.home\"]} -->\n\nAdd the element.\n";
+
+/// A trial of that issue. With `tab_bar`, an earlier issue already made the
+/// tab bar, in `App/Tabs.swift`.
+fn tab_id_trial(name: &str, tab_bar: bool) -> Trial {
+    let workflow = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n  - verify:  { module: check/verify }\n  - review:  { module: agent/review, vendor: claude }\non_fail:\n  verify: develop\n  review: develop\nlimits:\n  fix_rounds: 1\n";
+    let trial = Trial::build(name, workflow, ISSUE_USING_A_TAB_ID);
+    if tab_bar {
+        let repo = trial.dir.join("repo");
+        fs::create_dir_all(repo.join("App")).unwrap();
+        fs::write(repo.join("App/Tabs.swift"), "Tab(\"Home\").accessibilityIdentifier(\"tabs.bar.home\")\n").unwrap();
+        trial.git(&repo, &["add", "-A"]);
+        trial.git(&repo, &["commit", "--quiet", "-m", "an earlier issue's tab bar"]);
+        trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
+    }
+    trial
+}
+
+#[test]
+fn an_id_an_earlier_issue_made_outside_the_scope_counts_as_implemented() {
+    let trial = tab_id_trial("id-elsewhere", true);
+    let (output, text) = trial.factory(&["--no-pr"], &[("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve")]);
+    assert!(output.status.success(), "{text}");
+    assert!(!text.contains("ids-implemented gate"), "{text}");
+    assert_eq!(trial.commits(), vec!["feat(a): attempt 1"]);
+    assert_eq!(trial.stub("codex.prompt.2"), "", "a fix round was spent");
+    // The developer is told how the IDs are checked, and to leave existing ones alone.
+    let prompt = trial.stub("codex.prompt.1");
+    assert!(prompt.contains("as a string literal"), "{prompt}");
+    assert!(prompt.contains("already has is done"), "{prompt}");
+}
+
+#[test]
+fn an_id_found_nowhere_in_the_code_sends_the_developer_back() {
+    let trial = tab_id_trial("id-nowhere", false);
+    let (_, text) = trial.factory(&["--no-pr"], &[("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve")]);
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("not string literals anywhere in the app's code: [\"tabs.bar.home\"]"), "{prompt}\n{text}");
     assert!(prompt.contains("at the `develop` step"), "{prompt}");
 }
 

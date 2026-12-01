@@ -1180,17 +1180,20 @@ impl Run<'_> {
         }
         self.gate("scope", None)?;
         println!("  scope gate: {} file(s), all inside scope", changed.len());
-        // The IDs belong to elements this issue adds, so they must be in its scope.
+        // Flows also use IDs that earlier issues made, on screens outside this
+        // issue's scope, such as a tab bar. So an ID counts wherever the
+        // app's code has it, as the acceptance step counts it. The flows
+        // check that it is on the right element.
         let mut absent: Vec<&String> = Vec::new();
         for id in &self.ids {
-            if !git::in_code(&self.worktree, &format!("\"{id}\""), &self.issue.marker.scope)? {
+            if !git::in_code(&self.worktree, &format!("\"{id}\""), &[])? {
                 absent.push(id);
             }
         }
         if !absent.is_empty() {
             return self.rework(
                 "ids-implemented",
-                format!("these accessibility IDs are not string literals anywhere in the issue's scope: {absent:?}. Flows find elements by exactly these IDs.{earlier}"),
+                format!("these accessibility IDs are not string literals anywhere in the app's code: {absent:?}. Flows find elements by exactly these IDs.{earlier}"),
             );
         }
         self.gate("ids-implemented", None)?;
