@@ -112,7 +112,7 @@ The rest of the body repeats the same data as markdown for people.
    - **review**: one read-only agent call, by a different vendor from the developer.
    - **full**: the repo's plain `./verify.sh`, once, after the review approves. It runs every flow, split across up to three free simulators. A failure goes back to the developer like any other.
 3. The engine's own steps, which are not in `factory.yaml`:
-   - **sync**: if the default branch moved, merge it in and run every step after develop again.
+   - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was.
    - **pr**: push, and open the pull request with the verified commit, the flows, the verify result and the review verdict in its body.
    - **github**: wait for the checks and the review on the pull request's head commit.
    - **merge**: merge at exactly that commit, then delete the branch and the worktree.
@@ -152,7 +152,7 @@ What the engine does itself, and no workflow file can turn off:
 
 ### Fix rounds
 
-A failure the developer can fix sends the issue back to the dev step. The developer continues its own session, so it keeps what it learned, and is told what failed. Every step after it then runs again on the new commit: verify first, then a fresh review. No verdict carries over from an earlier commit.
+A failure the developer can fix sends the issue back to the dev step. The developer continues its own session, so it keeps what it learned, and is told what failed. Every step after it then runs again on the new commit: verify first, then a fresh review, then the full run where the workflow has one. No verdict carries over from an earlier commit, except a review of a change that is still the same after a clean merge of the base branch.
 
 | What failed | The developer is told |
 | --- | --- |

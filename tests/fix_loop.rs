@@ -259,6 +259,15 @@ case "$STUB_DEV" in
       git clone --quiet "$STUB_DIR/../origin.git" "$STUB_DIR/elsewhere"
       ( cd "$STUB_DIR/elsewhere" && echo "from another issue" > Other.txt && git add -A && git commit --quiet -m "feat: another issue" && git push --quiet origin dev )
     fi ;;
+  base-moves-then-changes)
+    # As base-moves, then a fix round that changes the issue's own code.
+    if [ "$n" = 1 ]; then
+      printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+      git clone --quiet "$STUB_DIR/../origin.git" "$STUB_DIR/elsewhere"
+      ( cd "$STUB_DIR/elsewhere" && echo "from another issue" > Other.txt && git add -A && git commit --quiet -m "feat: another issue" && git push --quiet origin dev )
+    else
+      echo "// round $n" >> Sources/A.swift
+    fi ;;
   commits-itself)
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
     git add -A && git commit --quiet -m "by the developer" ;;
@@ -1362,23 +1371,35 @@ fn a_green_check_without_a_verdict_for_this_commit_is_not_an_approval() {
 }
 
 #[test]
-fn a_base_branch_that_moved_is_merged_in_and_everything_is_judged_again() {
+fn a_base_branch_that_moved_is_merged_in_and_verified_again_without_a_second_review() {
     let trial = Trial::build("moved", &github_workflow(2), ISSUE_BODY);
     let (output, text) = trial.run_to_github("base-moves", "green", &[]);
     assert!(output.status.success(), "{text}");
     assert!(text.contains("dev moved 1 time(s) during the run and was merged in"), "{text}");
     assert_eq!(trial.pushed(), vec!["feat(a): attempt 1", "merge: dev into factory/issue-7-a"]);
 
-    // Verify and review ran again on the merge commit, without the developer.
+    // Verify ran again on the merge commit, without the developer.
     assert_eq!(trial.stub("codex.count"), "1");
     assert_eq!(trial.log().matches("\"step\":\"verify\"").count(), 2);
-    assert_eq!(trial.stub("claude.count"), "2");
-    // The second review judged the merge commit, and its diff holds only this
-    // issue's change, not what came in from dev.
-    let review = trial.stub("claude.prompt.2");
-    assert!(review.contains(&format!("Commit under review: `{}`", trial.pushed_head())), "{review}");
-    assert!(review.contains("Sources/A.swift") && !review.contains("Other.txt"), "{review}");
+    // The reviewer judges only this issue's own change, which a clean merge
+    // of dev leaves as it was. That change was already approved, so it isn't
+    // reviewed a second time.
+    assert_eq!(trial.stub("claude.count"), "1");
+    assert!(text.contains("review: skipped, this issue's own change is unchanged since"), "{text}");
     assert_eq!(trial.json("merge.json")["sha"].as_str().unwrap(), trial.pushed_head());
+}
+
+#[test]
+fn a_change_that_differs_after_a_sync_is_reviewed_again() {
+    // A fix round after the sync changes the issue's own code, so the
+    // approval of the earlier change no longer covers it.
+    let trial = Trial::build("moved-then-changed", &github_workflow(2), ISSUE_BODY);
+    let (output, text) = trial.run_to_github("base-moves-then-changes", "red-once", &[]);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(trial.stub("codex.count"), "2");
+    // One review of the first change, none after the sync, and one of the
+    // changed code after the fix round.
+    assert_eq!(trial.stub("claude.count"), "2");
 }
 
 #[test]

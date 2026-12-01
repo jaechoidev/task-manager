@@ -59,6 +59,25 @@ pub fn diff(worktree: &Path, base: &str, head: &str) -> Result<String> {
     git(worktree, &["diff", base, head])
 }
 
+/// What a diff changes, ignoring line numbers and whitespace: two diffs with
+/// the same patch ID make the same change. Empty for an empty diff.
+pub fn patch_id(worktree: &Path, diff: &str) -> Result<String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["patch-id", "--stable"])
+        .current_dir(worktree)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("running git patch-id")?;
+    child.stdin.take().context("git patch-id has no input")?.write_all(diff.as_bytes())?;
+    let out = child.wait_with_output().context("running git patch-id")?;
+    if !out.status.success() {
+        bail!("git patch-id failed");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or("").to_string())
+}
+
 /// Whether `ancestor` is contained in `descendant`.
 pub fn is_ancestor(worktree: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     let status = Command::new("git")
@@ -114,6 +133,18 @@ pub fn in_code(worktree: &Path, needle: &str, paths: &[String]) -> Result<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_id_names_the_change_whatever_its_line_numbers() {
+        let at = |line: usize, text: &str| format!("diff --git a/A.swift b/A.swift\n--- a/A.swift\n+++ b/A.swift\n@@ -{line},1 +{line},2 @@\n context\n+{text}\n");
+        let dir = std::env::temp_dir();
+        let one = patch_id(&dir, &at(3, "let a = 1")).unwrap();
+        assert!(!one.is_empty());
+        // The same change, moved down by lines another merge added.
+        assert_eq!(patch_id(&dir, &at(40, "let a = 1")).unwrap(), one);
+        assert_ne!(patch_id(&dir, &at(3, "let a = 2")).unwrap(), one);
+        assert_eq!(patch_id(&dir, "").unwrap(), "");
+    }
 
     #[test]
     fn ids_are_found_in_code_but_not_in_flows_plans_or_prose() {

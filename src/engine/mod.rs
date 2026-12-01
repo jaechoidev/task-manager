@@ -238,6 +238,10 @@ struct Progress {
     ruling: Option<(Ruling, Option<String>)>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
+    /// The patch ID of the issue's own change when the reviewer last approved
+    /// it. A review of the same change is skipped.
+    #[serde(default)]
+    approved_patch: Option<String>,
     #[serde(default)]
     carried: Vec<String>,
 }
@@ -369,6 +373,9 @@ struct Run<'a> {
     rejection: Option<String>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
+    /// The patch ID of the issue's own change when the reviewer last approved
+    /// it. A clean merge of the base branch leaves it as it was.
+    approved_patch: Option<String>,
     /// Flows a full run failed, as repo paths. Every round runs them too,
     /// until a full run passes.
     carried: Vec<String>,
@@ -633,6 +640,7 @@ impl Run<'_> {
             ruling: self.ruling.clone(),
             verify: self.verify.clone(),
             review: self.review.clone(),
+            approved_patch: self.approved_patch.clone(),
             carried: self.carried.clone(),
         };
         // Written whole or not at all, so a crash never leaves half a file.
@@ -674,6 +682,7 @@ impl Run<'_> {
         self.ruling = progress.ruling;
         self.verify = progress.verify;
         self.review = progress.review;
+        self.approved_patch = progress.approved_patch;
         self.carried = progress.carried;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
@@ -1599,6 +1608,17 @@ impl Run<'_> {
         // is no longer everything since the commit the branch started from.
         let from = git::git(&self.worktree, &["merge-base", &self.base_ref, &head]).unwrap_or_else(|_| self.base_sha.clone());
         let mut diff = git::diff(&self.worktree, &from, &head)?;
+        // The reviewer judges only this issue's own change. A clean merge of
+        // the base branch leaves that change as it was, so a change the
+        // reviewer already approved isn't reviewed again.
+        let patch = git::patch_id(&self.worktree, &diff)?;
+        let approved = self.review.as_ref().is_some_and(|(_, v)| v.verdict == "approve");
+        if approved && !patch.is_empty() && self.approved_patch.as_deref() == Some(patch.as_str()) {
+            let sha = self.review.as_ref().map(|(_, v)| v.head_sha.trim().to_string()).unwrap_or_default();
+            println!("  {}: skipped, this issue's own change is unchanged since `{}` was approved", step.name, &sha[..sha.len().min(10)]);
+            self.note(step, "skipped")?;
+            return Ok(Outcome::Pass);
+        }
         if diff.len() > MAX_DIFF_CHARS {
             let cut = (0..=MAX_DIFF_CHARS).rev().find(|&i| diff.is_char_boundary(i)).unwrap_or(0);
             diff.truncate(cut);
@@ -1644,6 +1664,7 @@ impl Run<'_> {
         }
         let vendor = by.provider;
         println!("  {}: {} by {vendor}", step.name, verdict.verdict);
+        self.approved_patch = if verdict.verdict == "approve" { Some(patch) } else { None };
         let result = match verdict.verdict.as_str() {
             "approve" => Outcome::Pass,
             "changes" => {
@@ -2264,6 +2285,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         rejection: None,
         verify: None,
         review: None,
+        approved_patch: None,
         carried: Vec::new(),
     };
 
