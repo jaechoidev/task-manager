@@ -20,6 +20,9 @@ pub mod issue;
 pub mod judgment;
 pub mod ledger;
 pub mod lock;
+// Only its tests use it until `/v1/usage` reports costs.
+#[allow(dead_code)]
+pub mod prices;
 pub mod proc;
 pub mod providers;
 pub mod providers_edit;

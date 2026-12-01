@@ -1,6 +1,7 @@
 //! Settings of this machine, in `<home>/config.yaml`. They are about the
 //! machine, not about a project, so they are not in any repository.
 
+use super::prices::Price;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,6 +22,14 @@ pub struct Config {
     /// added. That order decides who goes first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectEntry>,
+    /// API prices by model name, over the engine's own: an entry here
+    /// replaces the engine's price for that model, or adds one it lacks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prices: BTreeMap<String, Price>,
+    /// `<vendor>/<started_as>` to a model name, as `glm/haiku` to
+    /// `glm-5.3-flash`, over the engine's own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub price_aliases: BTreeMap<String, String>,
 }
 
 /// One project on this machine: a checkout of its repository.
@@ -67,7 +76,7 @@ impl Config {
     pub fn save(&self, home: &Path) -> Result<()> {
         std::fs::create_dir_all(home)?;
         let text = crate::yaml::to_string(self).map_err(|e| anyhow::anyhow!(e))?;
-        let header = "# Settings of this machine, written by `factory capacity --write` and `factory project`.\n# pools: how many of each resource may be in use at once, across every project.\n# projects: what `factory schedule` works on, first one first.\n";
+        let header = "# Settings of this machine, written by `factory capacity --write` and `factory project`.\n# pools: how many of each resource may be in use at once, across every project.\n# projects: what `factory schedule` works on, first one first.\n# prices, price_aliases: API prices in dollars per million tokens, over the engine's own.\n";
         std::fs::write(Config::file(home), format!("{header}{text}")).with_context(|| format!("writing {}", Config::file(home).display()))
     }
 
@@ -118,7 +127,7 @@ mod tests {
         let empty = Config::load(&home).unwrap();
         assert_eq!((empty.pool("simulator"), empty.vendor_pool("codex")), (1, None));
 
-        let mut config = Config { handoffs: Some("~/Notes/Handoffs".into()), pools: BTreeMap::new(), projects: Vec::new() };
+        let mut config = Config { handoffs: Some("~/Notes/Handoffs".into()), ..Config::default() };
         // Projects keep the order they were added in. Adding one again changes it in place.
         assert!(config.add_project(ProjectEntry { dir: "/code/a".into(), label: None, max_parallel: None }));
         assert!(config.add_project(ProjectEntry { dir: "/code/b".into(), label: Some("now".into()), max_parallel: Some(1) }));
@@ -140,6 +149,45 @@ mod tests {
         std::fs::write(home.join("config.yaml"), "pools: [1, 2]\n").unwrap();
         assert!(Config::load(&home).is_err());
         std::fs::write(home.join("config.yaml"), "pool:\n  simulator: 3\n").unwrap();
+        assert!(Config::load(&home).unwrap_err().to_string().contains("unknown field"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn prices_in_the_config_override_and_add() {
+        use crate::engine::prices::Prices;
+        let home = std::env::temp_dir().join(format!("factory-config-prices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.yaml"),
+            "prices:\n  glm-5.3: {input: 1, cached: 0.5, output: 2}\n  my-model: {input: 3.0, cached: 0.3, output: 9.0}\nprice_aliases:\n  glm/haiku: my-model\n  codex/fast: glm-5.3\n",
+        )
+        .unwrap();
+        let config = Config::load(&home).unwrap();
+        let ours = Price { input: 1.0, cached: 0.5, output: 2.0 };
+        let mine = Price { input: 3.0, cached: 0.3, output: 9.0 };
+        assert_eq!((config.prices.get("glm-5.3"), config.price_aliases.get("glm/haiku").map(String::as_str)), (Some(&ours), Some("my-model")));
+
+        let prices = Prices::with_config(&config);
+        // An entry replaces the engine's price for the same model, and adds
+        // a model the engine doesn't know.
+        assert_eq!(prices.for_call("glm", None, Some("glm-5.3")), Some(ours));
+        assert_eq!(prices.for_call("other", Some("my-model"), None), Some(mine));
+        // So does an alias.
+        assert_eq!(prices.for_call("glm", Some("haiku"), None), Some(mine));
+        assert_eq!(prices.for_call("codex", Some("fast"), None), Some(ours));
+        // What the config leaves alone keeps the engine's price.
+        assert_eq!(prices.for_call("claude", Some("opus"), None), Prices::defaults().for_call("claude", Some("opus"), None));
+
+        // They survive a round trip, and a config without them writes neither.
+        config.save(&home).unwrap();
+        assert_eq!(Config::load(&home).unwrap(), config);
+        Config::default().save(&home).unwrap();
+        assert!(!std::fs::read_to_string(home.join("config.yaml")).unwrap().lines().any(|line| line.starts_with("price")));
+
+        // A misspelled price is an error, not a price of nothing.
+        std::fs::write(home.join("config.yaml"), "prices:\n  glm-5.3: {input: 1, cahced: 0.5, output: 2}\n").unwrap();
         assert!(Config::load(&home).unwrap_err().to_string().contains("unknown field"));
         let _ = std::fs::remove_dir_all(&home);
     }
