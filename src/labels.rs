@@ -9,10 +9,17 @@ pub struct LabelDef {
     pub plan: bool,
 }
 
+/// On every issue and pull request factory makes. Anything without it was made by a person.
+pub const FACTORY: &str = "factory";
+/// On a person-made issue that went into a factory plan, so it isn't collected twice.
+pub const COLLECTED: &str = "collected";
+
 pub const LABELS: &[LabelDef] = &[
     LabelDef { name: "today", color: "0e8a16", description: "Picked for the task manager to run", plan: false },
     LabelDef { name: "in-progress", color: "fbca04", description: "The task manager is working on this issue", plan: false },
     LabelDef { name: "blocked", color: "d73a4a", description: "Waiting for a human decision", plan: false },
+    LabelDef { name: FACTORY, color: "006b75", description: "Made by factory", plan: false },
+    LabelDef { name: COLLECTED, color: "c5def5", description: "Collected into a factory plan", plan: false },
     LabelDef { name: "needs-sim", color: "5319e7", description: "Needs the iOS simulator lock", plan: true },
     LabelDef { name: "needs-research", color: "1d76db", description: "Research runs before development", plan: true },
     LabelDef { name: "size:S", color: "c2e0c6", description: "Small change", plan: true },
@@ -30,6 +37,28 @@ pub fn is_state_label(name: &str) -> bool {
     LABELS.iter().any(|l| !l.plan && l.name == name)
 }
 
+/// True for the labels factory sets to mark where an issue came from.
+pub fn is_marker_label(name: &str) -> bool {
+    name == FACTORY || name == COLLECTED
+}
+
 pub fn plan_label_names() -> Vec<&'static str> {
     LABELS.iter().filter(|l| l.plan).map(|l| l.name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factory_and_collected_are_labels_a_plan_cannot_set() {
+        for name in [FACTORY, COLLECTED] {
+            assert!(LABELS.iter().any(|l| l.name == name), "{name} is not in LABELS");
+            assert!(!is_plan_label(name), "{name} is a plan label");
+            assert!(is_marker_label(name), "{name} is not a marker label");
+        }
+        assert_eq!((FACTORY, COLLECTED), ("factory", "collected"));
+        assert!(!is_marker_label("today"));
+        assert!(!is_marker_label("size:S"));
+    }
 }

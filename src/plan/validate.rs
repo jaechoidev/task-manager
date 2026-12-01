@@ -232,7 +232,9 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
 
             let mut sizes = 0;
             for name in &issue.labels {
-                if labels::is_state_label(name) {
+                if labels::is_marker_label(name) {
+                    err(&subject, format!("label '{name}' is set by factory, not by a plan"));
+                } else if labels::is_state_label(name) {
                     err(&subject, format!("label '{name}' tracks state and can't be set in a plan"));
                 } else if !labels::is_plan_label(name) {
                     err(
@@ -741,6 +743,25 @@ issues:
         assert!(found.iter().any(|m| m.contains("more than one size label")), "{found:?}");
         assert!(found.iter().any(|m| m.contains("label 'today' tracks state")), "{found:?}");
         assert!(found.iter().any(|m| m.contains("unknown label 'nope'")), "{found:?}");
+    }
+
+    #[test]
+    fn a_plan_cannot_set_the_factory_or_collected_label() {
+        let text = r#"
+plan: marker-v1
+title: Markers
+issues:
+  - {key: a, title: A, scope: [a/], accept: [x], labels: [factory]}
+  - {key: b, title: B, scope: [b/], accept: [x], labels: [collected]}
+"#;
+        let found = messages(&check(&[("marker-v1", text)]));
+        assert_eq!(
+            found,
+            vec![
+                "marker-v1/a: label 'factory' is set by factory, not by a plan",
+                "marker-v1/b: label 'collected' is set by factory, not by a plan",
+            ]
+        );
     }
 
     #[test]
