@@ -406,10 +406,8 @@ func usageDays(_ hours: [UsageHour], calendar: Calendar, range: UsageRange, now:
     struct Key: Hashable { var day: Date; var vendor: String }
     let first = range.firstDay(calendar: calendar, now: now)
     var sums: [Key: UsageDay] = [:]
-    for hour in hours where hour.calls > 0 {
-        guard let start = hour.start else { continue }
-        let day = calendar.startOfDay(for: start)
-        if let first, day < first { continue }
+    for hour in hours {
+        guard let day = localDay(hour, calendar: calendar, from: first) else { continue }
         let key = Key(day: day, vendor: hour.vendor)
         var sum = sums[key] ?? UsageDay(day: day, vendor: hour.vendor, tokens: 0, costUsd: 0)
         sum.tokens += hour.tokensIn + hour.tokensOut
@@ -417,6 +415,66 @@ func usageDays(_ hours: [UsageHour], calendar: Calendar, range: UsageRange, now:
         sums[key] = sum
     }
     return sums.values.sorted { ($0.day, $0.vendor) < ($1.day, $1.vendor) }
+}
+
+/// The start of the local day an hour's calls count on. Nil for an hour
+/// with no calls, one that is not an hour, or one before `first`.
+private func localDay(_ hour: UsageHour, calendar: Calendar, from first: Date?) -> Date? {
+    guard hour.calls > 0, let start = hour.start else { return nil }
+    let day = calendar.startOfDay(for: start)
+    if let first, day < first { return nil }
+    return day
+}
+
+/// The hours in the range as a CSV file: one row per local day, project and
+/// vendor, sorted that way. Days are counted as the chart counts them.
+/// Costs are the estimates in US dollars, with cents.
+func usageCSV(_ hours: [UsageHour], calendar: Calendar, range: UsageRange, now: Date) -> String {
+    struct Key: Hashable { var day: Date; var repo: String; var vendor: String }
+    struct Sum { var calls = 0, tokensIn = 0, tokensCached = 0, tokensOut = 0, costUsd = 0.0 }
+    let first = range.firstDay(calendar: calendar, now: now)
+    var sums: [Key: Sum] = [:]
+    for hour in hours {
+        guard let day = localDay(hour, calendar: calendar, from: first) else { continue }
+        let key = Key(day: day, repo: hour.repo, vendor: hour.vendor)
+        var sum = sums[key, default: Sum()]
+        sum.calls += hour.calls
+        sum.tokensIn += hour.tokensIn
+        sum.tokensCached += hour.tokensCached
+        sum.tokensOut += hour.tokensOut
+        sum.costUsd += hour.costUsd
+        sums[key] = sum
+    }
+    var lines = ["day,project,vendor,calls,tokens_in,tokens_cached,tokens_out,estimated_cost_usd"]
+    for (key, sum) in sums.sorted(by: { ($0.key.day, $0.key.repo, $0.key.vendor) < ($1.key.day, $1.key.repo, $1.key.vendor) }) {
+        let fields = [
+            dayName(key.day, calendar: calendar), key.repo, key.vendor, "\(sum.calls)",
+            "\(sum.tokensIn)", "\(sum.tokensCached)", "\(sum.tokensOut)", String(format: "%.2f", sum.costUsd),
+        ]
+        lines.append(fields.map(csvField).joined(separator: ","))
+    }
+    return lines.joined(separator: "\n") + "\n"
+}
+
+/// The name the export offers: `factory-usage-owner-name-2026-12-01.csv` for
+/// the project picked, or `factory-usage-all-...` for every project, with
+/// the local day. A file name cannot hold a slash, so it becomes a dash.
+func usageCSVFileName(project: String?, calendar: Calendar, now: Date) -> String {
+    let who = project.map { $0.replacingOccurrences(of: "/", with: "-") } ?? "all"
+    return "factory-usage-\(who)-\(dayName(now, calendar: calendar)).csv"
+}
+
+/// A day on the calendar's clock, such as `2026-11-30`.
+private func dayName(_ date: Date, calendar: Calendar) -> String {
+    let parts = calendar.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+}
+
+/// A CSV field, in double quotes when it holds a comma, a quote or a line
+/// break. A quote inside is doubled.
+private func csvField(_ value: String) -> String {
+    guard value.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) else { return value }
+    return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
 }
 
 /// A token count in a few characters: `812`, `45.3k`, `2.1M`.

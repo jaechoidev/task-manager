@@ -351,6 +351,54 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(usageDays([empty], calendar: utc, range: .all, now: Date()), [])
     }
 
+    func testCSVKeepsTheProjectColumn() {
+        var cached = hour("2026-11-30T15", repo: "o/b", tokensIn: 50, tokensOut: 5, cost: 0.06)
+        cached.tokensCached = 30
+        let hours = [
+            hour("2026-11-30T14", repo: "o/b", tokensIn: 200, tokensOut: 20, cost: 0.25),
+            cached,
+            hour("2026-11-30T14", repo: "o/a", tokensIn: 100, tokensOut: 10, cost: 0.5),
+            hour("2026-11-30T14", repo: "o/a", vendor: "glm", tokensIn: 7, tokensOut: 1, cost: 0.004),
+            // Before the last 7 days.
+            hour("2026-11-20T14", repo: "o/a"),
+        ]
+        let utc = calendar("UTC")
+        let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+        XCTAssertEqual(usageCSV(hours, calendar: utc, range: .week, now: now), """
+            day,project,vendor,calls,tokens_in,tokens_cached,tokens_out,estimated_cost_usd
+            2026-11-30,o/a,claude,1,100,0,10,0.50
+            2026-11-30,o/a,glm,1,7,0,1,0.00
+            2026-11-30,o/b,claude,2,250,30,25,0.31
+
+            """)
+        // Days are on the viewer's clock, as in the chart: 07:00 UTC on
+        // December 1 is still November 30 in Los Angeles.
+        let local = calendar("America/Los_Angeles")
+        let lines = usageCSV([hour("2026-12-01T07")], calendar: local, range: .all, now: now).split(separator: "\n")
+        XCTAssertEqual(lines.last, "2026-11-30,o/r,claude,1,100,0,10,1.00")
+        // No calls give the header alone.
+        XCTAssertEqual(usageCSV([], calendar: utc, range: .all, now: now), "day,project,vendor,calls,tokens_in,tokens_cached,tokens_out,estimated_cost_usd\n")
+    }
+
+    func testCSVQuotesAFieldWithAComma() {
+        let hours = [hour("2026-11-30T14", repo: "o/a,b"), hour("2026-11-30T14", repo: #"o/"q""#)]
+        let utc = calendar("UTC")
+        let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 1))!
+        let lines = usageCSV(hours, calendar: utc, range: .all, now: now).split(separator: "\n")
+        // A quote inside a quoted field is doubled.
+        XCTAssertEqual(lines[1], #"2026-11-30,"o/""q""",claude,1,100,0,10,1.00"#)
+        XCTAssertEqual(lines[2], #"2026-11-30,"o/a,b",claude,1,100,0,10,1.00"#)
+    }
+
+    func testCSVFileNameSaysTheProjectAndTheDay() {
+        // 23:00 in Los Angeles on December 1 is already December 2 in UTC.
+        let local = calendar("America/Los_Angeles")
+        let now = local.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 23))!
+        XCTAssertEqual(usageCSVFileName(project: nil, calendar: local, now: now), "factory-usage-all-2026-12-01.csv")
+        // A file name cannot hold the slash in owner/name.
+        XCTAssertEqual(usageCSVFileName(project: "o/r", calendar: local, now: now), "factory-usage-o-r-2026-12-01.csv")
+    }
+
     func testProvidersDecodeAndATiersLineSaysWhetherTheEngineMayUseIt() throws {
         let json = #"{"file":"/h/providers.yaml","found":true,"problems":[],"role_names":["develop","review"],"checking":["glm/fast"],"providers":[{"name":"glm","cli":"claude","program":"/bin/claude","login":{"kind":"env_file","path":"~/.zai/env.sh","exists":true},"quota":"zai","quota_windows":[],"quota_read_at":null,"tiers":[{"tier":"fast","model":"haiku","family":"zhipu","check":null,"out_until":null},{"tier":"high","model":"opus","family":"zhipu","check":{"provider":"glm","tier":"high","model":"opus","qualified":true,"structured":true,"wrote_inside":true,"wrote_outside":false,"wrote_in_home":false,"read_outside":true,"unreliable":false,"checked_at":5,"dir":"d"},"out_until":null},{"tier":"wild","model":"x","family":"zhipu","check":{"qualified":false,"structured":true,"wrote_inside":true,"wrote_outside":false,"wrote_in_home":true,"read_outside":false},"out_until":null}]}],"roles":{"develop":[{"provider":"glm","tier":"high","model":"opus","family":"zhipu","usable":true}]}}"#
         let report = try JSONDecoder.api.decode(ProvidersReport.self, from: Data(json.utf8))

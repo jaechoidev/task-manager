@@ -1,5 +1,7 @@
+import AppKit
 import Charts
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// A workflow's steps as a row of boxes, with a dashed red line from each
 /// step that can fail back to the step it returns to. `refused` names steps
@@ -158,7 +160,8 @@ struct WorkflowPane: View {
 
 /// What each plan has left and what was spent: a card per provider's plan
 /// with a button that reads them again, then calls, tokens and estimated
-/// cost per vendor for the project picked, and a chart of them per day.
+/// cost per vendor for the project picked, and a chart of them per day that
+/// can be saved as CSV.
 /// An engine that does not count tokens gets the calls and the limits only,
 /// and one without the hours gets no chart.
 struct UsagePane: View {
@@ -275,6 +278,8 @@ struct UsagePane: View {
                 Spacer(minLength: 0)
                 Segmented(label: "What the chart shows", picked: $measure)
                 Segmented(label: "How far back", picked: $range)
+                OutlineButton(title: "Export CSV", enabled: !days.isEmpty) { export(hours) }
+                    .help("Saves the days picked as a CSV file, a row per day, project and vendor.")
             }
             if days.isEmpty {
                 Text(range == .all ? "No call has a time to chart yet." : "No agent was called in the last \(range.rawValue).")
@@ -285,6 +290,25 @@ struct UsagePane: View {
             }
         }
         .frame(maxWidth: 980, alignment: .leading)
+    }
+
+    /// Asks where to save the days in the range picked as CSV, and writes
+    /// them there. Days are on this Mac's clock, as in the chart.
+    private func export(_ hours: [UsageHour]) {
+        let calendar = Calendar.current
+        let now = Date()
+        let text = usageCSV(hours, calendar: calendar, range: range, now: now)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = usageCSVFileName(project: project, calendar: calendar, now: now)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
     }
 
     private func row(_ vendor: String, _ calls: String, _ bar: (Double, Color)?, _ tokens: String, _ detail: String, _ cost: String?, _ limits: String, header: Bool, counted: Bool, warn: Bool = false) -> some View {
