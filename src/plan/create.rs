@@ -1,8 +1,10 @@
-//! Turns validated plans into GitHub issues, parent links and blocked-by links.
+//! Turns validated plans into GitHub issues, parent links and blocked-by links,
+//! then closes the person-made issues named in `from:`.
 //!
 //! Safe to rerun: every issue carries a marker with its plan ID and key, and
-//! an issue or link that already exists is left alone. Existing issues are
-//! never edited.
+//! an issue or link that already exists is left alone. Existing factory issues
+//! are never edited. A person-made issue is only commented on and closed, and
+//! only while it is open.
 
 use super::model::{Dep, IssueSpec, PlanSet};
 use super::validate::Report;
@@ -11,7 +13,7 @@ use crate::labels::{FACTORY, LABELS};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -73,6 +75,15 @@ pub struct RemoteIssue {
     pub number: u64,
     pub body: String,
     pub url: String,
+    pub open: bool,
+}
+
+/// What a number names in the repository.
+#[derive(Debug, Clone)]
+pub enum Lookup {
+    Missing,
+    PullRequest,
+    Issue(RemoteIssue),
 }
 
 pub trait Github {
@@ -88,6 +99,11 @@ pub trait Github {
     fn add_sub_issue(&self, parent: u64, child_id: u64) -> Result<()>;
     fn blocked_by_numbers(&self, number: u64) -> Result<Vec<u64>>;
     fn add_blocked_by(&self, number: u64, blocker_id: u64) -> Result<()>;
+    /// An issue or a pull request, open or closed.
+    fn issue_or_pr(&self, number: u64) -> Result<Lookup>;
+    fn comment(&self, number: u64, body: &str) -> Result<()>;
+    /// Closes the issue as completed.
+    fn close(&self, number: u64) -> Result<()>;
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,11 +127,23 @@ pub struct PlanOutcome {
     pub links_added: usize,
 }
 
+/// A person-made issue closed because the plans it was collected into now
+/// have their issues.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Closed {
+    pub number: u64,
+    /// The IDs of the plans that name it in `from:`, joined with ", ".
+    pub plan: String,
+    /// The issues it became.
+    pub into: Vec<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
     pub dry_run: bool,
     pub warnings: Vec<String>,
     pub plans: Vec<PlanOutcome>,
+    pub closed: Vec<Closed>,
 }
 
 type Key = (String, Option<String>);
@@ -304,7 +332,107 @@ pub fn create(
         });
     }
 
-    Ok(Outcome { dry_run, warnings, plans })
+    // Pass 3: person-made issues. Only now does every selected plan have its
+    // issues, so a failed create above leaves them open.
+    let closed = if dry_run {
+        Vec::new()
+    } else {
+        close_collected(set, report, selected, github, &known, &mut warnings)?
+    };
+
+    Ok(Outcome { dry_run, warnings, plans, closed })
+}
+
+/// Closes each open person-made issue named in `from:` once every entry that
+/// names it has an issue, after commenting which issues it became.
+fn close_collected(
+    set: &PlanSet,
+    report: &Report,
+    selected: &[usize],
+    github: &dyn Github,
+    known: &HashMap<Key, RemoteIssue>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Closed>> {
+    // Each number with every entry that names it, as plan ID and the issue
+    // the entry became.
+    let mut named: BTreeMap<u64, Vec<(&str, Option<u64>)>> = BTreeMap::new();
+    for &pi in selected {
+        let plan = &report.plans[pi];
+        for key in plan.batches.iter().flatten() {
+            let spec = spec_for(&set.plans[pi].file.issues, key)?;
+            let made = known.get(&(plan.id.clone(), Some(key.clone()))).map(|i| i.number);
+            for &number in &spec.from {
+                named.entry(number).or_default().push((plan.id.as_str(), made));
+            }
+        }
+    }
+
+    let mut closed = Vec::new();
+    for (number, entries) in named {
+        let Some(entries) = entries.into_iter().map(|(id, made)| made.map(|n| (id, n))).collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        // The plans in selection order, each with the issues it made.
+        let mut by_plan: Vec<(&str, Vec<u64>)> = Vec::new();
+        for (id, made) in entries {
+            match by_plan.iter_mut().find(|(p, _)| *p == id) {
+                Some((_, numbers)) => numbers.push(made),
+                None => by_plan.push((id, vec![made])),
+            }
+        }
+        for (_, numbers) in &mut by_plan {
+            numbers.sort_unstable();
+            numbers.dedup();
+        }
+        let plans = by_plan.iter().map(|(id, _)| *id).collect::<Vec<_>>().join(", ");
+
+        let issue = match github.issue_or_pr(number)? {
+            Lookup::Issue(issue) => issue,
+            Lookup::PullRequest => {
+                warnings.push(format!("{plans}: from #{number} is a pull request, so it was not closed"));
+                continue;
+            }
+            Lookup::Missing => {
+                warnings.push(format!("{plans}: from #{number} does not exist, so nothing was closed"));
+                continue;
+            }
+        };
+        if parse_marker(&issue.body).is_some() {
+            warnings.push(format!("{plans}: from #{number} is a factory issue, so it was not closed"));
+            continue;
+        }
+        if !issue.open {
+            continue;
+        }
+
+        github.comment(number, &planned_comment(&by_plan))?;
+        github.close(number)?;
+        closed.push(Closed {
+            number,
+            plan: plans,
+            into: by_plan.into_iter().flat_map(|(_, numbers)| numbers).collect(),
+        });
+    }
+    Ok(closed)
+}
+
+/// "Planned in `a-v1` as #31, #32." With more plans, each gets its own
+/// clause: "Planned in `a-v1` as #31, and in `b-v1` as #40."
+fn planned_comment(by_plan: &[(&str, Vec<u64>)]) -> String {
+    let clauses: Vec<String> = by_plan
+        .iter()
+        .map(|(id, numbers)| format!("in `{id}` as {}", issue_list(numbers)))
+        .collect();
+    let joined = match clauses.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{}, and {last}", rest.join(", ")),
+        _ => clauses.join(""),
+    };
+    format!("Planned {joined}.")
+}
+
+fn issue_list(numbers: &[u64]) -> String {
+    numbers.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")
 }
 
 /// Creates issues with the `factory` label and their plan's milestone. The
@@ -440,8 +568,7 @@ fn issue_body(
         let _ = writeln!(out, "{summary}\n");
     }
     if !spec.from.is_empty() {
-        let numbers: Vec<String> = spec.from.iter().map(|n| format!("#{n}")).collect();
-        let _ = writeln!(out, "From {}\n", numbers.join(", "));
+        let _ = writeln!(out, "From {}\n", issue_list(&spec.from));
     }
     let code = |s: &String| format!("`{}`", s.trim());
     bullet_list(&mut out, "Scope", &spec.scope.iter().map(code).collect::<Vec<_>>());
@@ -562,6 +689,9 @@ pub fn text(outcome: &Outcome) -> String {
             );
         }
     }
+    for closed in &outcome.closed {
+        let _ = writeln!(out, "closed #{}: became {} ({})", closed.number, issue_list(&closed.into), closed.plan);
+    }
     if outcome.plans.is_empty() {
         out.push_str("no plans to create\n");
     }
@@ -585,6 +715,13 @@ pub fn markdown(outcome: &Outcome) -> String {
                 status_text(outcome, issue),
                 issue.blocked_by.join(", ")
             );
+        }
+        out.push('\n');
+    }
+    if !outcome.closed.is_empty() {
+        out.push_str("## Closed\n\n| Issue | Became | Plan |\n| --- | --- | --- |\n");
+        for closed in &outcome.closed {
+            let _ = writeln!(out, "| #{} | {} | {} |", closed.number, issue_list(&closed.into), closed.plan);
         }
         out.push('\n');
     }
@@ -612,6 +749,7 @@ impl GhIssues {
             number: value.get("number")?.as_u64()?,
             body: value.get("body").and_then(|b| b.as_str()).unwrap_or("").to_string(),
             url: value.get("html_url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+            open: value.get("state").and_then(|s| s.as_str()) == Some("open"),
         })
     }
 
@@ -703,6 +841,31 @@ impl Github for GhIssues {
         gh::api("POST", &path, Some(&request))?;
         Ok(())
     }
+
+    fn issue_or_pr(&self, number: u64) -> Result<Lookup> {
+        match gh::api("GET", &format!("repos/{}/issues/{number}", self.repo), None) {
+            Ok(value) if value.get("pull_request").is_some() => Ok(Lookup::PullRequest),
+            Ok(value) => Self::remote(&value)
+                .map(Lookup::Issue)
+                .ok_or_else(|| anyhow!("GitHub returned issue #{number} without an id")),
+            Err(e) if e.is(404) || e.is(410) => Ok(Lookup::Missing),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn comment(&self, number: u64, body: &str) -> Result<()> {
+        Self::pace();
+        let request = json!({ "body": body });
+        gh::api("POST", &format!("repos/{}/issues/{number}/comments", self.repo), Some(&request))?;
+        Ok(())
+    }
+
+    fn close(&self, number: u64) -> Result<()> {
+        Self::pace();
+        let request = json!({ "state": "closed", "state_reason": "completed" });
+        gh::api("PATCH", &format!("repos/{}/issues/{number}", self.repo), Some(&request))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -729,6 +892,14 @@ mod tests {
         milestones: RefCell<Vec<String>>,
         /// Every title `milestone` was asked for.
         milestone_lookups: RefCell<Vec<String>>,
+        /// Numbers that are pull requests.
+        pull_requests: Vec<u64>,
+        /// Makes `create_issue` fail for the issue with this title.
+        create_fails: Option<&'static str>,
+        /// Every `comment` call, as number and body.
+        comments: RefCell<Vec<(u64, String)>>,
+        /// Every number `close` was called with.
+        closes: RefCell<Vec<u64>>,
     }
 
     #[derive(Debug)]
@@ -770,10 +941,13 @@ mod tests {
             self.milestones.borrow_mut().push(title.to_string());
             Ok(self.milestones.borrow().len() as u64)
         }
-        fn create_issue(&self, _title: &str, body: &str, labels: &[String], milestone: Option<u64>) -> Result<RemoteIssue> {
+        fn create_issue(&self, title: &str, body: &str, labels: &[String], milestone: Option<u64>) -> Result<RemoteIssue> {
+            if self.create_fails == Some(title) {
+                bail!("HTTP 502");
+            }
             *self.writes.borrow_mut() += 1;
-            let number = self.issues.borrow().len() as u64 + 1;
-            let issue = RemoteIssue { id: number + 1000, number, body: body.to_string(), url: format!("u/{number}") };
+            let number = self.issues.borrow().iter().map(|i| i.number).max().unwrap_or(0) + 1;
+            let issue = RemoteIssue { id: number + 1000, number, body: body.to_string(), url: format!("u/{number}"), open: true };
             self.issues.borrow_mut().push(issue.clone());
             self.created_with.borrow_mut().insert(number, CreatedWith { labels: labels.to_vec(), milestone });
             Ok(issue)
@@ -794,6 +968,40 @@ mod tests {
             self.blockers.borrow_mut().entry(number).or_default().push(self.number_of(blocker_id));
             Ok(())
         }
+        fn issue_or_pr(&self, number: u64) -> Result<Lookup> {
+            if self.pull_requests.contains(&number) {
+                return Ok(Lookup::PullRequest);
+            }
+            Ok(self.get_issue(number)?.map_or(Lookup::Missing, Lookup::Issue))
+        }
+        fn comment(&self, number: u64, body: &str) -> Result<()> {
+            *self.writes.borrow_mut() += 1;
+            self.comments.borrow_mut().push((number, body.to_string()));
+            Ok(())
+        }
+        fn close(&self, number: u64) -> Result<()> {
+            *self.writes.borrow_mut() += 1;
+            self.closes.borrow_mut().push(number);
+            if let Some(issue) = self.issues.borrow_mut().iter_mut().find(|i| i.number == number) {
+                issue.open = false;
+            }
+            Ok(())
+        }
+    }
+
+    /// An open issue a person filed by hand, so its body has no marker.
+    fn person_made(number: u64) -> RemoteIssue {
+        RemoteIssue {
+            id: number + 1000,
+            number,
+            body: "Export would help.".into(),
+            url: format!("u/{number}"),
+            open: true,
+        }
+    }
+
+    fn is_open(fake: &Fake, number: u64) -> bool {
+        fake.issues.borrow().iter().any(|i| i.number == number && i.open)
     }
 
     const PLAN: &str = r#"
@@ -1009,5 +1217,144 @@ issues:
         assert_eq!(fake.created_with.borrow()[&2].labels, vec!["size:S"]);
         assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
         assert!(outcome.warnings[0].contains("factory label"), "{:?}", outcome.warnings);
+    }
+
+    /// Two entries collected from person-made #12.
+    const COLLECTED: &str = r#"
+plan: collect-v1
+title: Collected
+issues:
+  - {key: export-csv, title: Export CSV, scope: [Sources/Export/], accept: [x], from: [12]}
+  - {key: export-button, title: Export button, scope: [Sources/History/], accept: [x], depends_on: [export-csv], from: [12]}
+"#;
+
+    #[test]
+    fn a_collected_issue_closes_once_its_issues_exist() {
+        let (set, report) = load(&[("collect-v1", COLLECTED)]);
+        let fake = Fake { issues: RefCell::new(vec![person_made(12)]), ..Fake::default() };
+        let outcome = create(&set, &report, &[0], &fake, false).unwrap();
+
+        // The parent is #13, then the two entries.
+        let made: Vec<Option<u64>> = outcome.plans[0].issues.iter().map(|i| i.number).collect();
+        assert_eq!(made, vec![Some(14), Some(15)]);
+        assert_eq!(*fake.comments.borrow(), vec![(12, "Planned in `collect-v1` as #14, #15.".to_string())]);
+        assert_eq!(*fake.closes.borrow(), vec![12]);
+        assert!(!is_open(&fake, 12));
+        assert_eq!(outcome.closed, vec![Closed { number: 12, plan: "collect-v1".into(), into: vec![14, 15] }]);
+
+        let md = markdown(&outcome);
+        assert!(md.contains("## Closed\n\n| Issue | Became | Plan |\n| --- | --- | --- |\n| #12 | #14, #15 | collect-v1 |\n"), "{md}");
+        let txt = text(&outcome);
+        assert!(txt.contains("closed #12: became #14, #15 (collect-v1)\n"), "{txt}");
+    }
+
+    #[test]
+    fn an_issue_named_by_two_plans_lists_each() {
+        let a = r#"
+plan: a-v1
+title: A
+issues:
+  - {key: a, title: A, scope: [a/], accept: [x], from: [12]}
+"#;
+        let b = r#"
+plan: b-v1
+title: B
+issues:
+  - {key: b, title: B, scope: [b/], accept: [x], from: [12]}
+"#;
+        let (set, report) = load(&[("a-v1", a), ("b-v1", b)]);
+        let fake = Fake { issues: RefCell::new(vec![person_made(12)]), ..Fake::default() };
+        let outcome = create(&set, &report, &[0, 1], &fake, false).unwrap();
+
+        // a-v1 is #13 and #14, b-v1 is #15 and #16.
+        assert_eq!(*fake.comments.borrow(), vec![(12, "Planned in `a-v1` as #14, and in `b-v1` as #16.".to_string())]);
+        assert_eq!(outcome.closed, vec![Closed { number: 12, plan: "a-v1, b-v1".into(), into: vec![14, 16] }]);
+    }
+
+    #[test]
+    fn a_rerun_leaves_a_closed_issue_alone() {
+        let (set, report) = load(&[("collect-v1", COLLECTED)]);
+        let fake = Fake { issues: RefCell::new(vec![person_made(12)]), ..Fake::default() };
+        create(&set, &report, &[0], &fake, false).unwrap();
+        let outcome = create(&set, &report, &[0], &fake, false).unwrap();
+
+        assert_eq!(fake.comments.borrow().len(), 1);
+        assert_eq!(*fake.closes.borrow(), vec![12]);
+        assert!(outcome.closed.is_empty());
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    }
+
+    #[test]
+    fn an_issue_named_by_an_entry_that_was_not_created_stays_open() {
+        let import = r#"
+plan: import-v1
+title: Import
+issues:
+  - {key: import-csv, title: Import CSV, scope: [Sources/Import/], accept: [x], from: [12]}
+"#;
+        let (set, report) = load(&[("collect-v1", COLLECTED), ("import-v1", import)]);
+        let fake = Fake {
+            issues: RefCell::new(vec![person_made(12)]),
+            create_fails: Some("Import CSV"),
+            ..Fake::default()
+        };
+        let err = create(&set, &report, &[0, 1], &fake, false).unwrap_err().to_string();
+
+        assert!(err.contains("HTTP 502"), "{err}");
+        // Both collect-v1 entries and the import-v1 parent exist, but not import-csv.
+        assert_eq!(fake.issues.borrow().len(), 5);
+        assert!(fake.comments.borrow().is_empty());
+        assert!(fake.closes.borrow().is_empty());
+        assert!(is_open(&fake, 12));
+    }
+
+    #[test]
+    fn pull_requests_missing_numbers_and_factory_issues_are_skipped() {
+        let plan = r#"
+plan: skip-v1
+title: Skip
+issues:
+  - {key: a, title: A, scope: [a/], accept: [x], from: [20, 21, 22]}
+"#;
+        let marker = Marker {
+            v: 1,
+            plan: "old-v1".into(),
+            key: Some("x".into()),
+            scope: Vec::new(),
+            accept: Vec::new(),
+            flows: Vec::new(),
+            accessibility_ids: Vec::new(),
+            depends_on: Vec::new(),
+        };
+        let factory = RemoteIssue { body: marker_line(&marker), ..person_made(22) };
+        let (set, report) = load(&[("skip-v1", plan)]);
+        let fake = Fake { issues: RefCell::new(vec![factory]), pull_requests: vec![20], ..Fake::default() };
+        let outcome = create(&set, &report, &[0], &fake, false).unwrap();
+
+        assert!(fake.comments.borrow().is_empty());
+        assert!(fake.closes.borrow().is_empty());
+        assert!(is_open(&fake, 22));
+        assert!(outcome.closed.is_empty());
+        assert_eq!(
+            outcome.warnings,
+            vec![
+                "skip-v1: from #20 is a pull request, so it was not closed",
+                "skip-v1: from #21 does not exist, so nothing was closed",
+                "skip-v1: from #22 is a factory issue, so it was not closed",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_closes_nothing() {
+        let (set, report) = load(&[("collect-v1", COLLECTED)]);
+        let fake = Fake { issues: RefCell::new(vec![person_made(12)]), ..Fake::default() };
+        let outcome = create(&set, &report, &[0], &fake, true).unwrap();
+
+        assert_eq!(*fake.writes.borrow(), 0);
+        assert!(fake.comments.borrow().is_empty());
+        assert!(fake.closes.borrow().is_empty());
+        assert!(is_open(&fake, 12));
+        assert!(outcome.closed.is_empty());
     }
 }

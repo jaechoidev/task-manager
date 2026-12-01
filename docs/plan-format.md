@@ -59,7 +59,7 @@ An unknown field is an error, so a typo like `depend_on` is caught.
 
 ## Milestones and collected issues
 
-`milestone:` names the version a plan targets. `plan create` finds the milestone with that title, open or closed, and creates it when it doesn't exist. It sets it on the parent issue and on every issue of the plan.
+`milestone:` names the version a plan targets. `plan create` finds the milestone with that title, open or closed, and creates it when it doesn't exist. It sets it on every new issue the run creates.
 
 `from:` names the issues a person filed by hand that an entry turns into work. One filed issue may become several entries, and several may become one entry. Write the numbers without `#`, because an unquoted `#12` is a YAML comment.
 
@@ -84,7 +84,7 @@ issues:
     from: [12]                  # #12 also needs this entry
 ```
 
-After the merge, `plan create` writes a line like "From #12, #15" in each new issue's body. It closes each issue named in `from:` once every entry that names it has an issue. Here #15 closes once `export-csv` exists, and #12 once both entries exist. Before closing, it comments which issues the plan made. An issue that is already closed is left alone. A factory issue is never closed this way.
+After the merge, `plan create` writes a line like "From #12, #15" in each new issue's body. It closes each issue named in `from:` once every entry that names it has an issue. Here #15 closes once `export-csv` exists, and #12 once both entries exist. Before closing, it comments which issues the plan made. An issue that is already closed is left alone. A factory issue is never closed this way. A `from:` number that is a pull request, doesn't exist, or is a factory issue is skipped, with a line about it in the report on the plan's pull request.
 
 ## How to split work
 

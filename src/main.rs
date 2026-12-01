@@ -481,7 +481,7 @@ fn run() -> Result<bool> {
                 .filter(|&i| only.as_ref().is_none_or(|o| o.contains(&set.plans[i].path.display().to_string())))
                 .collect();
             let outcome = if selected.is_empty() {
-                plan::create::Outcome { dry_run, warnings: Vec::new(), plans: Vec::new() }
+                plan::create::Outcome { dry_run, warnings: Vec::new(), plans: Vec::new(), closed: Vec::new() }
             } else {
                 let github = plan::create::GhIssues { repo: gh::resolve_repo(repo.as_deref())? };
                 println!("repository: {}", github.repo);
@@ -490,7 +490,8 @@ fn run() -> Result<bool> {
             print!("{}", plan::create::text(&outcome));
             if let Some(file) = report {
                 // Left empty when nothing changed, so a rerun doesn't comment again.
-                let changed = outcome.plans.iter().any(|p| p.links_added > 0 || p.parent.created || p.issues.iter().any(|i| i.created));
+                let changed = !outcome.closed.is_empty()
+                    || outcome.plans.iter().any(|p| p.links_added > 0 || p.parent.created || p.issues.iter().any(|i| i.created));
                 let body = if changed { plan::create::markdown(&outcome) } else { String::new() };
                 std::fs::write(&file, body).with_context(|| format!("writing {}", file.display()))?;
             }
