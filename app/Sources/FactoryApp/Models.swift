@@ -355,6 +355,20 @@ enum IssueGroup: String, CaseIterable {
     }
 }
 
+/// Which sidebar sections are folded. A person's choice is kept per section
+/// under `key`. Until there is one, only Done starts folded.
+struct SectionFolding {
+    static let foldedAtFirst: Set<IssueGroup> = [.done]
+
+    static func key(_ group: IssueGroup) -> String {
+        "sidebar.folded.\(group.rawValue)"
+    }
+
+    static func isFolded(_ group: IssueGroup, stored: [String: Bool]) -> Bool {
+        stored[key(group)] ?? foldedAtFirst.contains(group)
+    }
+}
+
 func grouped(_ issues: [Issue]) -> [(group: IssueGroup, issues: [Issue])] {
     IssueGroup.allCases.compactMap { group in
         let members = issues.filter { IssueGroup.of($0) == group }

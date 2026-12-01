@@ -25,6 +25,20 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(stateCaption(issues[0], showRepo: true), "r · Stopped at verify, pass 2")
     }
 
+    func testDoneStartsFoldedAndTheOthersOpen() {
+        XCTAssertTrue(SectionFolding.isFolded(.done, stored: [:]))
+        XCTAssertFalse(SectionFolding.isFolded(.needsAPerson, stored: [:]))
+        XCTAssertFalse(SectionFolding.isFolded(.active, stored: [:]))
+        XCTAssertFalse(SectionFolding.isFolded(.open, stored: [:]))
+    }
+
+    func testAStoredChoiceWins() {
+        let stored = [SectionFolding.key(.done): false, SectionFolding.key(.needsAPerson): true]
+        XCTAssertFalse(SectionFolding.isFolded(.done, stored: stored))
+        XCTAssertTrue(SectionFolding.isFolded(.needsAPerson, stored: stored))
+        XCTAssertEqual(SectionFolding.key(.done), "sidebar.folded.Done")
+    }
+
     func testDetailDecodesWithAndWithoutASummary() throws {
         let json = """
         {"repo":"o/r","number":7,"title":"Filter","state":"merged","stage":"merged","status":"done","waits_on":"","pass":2,"pr_url":"https://example.invalid/pull/19","head_sha":"794e","judgment":null,"failure":null,"key":"filter","run_id":"r","updated_at":"t",

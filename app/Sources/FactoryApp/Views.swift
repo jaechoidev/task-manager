@@ -67,6 +67,31 @@ struct SidebarPane: View {
     var filter: Binding<String>?
     var go: (Screen) -> Void = { _ in }
     var select: (String) -> Void = { _ in }
+    /// The sections a person folded or opened, by `SectionFolding.key`.
+    /// Kept on this machine only.
+    @State private var folding = SidebarPane.savedFolding()
+
+    /// What was saved. An image draws every section open, so nothing is read.
+    private static func savedFolding() -> [String: Bool] {
+        guard !Render.drawing else { return [:] }
+        var stored: [String: Bool] = [:]
+        for group in IssueGroup.allCases {
+            let key = SectionFolding.key(group)
+            if let folded = UserDefaults.standard.object(forKey: key) as? Bool { stored[key] = folded }
+        }
+        return stored
+    }
+
+    private func isFolded(_ group: IssueGroup) -> Bool {
+        !Render.drawing && SectionFolding.isFolded(group, stored: folding)
+    }
+
+    private func toggle(_ group: IssueGroup) {
+        let key = SectionFolding.key(group)
+        let folded = !isFolded(group)
+        folding[key] = folded
+        UserDefaults.standard.set(folded, forKey: key)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -120,22 +145,33 @@ struct SidebarPane: View {
 
     @ViewBuilder
     private func group(_ group: IssueGroup, _ members: [Issue]) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(group.rawValue)
-            Spacer()
-            Text("\(members.count)").monospacedDigit()
-        }
-        .font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
-        .padding(.horizontal, 8).padding(.top, 14).padding(.bottom, 4)
-        if members.isEmpty {
-            Text("Nothing needs you.").font(.system(size: 13)).foregroundStyle(Theme.secondary)
-                .padding(.horizontal, 8).padding(.bottom, 6)
-        }
-        ForEach(members) { issue in
-            Button { select(issue.id) } label: {
-                IssueRowView(issue: issue, selected: screen == .issue && issue.id == selected, showRepo: several, parked: parked.contains(issue.id))
+        // A folded section keeps its header and count, so a new issue still shows as a number.
+        let folded = isFolded(group)
+        Button { toggle(group) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Image(systemName: folded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .bold)).frame(width: 10)
+                Text(group.rawValue)
+                Spacer()
+                Text("\(members.count)").monospacedDigit()
             }
-            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
+            .padding(.horizontal, 8).padding(.top, 14).padding(.bottom, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(group.rawValue), \(members.count)")
+        .accessibilityValue(folded ? "Folded" : "Open")
+        if !folded {
+            if members.isEmpty {
+                Text("Nothing needs you.").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                    .padding(.horizontal, 8).padding(.bottom, 6)
+            }
+            ForEach(members) { issue in
+                Button { select(issue.id) } label: {
+                    IssueRowView(issue: issue, selected: screen == .issue && issue.id == selected, showRepo: several, parked: parked.contains(issue.id))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 }
