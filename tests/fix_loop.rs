@@ -966,8 +966,11 @@ fn a_developer_that_writes_null_as_text_asks_for_no_flow_change() {
 
 #[test]
 fn a_scoped_round_runs_only_the_issues_flows() {
-    let workflow = WORKFLOW_WITH_ACCEPTANCE.replace("module: check/verify }", "module: check/verify-flows }");
-    assert!(workflow.contains("check/verify-flows"), "{workflow}");
+    let workflow = WORKFLOW_WITH_ACCEPTANCE.replace("module: check/verify }", "module: check/verify-flows }").replace(
+        "vendor: claude }\non_fail:",
+        "vendor: claude }\n  - full:       { module: check/verify-full }\non_fail:\n  full: develop",
+    );
+    assert!(workflow.contains("check/verify-flows") && workflow.contains("  - full:"), "{workflow}");
     let trial = Trial::build("scoped", &workflow, ISSUE_WITH_FLOW);
     let (output, text) = trial.factory(&["--no-pr"], &[("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve")]);
     assert!(output.status.success(), "{text}");
@@ -988,6 +991,28 @@ fn a_round_for_an_issue_without_flows_runs_no_flow() {
     let (output, text) = trial.run("right-first-time", "approve");
     assert!(output.status.success(), "{text}");
     assert_eq!(trial.stub("verify.args"), "--only");
+    // With no full step, the agents are told the whole suite never runs.
+    let dev = trial.stub("codex.prompt.1");
+    assert!(dev.contains("runs this issue's flows each round. This workflow never runs the whole suite."), "{dev}");
+    assert_eq!(trial.stub("claude.roles"), "review");
+    let review = trial.stub("claude.prompt.1");
+    assert!(review.contains("This round ran the issue's flows. This workflow never runs the whole suite."), "{review}");
+}
+
+#[test]
+fn an_old_workflow_tells_the_agents_every_round_runs_every_flow() {
+    let trial = Trial::new("every-flow", 3);
+    let (output, text) = trial.run("right-first-time", "changes-once");
+    assert!(output.status.success(), "{text}");
+    // The first prompt, then the fix round's.
+    for file in ["codex.prompt.1", "codex.prompt.2"] {
+        let dev = trial.stub(file);
+        assert!(dev.contains("runs every flow in `.maestro/` each round."), "{dev}");
+        assert!(!dev.contains("whole suite"), "{dev}");
+    }
+    let review = trial.stub("claude.prompt.1");
+    assert!(review.contains("This round ran every flow in `.maestro/`."), "{review}");
+    assert!(!review.contains("whole suite"), "{review}");
 }
 
 /// Rounds run the issue's flows, and the full suite runs once after review.
@@ -1048,6 +1073,13 @@ fn flows_the_full_run_failed_join_the_next_rounds() {
     assert!(prompt.contains("now run in every round until a full run passes: `.maestro/b.yaml`."), "{prompt}");
     assert!(!prompt.contains("Maestro also reported"), "{prompt}");
     assert!(prompt.contains("runs this issue's flows each round"), "{prompt}");
+    // The second reviewer is told the round also ran the carried flows.
+    assert_eq!(trial.stub("claude.roles"), "review\nreview");
+    let first = trial.stub("claude.prompt.1");
+    assert!(first.contains("This round ran the issue's flows, and the whole suite runs once after this review."), "{first}");
+    let second = trial.stub("claude.prompt.2");
+    let carried = "This round ran the issue's flows and those a failed full run carried, and the whole suite runs once after this review.";
+    assert!(second.contains(carried), "{second}");
 }
 
 #[test]

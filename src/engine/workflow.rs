@@ -160,6 +160,58 @@ pub struct ModuleDef {
     pub runs_on: Option<String>,
 }
 
+impl ModuleDef {
+    /// A check of the code. Its log is the verify result that the reviewer
+    /// and the pull request show.
+    pub fn judges_code(&self) -> bool {
+        self.kind == Kind::Check && self.produces.iter().any(|p| p == "verify_log")
+    }
+
+    /// A check of the code that runs the issue's flows.
+    pub fn runs_issue_flows(&self) -> bool {
+        self.judges_code() && self.run.as_deref().unwrap_or("").contains("{{issue_flows}}")
+    }
+
+    /// A check of the code that names no flows, so it runs every flow.
+    pub fn runs_every_flow(&self) -> bool {
+        let run = self.run.as_deref().unwrap_or("");
+        self.judges_code() && !run.contains("{{issue_flows}}") && !run.contains("{{new_flows}}")
+    }
+}
+
+/// Which flows a workflow's checks of the code run, and when. The prompts
+/// say it, so no agent has to work it out from module names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyPlan {
+    /// Every round runs every flow, as `check/verify` does.
+    EveryFlow,
+    /// Rounds run the issue's flows, and every flow runs after the review.
+    IssueFlowsThenAll,
+    /// Rounds run the issue's flows, and no step runs every flow.
+    IssueFlowsOnly,
+    /// No flow runs before the review, and every flow runs after it.
+    AllAfterReview,
+    /// No step runs flows on the code.
+    NoFlows,
+}
+
+/// Reads the plan from each check's command, as `check()` does when it runs.
+pub fn verify_plan(steps: &[Step]) -> VerifyPlan {
+    // Steps after the review run only once it approves. With no review,
+    // every step runs each round.
+    let review = steps.iter().position(|s| s.def.role == Some(Role::Review)).unwrap_or(steps.len());
+    let every_before = steps[..review].iter().any(|s| s.def.runs_every_flow());
+    let every_after = steps[review..].iter().any(|s| s.def.runs_every_flow());
+    let issue = steps.iter().any(|s| s.def.runs_issue_flows());
+    match (every_before, issue, every_after) {
+        (true, _, _) => VerifyPlan::EveryFlow,
+        (false, true, true) => VerifyPlan::IssueFlowsThenAll,
+        (false, true, false) => VerifyPlan::IssueFlowsOnly,
+        (false, false, true) => VerifyPlan::AllAfterReview,
+        (false, false, false) => VerifyPlan::NoFlows,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepSpec {
@@ -588,6 +640,51 @@ on_fail:
 
         let plain = &parse(GOOD, &builtin).unwrap().steps[1].def;
         assert_eq!((plain.simulators, plain.timeout_minutes), (None, Some(20)));
+    }
+
+    /// A workflow of the dev step, then these steps, each failing back to it.
+    fn after_develop(steps: &[(&str, &str)]) -> String {
+        let mut text = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n".to_string();
+        for (name, module) in steps {
+            let vendor = if module.starts_with("agent/") { ", vendor: claude" } else { "" };
+            text.push_str(&format!("  - {name}: {{ module: {module}{vendor} }}\n"));
+        }
+        text.push_str("on_fail:\n");
+        for (name, _) in steps {
+            text.push_str(&format!("  {name}: develop\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn the_verify_plan_is_read_from_the_checks_commands() {
+        let plan = |steps: &[(&str, &str)]| verify_plan(&parse(&after_develop(steps), &builtin).unwrap().steps);
+        let verify = ("verify", "check/verify");
+        let flows = ("verify", "check/verify-flows");
+        let full = ("full", "check/verify-full");
+        let review = ("review", "agent/review");
+        assert_eq!(plan(&[verify, review]), VerifyPlan::EveryFlow);
+        assert_eq!(plan(&[flows, review, full]), VerifyPlan::IssueFlowsThenAll);
+        assert_eq!(plan(&[flows, review]), VerifyPlan::IssueFlowsOnly);
+        // A full run before the review, or with no review, runs every round.
+        assert_eq!(plan(&[flows, full, review]), VerifyPlan::EveryFlow);
+        assert_eq!(plan(&[flows, full]), VerifyPlan::EveryFlow);
+        assert_eq!(plan(&[]), VerifyPlan::NoFlows);
+
+        // A repo's own module counts by what it runs, not by its name.
+        let scoped_verify = |name: &str, file: &str| match (name, file) {
+            ("check/verify", "module.yaml") => builtin("check/verify-flows", file).map(|m| m.replace("name: verify-flows", "name: verify")),
+            _ => builtin(name, file),
+        };
+        let steps = parse(&after_develop(&[verify, review]), &scoped_verify).unwrap().steps;
+        assert_eq!(verify_plan(&steps), VerifyPlan::IssueFlowsOnly);
+        // A review that needs no verify log may come before every check.
+        let early_review = |name: &str, file: &str| match (name, file) {
+            ("agent/review", "module.yaml") => builtin(name, file).map(|m| m.replace(", verify_log]", "]")),
+            _ => builtin(name, file),
+        };
+        let steps = parse(&after_develop(&[review, full]), &early_review).unwrap().steps;
+        assert_eq!(verify_plan(&steps), VerifyPlan::AllAfterReview);
     }
 
     #[test]

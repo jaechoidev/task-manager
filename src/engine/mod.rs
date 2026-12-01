@@ -43,7 +43,7 @@ use state::{StepRecord, Store};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use workflow::{Access, Kind, Role, Step, Vendor, Workflow};
+use workflow::{Access, Kind, Role, Step, Vendor, VerifyPlan, Workflow};
 
 /// Longest diff handed to a reviewer inline. The reviewer can read the rest.
 const MAX_DIFF_CHARS: usize = 150_000;
@@ -296,6 +296,8 @@ struct Run<'a> {
     avoid_dev: Vec<String>,
     /// The workflow's dev step, to know ahead of time who is likely to develop.
     dev_step: Option<Step>,
+    /// Which flows the workflow's checks of the code run, and when.
+    verify_plan: VerifyPlan,
     repo: String,
     issue: &'a Issue,
     run_id: String,
@@ -889,6 +891,7 @@ impl Run<'_> {
         let mut flows: Vec<String> = new.iter().map(|f| format!("- `{f}`: written for this issue")).collect();
         flows.extend(existing.iter().map(|f| format!("- `{f}`: already there, and must keep passing")));
         let all: Vec<String> = new.iter().chain(existing.iter()).cloned().collect();
+        let (verify_plan, verify_plan_for_review) = self.verify_plan_text();
         vec![
             ("number", self.issue.number.to_string()),
             ("title", self.issue.title.clone()),
@@ -900,6 +903,8 @@ impl Run<'_> {
             ("new_flows", bullets(&new, true)),
             ("existing_flows", bullets(&existing, true)),
             ("issue_flows", bullets(&all, true)),
+            ("verify_plan", verify_plan),
+            ("verify_plan_for_review", verify_plan_for_review),
             ("research_file", self.research_file()),
             (
                 "research",
@@ -920,6 +925,35 @@ impl Run<'_> {
                 },
             ),
         ]
+    }
+
+    /// What the workflow's checks of the code run, as the developer is told
+    /// it, then as the reviewer is.
+    fn verify_plan_text(&self) -> (String, String) {
+        let carried = if self.carried.is_empty() { "" } else { " and those a failed full run carried" };
+        let (dev, review) = match self.verify_plan {
+            VerifyPlan::EveryFlow => (
+                "After you finish, the engine builds, runs the unit tests, and runs every flow in `.maestro/` each round.",
+                "This round ran every flow in `.maestro/`.".to_string(),
+            ),
+            VerifyPlan::IssueFlowsThenAll => (
+                "After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. After the review approves, the whole suite runs once, and a failure comes back to you.",
+                format!("This round ran the issue's flows{carried}, and the whole suite runs once after this review."),
+            ),
+            VerifyPlan::IssueFlowsOnly => (
+                "After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. This workflow never runs the whole suite.",
+                format!("This round ran the issue's flows{carried}. This workflow never runs the whole suite."),
+            ),
+            VerifyPlan::AllAfterReview => (
+                "No step runs the flows on your work before the review. After the review approves, the whole suite runs once, and a failure comes back to you.",
+                "No flow ran before this review, and the whole suite runs once after it.".to_string(),
+            ),
+            VerifyPlan::NoFlows => (
+                "No step of this workflow runs the flows on your work.",
+                "No step of this workflow runs the flows on the code.".to_string(),
+            ),
+        };
+        (dev.to_string(), review)
     }
 
     fn research_file(&self) -> String {
@@ -1354,9 +1388,9 @@ impl Run<'_> {
         // began, and carried flows when they were read.
         let quoted = |paths: &[String]| paths.iter().map(|f| format!("'{f}'")).collect::<Vec<_>>().join(" ");
         let command = template.replace("{{new_flows}}", &quoted(&new)).replace("{{issue_flows}}", &quoted(&self.issue_flows()));
-        let judges_code = step.def.produces.iter().any(|p| p == "verify_log");
+        let judges_code = step.def.judges_code();
         // A check of the code that names no flows runs the whole suite.
-        let full = judges_code && !template.contains("{{issue_flows}}") && !template.contains("{{new_flows}}");
+        let full = step.def.runs_every_flow();
         // Shared resources the module names, such as the simulator. Each is a
         // pool on this machine, and the step takes one slot of it. Taken in
         // one order everywhere, and held until the command has finished. The
@@ -2133,6 +2167,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         checks: &checks,
         avoid_dev: avoid_dev.clone(),
         dev_step: steps.get(dev_index).cloned(),
+        verify_plan: workflow::verify_plan(&steps),
         repo: repo.clone(),
         issue: &issue,
         run_id: run_id.clone(),

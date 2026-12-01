@@ -30,7 +30,7 @@ Each ID must appear in the code as a string literal, exactly as written, for exa
 
 {{flows}}
 
-These Maestro flows decide pass or fail. A different agent wrote them before you started. Read them first. After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. After the review approves, the whole suite runs once, and a failure comes back to you. A project whose `factory.yaml` verifies with `check/verify` runs the whole suite every round instead.
+These Maestro flows decide pass or fail. A different agent wrote them before you started. Read them first. {{verify_plan}}
 
 Notes from the acceptance writer, on what its flows assume:
 
