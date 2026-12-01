@@ -320,6 +320,7 @@ struct IssueDetailPane: View {
             switch chip.state {
             case "ok": return (Theme.greenFill, Theme.greenText, nil)
             case "skip": return (Theme.hairline, Theme.secondary, nil)
+            case "warn": return (Theme.amberFill, Theme.amber, nil)
             case "fail": return (Theme.redFill, Theme.redText, nil)
             case "current": return (Theme.blueFill, Theme.blueText, nil)
             default: return (.white, Theme.secondary, Theme.border)
@@ -393,8 +394,9 @@ struct IssueDetailPane: View {
     }
 
     private func stepRow(_ step: StepRow, longest: Double) -> some View {
-        let bad = failingVerdicts.contains(step.verdict)
-        let warn = step.verdict == "skipped" || step.verdict == "rate-limited"
+        let tone = verdictTone(step.verdict)
+        let bad = tone == .bad
+        let warn = tone == .warn
         let ink = bad ? Theme.red : (warn ? Theme.amber : Theme.green)
         let who = Theme.vendor(step.vendor)
         return HStack(spacing: 12) {

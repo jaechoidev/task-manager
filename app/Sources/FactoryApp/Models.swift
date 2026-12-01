@@ -571,6 +571,15 @@ func stateCaption(_ issue: Issue, showRepo: Bool) -> String {
     return showRepo ? "\(shortRepo(issue.repo)) · \(state)" : state
 }
 
+/// A total of agent session time, read at a glance: seconds, then minutes,
+/// then hours and minutes.
+func sessionTime(_ seconds: Double) -> String {
+    let whole = Int(seconds.rounded())
+    if whole < 90 { return "\(whole) s" }
+    if whole < 3600 { return "\(whole / 60) min" }
+    return "\(whole / 3600) h \((whole % 3600) / 60) min"
+}
+
 func duration(_ seconds: Double) -> String {
     if seconds < 1 { return "under 1 s" }
     if seconds < 90 { return "\(Int(seconds.rounded())) s" }
@@ -605,7 +614,7 @@ func matches(_ issue: Issue, filter: String, project: String?) -> Bool {
 /// One step of the workflow as the strip above an issue shows it.
 struct StageChip: Equatable, Identifiable {
     var name: String
-    /// `ok`, `skip`, `fail`, `current` or `pending`.
+    /// `ok`, `skip`, `warn`, `fail`, `current` or `pending`.
     var state: String
     /// How often it ran.
     var times: Int
@@ -614,7 +623,7 @@ struct StageChip: Equatable, Identifiable {
     var mark: String {
         switch state {
         case "ok": return "✓"
-        case "skip": return "–"
+        case "skip", "warn": return "–"
         case "fail": return "✕"
         case "current": return "▶"
         default: return ""
@@ -626,7 +635,24 @@ struct StageChip: Equatable, Identifiable {
     }
 }
 
-let failingVerdicts: Set<String> = ["fail", "invalid", "failed", "changes", "timeout", "no-verdict", "conflict", "refused"]
+/// How a step's verdict is shown: green, amber or red.
+enum VerdictTone: Equatable {
+    case good, warn, bad
+}
+
+/// Verdicts the engine writes for a step that went as it should.
+let goodVerdicts: Set<String> = ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed"]
+/// Neither a failure nor a plain pass: a step skipped or held by a usage
+/// limit, or a judgment that sends the issue on another way.
+let warnVerdicts: Set<String> = ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split"]
+
+/// Anything not known to be good or a warning is bad, so a verdict the
+/// engine adds later never shows as a pass by default.
+func verdictTone(_ verdict: String) -> VerdictTone {
+    if goodVerdicts.contains(verdict) { return .good }
+    if warnVerdicts.contains(verdict) { return .warn }
+    return .bad
+}
 
 /// The workflow's steps in order, each with how it went for this issue.
 /// `order` is the workflow's own list when it is known. Without it the steps
@@ -642,7 +668,11 @@ func stageChips(steps: [StepRow], order: [String]?, current: String?, stuck: Boo
         if name == current {
             state = stuck ? "fail" : "current"
         } else if let last = runs.last {
-            state = last.verdict == "skipped" ? "skip" : (failingVerdicts.contains(last.verdict) ? "fail" : "ok")
+            switch verdictTone(last.verdict) {
+            case .good: state = "ok"
+            case .warn: state = last.verdict == "skipped" ? "skip" : "warn"
+            case .bad: state = "fail"
+            }
         } else {
             state = "pending"
         }

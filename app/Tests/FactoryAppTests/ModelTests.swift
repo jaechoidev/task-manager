@@ -209,6 +209,37 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(stageChips(steps: steps, order: nil, current: nil).map(\.name), ["research", "acceptance", "scope", "verify", "develop"])
     }
 
+    func testOnlyKnownGoodVerdictsShowAsPasses() {
+        // Every verdict the engine writes: steps, gates, agents, the flow
+        // ruling and the judgment.
+        for verdict in ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed"] {
+            XCTAssertEqual(verdictTone(verdict), .good, verdict)
+        }
+        for verdict in ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split"] {
+            XCTAssertEqual(verdictTone(verdict), .warn, verdict)
+        }
+        for verdict in ["fail", "failed", "invalid", "timeout", "no-verdict", "conflict", "refused", "changes", "reject", "escalate", "open-failed", "push-failed"] {
+            XCTAssertEqual(verdictTone(verdict), .bad, verdict)
+        }
+        // A verdict this app has never heard of never shows as a pass.
+        XCTAssertEqual(verdictTone("something-new"), .bad)
+    }
+
+    func testARejectedRulingAndAnEscalationShowAsFailedSteps() {
+        let step = { (name: String, verdict: String) in StepRow(step: name, vendor: nil, model: nil, attempt: 1, verdict: verdict, exitCode: 0, seconds: 1, pass: 1) }
+        let chips = stageChips(steps: [step("flow-ruling", "reject"), step("judgment", "escalate"), step("retried", "retry")], order: nil, current: nil)
+        XCTAssertEqual(chips.map(\.state), ["fail", "fail", "warn"])
+        XCTAssertEqual(chips.map(\.mark), ["✕", "✕", "–"])
+    }
+
+    func testSessionTimeReadsInHoursAndMinutes() {
+        XCTAssertEqual(sessionTime(0), "0 s")
+        XCTAssertEqual(sessionTime(42), "42 s")
+        XCTAssertEqual(sessionTime(605), "10 min")
+        XCTAssertEqual(sessionTime(11_520), "3 h 12 min")
+        XCTAssertEqual(sessionTime(7_200), "2 h 0 min")
+    }
+
     func testStepsAreGroupedByPassWithWhyEachPassBegan() {
         let step = { (name: String, verdict: String, pass: Int) in StepRow(step: name, vendor: nil, model: nil, attempt: 1, verdict: verdict, exitCode: 0, seconds: 1, pass: pass) }
         let groups = passGroups([step("develop", "replied", 1), step("sync", "merged-base", 1), step("verify", "fail", 2), step("develop", "replied", 3)])

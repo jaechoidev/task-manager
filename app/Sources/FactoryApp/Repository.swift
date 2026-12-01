@@ -227,14 +227,14 @@ struct UsagePane: View {
                 } else {
                     Boxed {
                         VStack(spacing: 0) {
-                            row("Vendor", "Calls", nil, counted ? "Tokens" : "", "", priced ? "Estimated cost" : nil, "Usage limits hit", header: true, counted: counted)
+                            row("Vendor", "Calls", nil, counted ? "Tokens" : "", "", priced ? "Estimated cost" : nil, "Usage limits hit", "Session time", header: true, counted: counted)
                             ForEach(usage) { entry in
                                 Rectangle().fill(Theme.hairline).frame(height: 1)
                                 row(
                                     entry.name ?? entry.vendor, "\(entry.calls)",
                                     entry.tokens.map { (Double($0) / Double(most), Theme.vendor(entry.vendor).bar) },
                                     entry.tokens.map(tokenCount) ?? "", tokenDetail(entry),
-                                    priced ? (estimatedCost(entry) ?? "") : nil, "\(entry.rateLimited)",
+                                    priced ? (estimatedCost(entry) ?? "") : nil, "\(entry.rateLimited)", sessionTime(entry.seconds),
                                     header: false, counted: counted, warn: entry.rateLimited > 0
                                 )
                             }
@@ -311,7 +311,7 @@ struct UsagePane: View {
         }
     }
 
-    private func row(_ vendor: String, _ calls: String, _ bar: (Double, Color)?, _ tokens: String, _ detail: String, _ cost: String?, _ limits: String, header: Bool, counted: Bool, warn: Bool = false) -> some View {
+    private func row(_ vendor: String, _ calls: String, _ bar: (Double, Color)?, _ tokens: String, _ detail: String, _ cost: String?, _ limits: String, _ time: String, header: Bool, counted: Bool, warn: Bool = false) -> some View {
         HStack(spacing: 14) {
             Text(vendor).fontWeight(header ? .semibold : .medium).frame(width: 110, alignment: .leading)
             Text(calls).frame(width: 60, alignment: .trailing)
@@ -330,6 +330,7 @@ struct UsagePane: View {
                 Text(cost).foregroundStyle(header || cost == "no price" ? Theme.secondary : Theme.text).frame(width: 110, alignment: .trailing)
             }
             Text(limits).foregroundStyle(warn ? Theme.amber : (header ? Theme.secondary : Theme.text)).frame(width: 120, alignment: .trailing)
+            Text(time).foregroundStyle(header ? Theme.secondary : Theme.text).frame(width: 110, alignment: .trailing)
         }
         .font(.system(size: header ? 12 : 13, weight: header ? .semibold : .regular).monospacedDigit())
         .foregroundStyle(header ? Theme.secondary : Theme.text)
