@@ -1,6 +1,6 @@
 # A merge queue per project
 
-Status: proposed, 2026-12-01.
+Status: approved by Jae, 2026-12-01. Not built yet.
 
 ## Why
 
