@@ -107,21 +107,10 @@ pub fn acquire(home: &Path, name: &str, on_wait: &dyn Fn()) -> Result<Held> {
 ///
 /// With `who`, a note is left next to the slot for as long as it is held.
 pub fn acquire_slot(home: &Path, name: &str, size: u32, who: Option<&Who>, on_wait: &dyn Fn()) -> Result<(Held, u32)> {
-    let size = size.max(1);
     let mut waited = false;
     loop {
-        for slot in 1..=size {
-            if let Some(mut held) = try_acquire(home, &format!("{name}-{slot}"))? {
-                if let Some(who) = who {
-                    let holder = Holder { pool: name.to_string(), slot, pid: std::process::id(), repo: who.repo.clone(), issue: who.issue, what: who.what.clone(), since: util::now_secs() };
-                    let note = path(home, &format!("{name}-{slot}")).with_extension("holder");
-                    // A slot that can't say who has it is still a held slot.
-                    if std::fs::write(&note, serde_json::to_string(&holder)?).is_ok() {
-                        held.note = Some(note);
-                    }
-                }
-                return Ok((held, slot));
-            }
+        if let Some(found) = try_slot(home, name, size, who, &[])? {
+            return Ok(found);
         }
         if !waited {
             on_wait();
@@ -130,6 +119,27 @@ pub fn acquire_slot(home: &Path, name: &str, size: u32, who: Option<&Who>, on_wa
         // The system has no way to wait on several files at once.
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+}
+
+/// Takes one free slot of a pool of `size` that is not in `taken`, the slots
+/// this caller already holds. `None` at once when there is none.
+///
+/// With `who`, a note is left next to the slot for as long as it is held.
+pub fn try_slot(home: &Path, name: &str, size: u32, who: Option<&Who>, taken: &[u32]) -> Result<Option<(Held, u32)>> {
+    for slot in (1..=size.max(1)).filter(|slot| !taken.contains(slot)) {
+        if let Some(mut held) = try_acquire(home, &format!("{name}-{slot}"))? {
+            if let Some(who) = who {
+                let holder = Holder { pool: name.to_string(), slot, pid: std::process::id(), repo: who.repo.clone(), issue: who.issue, what: who.what.clone(), since: util::now_secs() };
+                let note = path(home, &format!("{name}-{slot}")).with_extension("holder");
+                // A slot that can't say who has it is still a held slot.
+                if std::fs::write(&note, serde_json::to_string(&holder)?).is_ok() {
+                    held.note = Some(note);
+                }
+            }
+            return Ok(Some((held, slot)));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -175,6 +185,24 @@ mod tests {
         let gone = Holder { pool: "simulator".into(), slot: 2, pid: ended_pid(), repo: "o/r".into(), issue: 8, what: "verify".into(), since: 1 };
         std::fs::write(home.join("locks/simulator-2.holder"), serde_json::to_string(&gone).unwrap()).unwrap();
         assert!(holders(&home).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn try_slot_takes_a_free_slot_and_never_waits() {
+        let home = std::env::temp_dir().join(format!("factory-lock-try-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let who = Who { repo: "o/r".into(), issue: 7, what: "full".into() };
+        let (_first, one) = acquire_slot(&home, "simulator", 3, Some(&who), &|| panic!("a free pool should not wait")).unwrap();
+        assert_eq!(one, 1);
+        let (_second, two) = try_slot(&home, "simulator", 3, Some(&who), &[1]).unwrap().expect("slot 2 is free");
+        let (_third, three) = try_slot(&home, "simulator", 3, Some(&who), &[1, 2]).unwrap().expect("slot 3 is free");
+        assert_eq!((two, three), (2, 3));
+        // Every slot is held now, and asking again answers at once.
+        assert!(try_slot(&home, "simulator", 3, Some(&who), &[1, 2, 3]).unwrap().is_none());
+        // Each extra slot says who has it, like the first.
+        let slots: Vec<u32> = holders(&home).iter().map(|h| h.slot).collect();
+        assert_eq!(slots, vec![1, 2, 3]);
         let _ = std::fs::remove_dir_all(&home);
     }
 

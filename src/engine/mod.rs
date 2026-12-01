@@ -1357,16 +1357,31 @@ impl Run<'_> {
         let mut env: Vec<(String, String)> = Vec::new();
         for name in &wanted {
             let size = self.config.pool(name);
-            let (slot_held, slot) = lock::acquire_slot(&self.home, name, size, Some(&self.holding(&step.name)), &|| {
+            let who = self.holding(&step.name);
+            let (slot_held, slot) = lock::acquire_slot(&self.home, name, size, Some(&who), &|| {
                 println!("  {}: waiting for a free {name}, all {size} in use", step.name);
                 let _ = self.store.set_stage(&self.repo, self.issue.number, &step.name, "waiting", Some(&format!("a free {name}: all {size} are in use by other issues")));
             })?;
-            if size > 1 {
+            held.push(slot_held);
+            let mut slots = vec![slot];
+            if name == "simulator" {
+                // A check that can use several simulators also takes the
+                // ones that are free now, without waiting for more.
+                while slots.len() < step.def.simulators.unwrap_or(1) as usize {
+                    let Some((extra, slot)) = lock::try_slot(&self.home, name, size, Some(&who), &slots)? else { break };
+                    held.push(extra);
+                    slots.push(slot);
+                }
+                env.push(("FACTORY_SLOT_SIMULATORS".into(), slots.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
+            }
+            if slots.len() > 1 {
+                let list = slots.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+                println!("  {}: has {name}s {list} of {size}", step.name);
+            } else if size > 1 {
                 println!("  {}: has {name} {slot} of {size}", step.name);
             }
             let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
             env.push((format!("FACTORY_SLOT_{key}"), slot.to_string()));
-            held.push(slot_held);
         }
         if !wanted.is_empty() {
             self.store.set_stage(&self.repo, self.issue.number, &step.name, "running", None)?;

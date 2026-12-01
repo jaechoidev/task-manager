@@ -388,8 +388,10 @@ echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"s
 const VERIFY: &str = r#"#!/bin/sh
 # Passes only when the developer's file carries the marker. In red mode it
 # reports that the named flows fail, as they do before development.
-# Each call leaves its arguments as one line of verify.args.
+# Each call leaves its arguments as one line of verify.args, and the
+# simulator slots it holds as one line of verify.slots.
 echo "$*" >> "$STUB_DIR/verify.args"
+echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
 if [ "$1" = "--red" ]; then echo "red: $*"; exit 0; fi
 if [ -f "$STUB_DIR/issues.json" ]; then
   # Several issues share this "simulator". Leave a trace of who used it when.
@@ -956,6 +958,27 @@ fn a_round_for_an_issue_without_flows_runs_no_flow() {
     let (output, text) = trial.run("right-first-time", "approve");
     assert!(output.status.success(), "{text}");
     assert_eq!(trial.stub("verify.args"), "--only");
+}
+
+/// Rounds run the issue's flows, and the full suite runs once after review.
+const WORKFLOW_WITH_FULL_RUN: &str = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n  - verify:  { module: check/verify-flows }\n  - review:  { module: agent/review, vendor: claude }\n  - full:    { module: check/verify-full }\non_fail:\n  verify: develop\n  review: develop\n  full: develop\n";
+
+#[test]
+fn a_full_run_takes_every_free_simulator_up_to_its_number() {
+    let trial = Trial::build("full-three", WORKFLOW_WITH_FULL_RUN, ISSUE_BODY).with_pools("{simulator: 3}");
+    let (output, text) = trial.run("right-first-time", "approve");
+    assert!(output.status.success(), "{text}");
+    // The round holds one simulator. The full run holds all three.
+    assert_eq!(trial.stub("verify.slots"), "1\n1,2,3", "{text}");
+    assert!(text.contains("full: has simulators 1, 2, 3 of 3"), "{text}");
+}
+
+#[test]
+fn a_full_run_with_one_simulator_takes_just_that() {
+    let trial = Trial::build("full-one", WORKFLOW_WITH_FULL_RUN, ISSUE_BODY);
+    let (output, text) = trial.run("right-first-time", "approve");
+    assert!(output.status.success(), "{text}");
+    assert_eq!(trial.stub("verify.slots").lines().last(), Some("1"), "{text}");
 }
 
 /// A workflow that follows the pull request on GitHub, with `rounds` GitHub
