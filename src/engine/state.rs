@@ -137,6 +137,31 @@ pub struct Ran {
     pub tokens: Option<(u64, u64, u64)>,
 }
 
+/// One agent call of any run, as usage counts it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub repo: String,
+    /// The provider or vendor, as the step recorded it.
+    pub vendor: String,
+    pub model: Option<String>,
+    pub answered_model: Option<String>,
+    /// All input, the cached part of it, and output, when the call counted them.
+    pub tokens: Option<(u64, u64, u64)>,
+    pub seconds: f64,
+    pub rate_limited: bool,
+    /// When the call ended, as `2026-11-30T14:05:00Z` in UTC.
+    pub finished_at: String,
+}
+
+/// A call's token counts, read from its three columns. A call that counted
+/// input and output has them. The cached part may be missing.
+fn tokens_of(input: Option<u64>, cached: Option<u64>, output: Option<u64>) -> Option<(u64, u64, u64)> {
+    match (input, cached, output) {
+        (Some(input), cached, Some(output)) => Some((input, cached.unwrap_or(0), output)),
+        _ => None,
+    }
+}
+
 /// What each agent call in the database printed, read from its own output
 /// file next to its reply. A call whose file is gone is left out.
 fn printed_by_calls(db: &Connection) -> Result<impl Iterator<Item = (i64, String)>> {
@@ -360,11 +385,30 @@ impl Store {
                 exit_code: row.get(5)?,
                 duration_ms: row.get(6)?,
                 round: row.get(7)?,
-                tokens: match (row.get::<_, Option<u64>>(8)?, row.get::<_, Option<u64>>(9)?, row.get::<_, Option<u64>>(10)?) {
-                    (Some(input), cached, Some(output)) => Some((input, cached.unwrap_or(0), output)),
-                    _ => None,
-                },
+                tokens: tokens_of(row.get(8)?, row.get(9)?, row.get(10)?),
                 answered_model: row.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Every agent call of every run, oldest first: of one project, or of
+    /// all of them. A step with no vendor was not a call.
+    pub fn calls(&self, repo: Option<&str>) -> Result<Vec<Call>> {
+        let mut statement = self.db.prepare(
+            "SELECT repo, vendor, model, answered_model, tokens_in, tokens_cached, tokens_out, duration_ms, verdict, finished_at FROM steps
+             WHERE vendor IS NOT NULL AND (?1 IS NULL OR repo = ?1) ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![repo], |row| {
+            Ok(Call {
+                repo: row.get(0)?,
+                vendor: row.get(1)?,
+                model: row.get(2)?,
+                answered_model: row.get(3)?,
+                tokens: tokens_of(row.get(4)?, row.get(5)?, row.get(6)?),
+                seconds: row.get::<_, u64>(7)? as f64 / 1000.0,
+                rate_limited: row.get::<_, String>(8)? == "rate-limited",
+                finished_at: row.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

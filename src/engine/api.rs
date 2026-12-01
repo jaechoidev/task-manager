@@ -8,7 +8,8 @@
 //! It refuses any other address unless a token is set, and then every request
 //! must carry that token.
 
-use super::state::{IssueRow, Store};
+use super::prices::{cost, vendor_of, Prices};
+use super::state::{Call, IssueRow, Store};
 use super::{board, config::Config, editing, first_line, git, ledger, lock, providers, providers_edit, qualify, util};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -163,32 +164,76 @@ fn log_json(home: &Path, row: &IssueRow, file: Option<&str>) -> Value {
     }
 }
 
-/// Calls and tokens per vendor, and how often a usage limit was hit. The
-/// tokens are what each program counted for its own calls. `token_calls`
-/// is how many of the calls have a count: a call that failed early has none.
-fn usage_json(store: &Store) -> Result<Value> {
-    let mut by_vendor: BTreeMap<String, (u64, f64, u64)> = BTreeMap::new();
-    let mut tokens: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
-    for row in store.issues()? {
-        for ran in store.steps(&row.repo, row.number, &row.run_id)? {
-            let Some(vendor) = ran.vendor else { continue };
-            if let Some((input, cached, output)) = ran.tokens {
-                let sum = tokens.entry(vendor.clone()).or_default();
-                *sum = (sum.0 + input, sum.1 + cached, sum.2 + output, sum.3 + 1);
-            }
-            let entry = by_vendor.entry(vendor).or_default();
-            entry.0 += 1;
-            entry.1 += ran.duration_ms as f64 / 1000.0;
-            if ran.verdict == "rate-limited" {
-                entry.2 += 1;
-            }
+/// The price table with this machine's prices over it. A config that can't
+/// be read leaves the engine's own, as the schedule does.
+fn prices(home: &Path) -> Prices {
+    Prices::with_config(&Config::load(home).unwrap_or_default())
+}
+
+/// Agent calls added up.
+#[derive(Default)]
+struct Usage {
+    calls: u64,
+    seconds: f64,
+    rate_limited: u64,
+    /// All input, the cached part of it, and output.
+    tokens: (u64, u64, u64),
+    /// How many of the calls have a count. A call that failed early has none.
+    token_calls: u64,
+    cost_usd: f64,
+    /// Calls with no known price, whose cost is not in `cost_usd`.
+    unpriced_calls: u64,
+}
+
+impl Usage {
+    fn add(&mut self, prices: &Prices, call: &Call) {
+        self.calls += 1;
+        self.seconds += call.seconds;
+        self.rate_limited += u64::from(call.rate_limited);
+        if let Some((input, cached, output)) = call.tokens {
+            self.tokens = (self.tokens.0 + input, self.tokens.1 + cached, self.tokens.2 + output);
+            self.token_calls += 1;
         }
+        match prices.for_call(&call.vendor, call.model.as_deref(), call.answered_model.as_deref()) {
+            Some(price) => self.cost_usd += call.tokens.map_or(0.0, |(input, cached, output)| cost(price, input, cached, output)),
+            None => self.unpriced_calls += 1,
+        }
+    }
+}
+
+/// Calls and tokens per vendor, every run of one project or of all, how
+/// often a usage limit was hit, and what the calls would cost at API list
+/// prices. The tokens are what each program counted for its own calls.
+fn usage_json(store: &Store, prices: &Prices, repo: Option<&str>) -> Result<Value> {
+    let mut by_vendor: BTreeMap<String, (String, Usage)> = BTreeMap::new();
+    for call in store.calls(repo)? {
+        let (id, name) = vendor_of(&call.vendor);
+        by_vendor.entry(id).or_insert_with(|| (name, Usage::default())).1.add(prices, &call);
     }
     let list: Vec<Value> = by_vendor
         .into_iter()
-        .map(|(vendor, (calls, seconds, limited))| {
-            let (input, cached, output, counted) = tokens.get(&vendor).copied().unwrap_or_default();
-            json!({ "vendor": vendor, "calls": calls, "seconds": seconds, "rate_limited": limited, "tokens_in": input, "tokens_cached": cached, "tokens_out": output, "token_calls": counted })
+        .map(|(vendor, (name, sum))| {
+            let (input, cached, output) = sum.tokens;
+            json!({ "vendor": vendor, "name": name, "calls": sum.calls, "seconds": sum.seconds, "rate_limited": sum.rate_limited, "tokens_in": input, "tokens_cached": cached, "tokens_out": output, "token_calls": sum.token_calls, "cost_usd": sum.cost_usd, "unpriced_calls": sum.unpriced_calls })
+        })
+        .collect();
+    Ok(json!(list))
+}
+
+/// The same calls by the UTC hour they ended in, project and vendor.
+fn usage_hours_json(store: &Store, prices: &Prices, repo: Option<&str>) -> Result<Value> {
+    let mut buckets: BTreeMap<(String, String, String), Usage> = BTreeMap::new();
+    for call in store.calls(repo)? {
+        // `2026-11-30T14:05:00Z` ended in the hour `2026-11-30T14`.
+        let hour = call.finished_at.get(..13).unwrap_or(&call.finished_at).to_string();
+        let (vendor, _) = vendor_of(&call.vendor);
+        buckets.entry((hour, call.repo.clone(), vendor)).or_default().add(prices, &call);
+    }
+    let list: Vec<Value> = buckets
+        .into_iter()
+        .map(|((hour, repo, vendor), sum)| {
+            let (input, cached, output) = sum.tokens;
+            json!({ "hour": hour, "repo": repo, "vendor": vendor, "calls": sum.calls, "tokens_in": input, "tokens_cached": cached, "tokens_out": output, "cost_usd": sum.cost_usd, "unpriced_calls": sum.unpriced_calls })
         })
         .collect();
     Ok(json!(list))
@@ -306,7 +351,8 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                 let rows: Vec<IssueRow> = store.issues()?.into_iter().filter(|r| r.status == "failed").collect();
                 (200, json!(rows.iter().map(|row| issue_json(&store, row)).collect::<Result<Vec<_>>>()?))
             }
-            ("GET", ["v1", "usage"]) => (200, usage_json(&store)?),
+            ("GET", ["v1", "usage"]) => (200, usage_json(&store, &prices(&context.home), request.query.get("repo").map(String::as_str))?),
+            ("GET", ["v1", "usage", "hours"]) => (200, usage_hours_json(&store, &prices(&context.home), request.query.get("repo").map(String::as_str))?),
             ("GET", ["v1", "schedule"]) => (200, schedule_json(&context.home, &store)?),
             ("GET", ["v1", "providers"]) => (200, providers_json(&context.home)?),
             // Changes which model a tier names and who is tried for each job.
@@ -546,37 +592,57 @@ mod tests {
         dir
     }
 
+    fn record_of(issue: u64, name: &str, vendor: Option<&str>, verdict: &str, round: u32) -> StepRecord {
+        StepRecord {
+            ts: util::now(),
+            repo: "o/r".into(),
+            issue,
+            run_id: "run1".into(),
+            step: name.into(),
+            kind: "agent".into(),
+            module: format!("agent/{name}"),
+            vendor: vendor.map(str::to_string),
+            model: vendor.map(|_| "gpt-x".to_string()),
+            answered_model: None,
+            subscription: None,
+            round,
+            attempt: 1,
+            sha: None,
+            exit_code: Some(0),
+            timed_out: false,
+            verdict: verdict.into(),
+            duration_ms: 30_000,
+            input: None,
+            output: None,
+            stdout: None,
+            stderr: None,
+            session_id: None,
+            tokens_in: vendor.map(|_| 1_000),
+            tokens_cached: vendor.map(|_| 600),
+            tokens_out: vendor.map(|_| 50),
+        }
+    }
+
     fn step(store: &Store, issue: u64, name: &str, vendor: Option<&str>, verdict: &str, round: u32) {
-        store
-            .record(&StepRecord {
-                ts: util::now(),
-                repo: "o/r".into(),
-                issue,
-                run_id: "run1".into(),
-                step: name.into(),
-                kind: "agent".into(),
-                module: format!("agent/{name}"),
-                vendor: vendor.map(str::to_string),
-                model: vendor.map(|_| "gpt-x".to_string()),
-                answered_model: None,
-                subscription: None,
-                round,
-                attempt: 1,
-                sha: None,
-                exit_code: Some(0),
-                timed_out: false,
-                verdict: verdict.into(),
-                duration_ms: 30_000,
-                input: None,
-                output: None,
-                stdout: None,
-                stderr: None,
-                session_id: None,
-                tokens_in: vendor.map(|_| 1_000),
-                tokens_cached: vendor.map(|_| 600),
-                tokens_out: vendor.map(|_| 50),
-            })
-            .unwrap();
+        store.record(&record_of(issue, name, vendor, verdict, round)).unwrap();
+    }
+
+    /// A develop call of issue 7 that read 1,000 tokens, 600 of them from a
+    /// cache, and wrote 50.
+    fn call(store: &Store, repo: &str, run_id: &str, vendor: &str, model: Option<&str>, finished_at: &str) {
+        let record = StepRecord { repo: repo.into(), run_id: run_id.into(), model: model.map(str::to_string), ts: finished_at.into(), ..record_of(7, "develop", Some(vendor), "replied", 0) };
+        store.record(&record).unwrap();
+    }
+
+    /// A machine config with one made-up model's price, so a test doesn't
+    /// hang on real prices. A call of `call` costs $0.0016 at it.
+    fn priced(home: &Path) {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(home.join("config.yaml"), "prices:\n  test-model: {input: 2, cached: 0.5, output: 10}\n").unwrap();
+    }
+
+    fn near(value: &Value, expected: f64) -> bool {
+        value.as_f64().is_some_and(|got| (got - expected).abs() < 1e-12)
     }
 
     fn get(context: &Context_, path: &str) -> (u16, Value) {
@@ -639,11 +705,131 @@ mod tests {
         assert_eq!(get(&context, "/v1/issues/o/r/7/log?file=..%2F..%2Fstate.db").1["file"], Value::Null);
 
         let (_, usage) = get(&context, "/v1/usage");
-        assert_eq!(usage[0], json!({ "vendor": "codex", "calls": 2, "seconds": 60.0, "rate_limited": 1, "tokens_in": 2_000, "tokens_cached": 1_200, "tokens_out": 100, "token_calls": 2 }));
+        assert_eq!(
+            usage[0],
+            json!({ "vendor": "chatgpt", "name": "ChatGPT", "calls": 2, "seconds": 60.0, "rate_limited": 1, "tokens_in": 2_000, "tokens_cached": 1_200, "tokens_out": 100, "token_calls": 2, "cost_usd": 0.0, "unpriced_calls": 2 })
+        );
 
         assert_eq!(get(&context, "/v1/issues/o/r/99").0, 404);
         assert_eq!(get(&context, "/v2/issues").0, 404);
         assert_eq!(get(&context, "/v1/workflow?repo=o/r").0, 404);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn usage_counts_every_run_not_just_the_latest() {
+        let home = home("usage-runs");
+        let store = Store::open(&home).unwrap();
+        store.start_issue("o/r", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        call(&store, "o/r", "run1", "claude", Some("opus"), "2026-11-30T14:05:00Z");
+        // A retry starts a new run. The first run's call still happened.
+        store.start_issue("o/r", 7, "trial", "a", "Add the file", "run2", "b", "/w", "abc").unwrap();
+        call(&store, "o/r", "run2", "claude", Some("opus"), "2026-11-30T15:05:00Z");
+        // A check is not a call.
+        store.record(&StepRecord { run_id: "run2".into(), kind: "check".into(), ..record_of(7, "verify", None, "pass", 0) }).unwrap();
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+
+        let (status, usage) = get(&context, "/v1/usage");
+        assert_eq!(status, 200);
+        assert_eq!(usage.as_array().map(Vec::len), Some(1), "{usage}");
+        assert_eq!((usage[0]["vendor"].as_str(), usage[0]["calls"].as_u64(), usage[0]["token_calls"].as_u64()), (Some("claude"), Some(2), Some(2)));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn usage_groups_codex_with_chatgpt_and_names_vendors() {
+        let home = home("usage-vendors");
+        let store = Store::open(&home).unwrap();
+        store.start_issue("o/r", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        for vendor in ["codex", "chatgpt", "glm", "agy"] {
+            call(&store, "o/r", "run1", vendor, None, "2026-11-30T14:05:00Z");
+        }
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+
+        let (_, usage) = get(&context, "/v1/usage");
+        let vendors: Vec<_> = usage.as_array().unwrap().iter().map(|row| (row["vendor"].as_str(), row["name"].as_str(), row["calls"].as_u64())).collect();
+        // Sorted by id. A vendor the engine has no name for keeps its own.
+        assert_eq!(vendors, [(Some("agy"), Some("agy"), Some(1)), (Some("chatgpt"), Some("ChatGPT"), Some(2)), (Some("glm"), Some("Z.ai"), Some(1))]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn usage_for_one_project() {
+        let home = home("usage-project");
+        let store = Store::open(&home).unwrap();
+        store.start_issue("o/r", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        store.start_issue("o/other", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        call(&store, "o/r", "run1", "claude", None, "2026-11-30T14:05:00Z");
+        call(&store, "o/other", "run1", "claude", None, "2026-11-30T14:06:00Z");
+        call(&store, "o/other", "run1", "glm", None, "2026-11-30T14:07:00Z");
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+
+        let (_, all) = get(&context, "/v1/usage");
+        assert_eq!((all[0]["vendor"].as_str(), all[0]["calls"].as_u64(), all[1]["vendor"].as_str()), (Some("claude"), Some(2), Some("glm")));
+        let (status, one) = get(&context, "/v1/usage?repo=o/r");
+        assert_eq!(status, 200);
+        assert_eq!(one.as_array().map(Vec::len), Some(1), "{one}");
+        assert_eq!((one[0]["vendor"].as_str(), one[0]["calls"].as_u64()), (Some("claude"), Some(1)));
+        // A project with no calls has no usage.
+        assert_eq!(get(&context, "/v1/usage?repo=o/none").1, json!([]));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn usage_has_an_estimated_cost_and_counts_unpriced_calls() {
+        let home = home("usage-cost");
+        priced(&home);
+        let store = Store::open(&home).unwrap();
+        store.start_issue("o/r", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        call(&store, "o/r", "run1", "chatgpt", Some("test-model"), "2026-11-30T14:05:00Z");
+        call(&store, "o/r", "run1", "codex", None, "2026-11-30T14:06:00Z");
+        call(&store, "o/r", "run1", "agy", Some("agy-1"), "2026-11-30T14:07:00Z");
+        // Started as a tier name with a price of its own. The model that
+        // answered is the one priced.
+        store.record(&StepRecord { model: Some("opus".into()), answered_model: Some("test-model".into()), ..record_of(7, "review", Some("claude"), "approve", 0) }).unwrap();
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+
+        let (_, usage) = get(&context, "/v1/usage");
+        let row = |vendor: &str| usage.as_array().unwrap().iter().find(|row| row["vendor"] == vendor).cloned().unwrap_or_default();
+        let chatgpt = row("chatgpt");
+        assert!(near(&chatgpt["cost_usd"], 0.0016), "{chatgpt}");
+        assert_eq!((chatgpt["calls"].as_u64(), chatgpt["unpriced_calls"].as_u64()), (Some(2), Some(1)));
+        let claude = row("claude");
+        assert!(near(&claude["cost_usd"], 0.0016), "{claude}");
+        assert_eq!(claude["unpriced_calls"].as_u64(), Some(0));
+        // A vendor with no priced call is still listed, at no cost.
+        let agy = row("agy");
+        assert_eq!((agy["calls"].as_u64(), agy["cost_usd"].as_f64(), agy["unpriced_calls"].as_u64()), (Some(1), Some(0.0), Some(1)));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn usage_hours_bucket_by_utc_hour_and_repo() {
+        let home = home("usage-hours");
+        priced(&home);
+        let store = Store::open(&home).unwrap();
+        call(&store, "o/r", "run1", "codex", Some("test-model"), "2026-11-30T14:05:00Z");
+        call(&store, "o/r", "run1", "chatgpt", None, "2026-11-30T14:55:00Z");
+        call(&store, "o/r", "run1", "chatgpt", Some("test-model"), "2026-11-30T15:01:00Z");
+        call(&store, "o/other", "run1", "glm", None, "2026-11-30T14:30:00Z");
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+
+        let (status, hours) = get(&context, "/v1/usage/hours");
+        assert_eq!(status, 200, "{hours}");
+        // Sorted by hour, then project, then vendor.
+        let buckets: Vec<_> = hours.as_array().unwrap().iter().map(|bucket| (bucket["hour"].as_str(), bucket["repo"].as_str(), bucket["vendor"].as_str(), bucket["calls"].as_u64())).collect();
+        assert_eq!(
+            buckets,
+            [(Some("2026-11-30T14"), Some("o/other"), Some("glm"), Some(1)), (Some("2026-11-30T14"), Some("o/r"), Some("chatgpt"), Some(2)), (Some("2026-11-30T15"), Some("o/r"), Some("chatgpt"), Some(1))]
+        );
+        assert_eq!(hours[0], json!({ "hour": "2026-11-30T14", "repo": "o/other", "vendor": "glm", "calls": 1, "tokens_in": 1_000, "tokens_cached": 600, "tokens_out": 50, "cost_usd": 0.0, "unpriced_calls": 1 }));
+        let fourteen = &hours[1];
+        assert_eq!((fourteen["tokens_in"].as_u64(), fourteen["tokens_cached"].as_u64(), fourteen["tokens_out"].as_u64(), fourteen["unpriced_calls"].as_u64()), (Some(2_000), Some(1_200), Some(100), Some(1)));
+        assert!(near(&fourteen["cost_usd"], 0.0016), "{fourteen}");
+
+        let (_, one) = get(&context, "/v1/usage/hours?repo=o/r");
+        let repos: Vec<_> = one.as_array().unwrap().iter().map(|bucket| bucket["repo"].as_str()).collect();
+        assert_eq!(repos, [Some("o/r"), Some("o/r")]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
