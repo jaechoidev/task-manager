@@ -50,7 +50,14 @@ Write one plan for the milestone, by `factory-plan`'s rules for writing a plan. 
 - `milestone: <version>` at the top.
 - `from:` on each entry, with the numbers of the issues it was collected from, for example `from: [12, 15]`. Write them without `#`, because an unquoted `#12` is a YAML comment.
 - One issue may become several entries, and several issues may become one entry. Split by what can be tested and merged on its own, not by how people filed it.
-- Plan ID: `collect-<version>`, for example `collect-v0.3.0`, lowercase and unused so far. Add `-2` when that one is taken.
+- Plan ID: `collect-<version>`, for example `collect-v0.3.0`, lowercase. It must be unused: no `plans/<plan-id>.yaml` on `origin/main`, and no `plan/<plan-id>` branch on origin or in this checkout. A closed pull request leaves its branch behind, and an open one still has it. List them:
+
+  ```bash
+  git ls-remote --heads origin 'plan/collect-<version>*'
+  git branch --list 'plan/collect-<version>*'
+  ```
+
+  If the ID is taken, add `-2`, then `-3`, and so on, until one is free.
 
 ## 5. Account for every issue
 
@@ -71,6 +78,8 @@ gh label list --search factory --json name
 ```
 
 The search also matches descriptions, so look for a name that is exactly `factory`. If there is none, leave `--label factory` out below, and tell the person to run `factory repo init` for this repository, which adds the missing labels.
+
+This skill never deletes a branch and never force-pushes. If `git switch -c` or `git push` below fails because the branch exists, take the next free plan ID from step 4, change `plan:` and the file name to match, and start again from `git switch -c`.
 
 ```bash
 git fetch origin
