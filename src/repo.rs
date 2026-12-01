@@ -4,7 +4,7 @@
 //! It ends with a preflight that reads each setting back from GitHub.
 
 use crate::gh::{self, ApiError};
-use crate::labels::LABELS;
+use crate::labels::{is_marker_label, LABELS};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -368,16 +368,6 @@ pub fn preflight(opts: &Options) -> Result<Vec<Check>> {
         }
     }
 
-    // Labels.
-    let live_labels = gh::api_list(&format!("repos/{repo}/labels"))?;
-    let missing: Vec<&str> = LABELS
-        .iter()
-        .map(|l| l.name)
-        .filter(|name| !live_labels.iter().any(|l| l.get("name").and_then(Value::as_str) == Some(name)))
-        .collect();
-    let detail = if missing.is_empty() { format!("{} present", LABELS.len()) } else { format!("missing: {}", missing.join(", ")) };
-    add(missing.is_empty(), "labels", detail);
-
     // Actions.
     let actions = gh::api("GET", &format!("repos/{repo}/actions/permissions"), None)?;
     let enabled = actions.get("enabled").and_then(Value::as_bool) == Some(true);
@@ -396,6 +386,10 @@ pub fn preflight(opts: &Options) -> Result<Vec<Check>> {
         let found = exists(gh::api("GET", &format!("repos/{repo}/contents/{file}?ref=main"), None))?.is_some();
         add(found, &format!("{file} on main"), if found { "found".into() } else { "missing".into() });
     }
+
+    // Labels.
+    let live_labels = gh::api_list(&format!("repos/{repo}/labels"))?;
+    checks.extend(label_checks(repo, &live_labels));
 
     // The skills people's sessions follow. Out of date warns: no run depends on them.
     let (status, name, detail) = match crate::skills::status(repo) {
@@ -433,6 +427,33 @@ pub fn preflight(opts: &Options) -> Result<Vec<Check>> {
     }
 
     Ok(checks)
+}
+
+/// The label rows of a preflight, from the labels the repository has.
+/// A missing `factory` or `collected` label only warns: no run depends on it.
+fn label_checks(repo: &str, live: &[Value]) -> Vec<Check> {
+    let missing = |marker: bool| -> Vec<&str> {
+        LABELS
+            .iter()
+            .map(|l| l.name)
+            .filter(|name| is_marker_label(name) == marker)
+            .filter(|name| !live.iter().any(|l| l.get("name").and_then(Value::as_str) == Some(name)))
+            .collect()
+    };
+    let (needed, markers) = (missing(false), missing(true));
+    let mut checks = vec![if needed.is_empty() {
+        Check { status: Status::Pass, name: "labels".into(), detail: format!("{} present", LABELS.len() - markers.len()) }
+    } else {
+        Check { status: Status::Fail, name: "labels".into(), detail: format!("missing: {}", needed.join(", ")) }
+    }];
+    if !markers.is_empty() {
+        checks.push(Check {
+            status: Status::Warn,
+            name: "labels".into(),
+            detail: format!("missing: {}. Run `factory repo init {repo}` again", markers.join(", ")),
+        });
+    }
+    checks
 }
 
 pub fn passed(checks: &[Check]) -> bool {
@@ -476,5 +497,31 @@ mod tests {
         assert!(not_admin("o/r", &reader).unwrap().contains("read access"));
         // A reply without permissions, as GitHub gives to no login at all.
         assert!(not_admin("o/r", &json!({})).is_some());
+    }
+
+    /// The labels GitHub lists for a repo that has every label but `skip`.
+    fn live_labels(skip: &[&str]) -> Vec<Value> {
+        LABELS.iter().filter(|l| !skip.contains(&l.name)).map(|l| json!({ "name": l.name })).collect()
+    }
+
+    #[test]
+    fn a_repo_without_the_factory_and_collected_labels_warns_and_passes() {
+        let checks = label_checks("o/r", &live_labels(&["factory", "collected"]));
+        let warnings: Vec<&Check> = checks.iter().filter(|c| c.status == Status::Warn).collect();
+        assert_eq!(warnings.len(), 1, "{checks:?}");
+        assert_eq!(warnings[0].detail, "missing: factory, collected. Run `factory repo init o/r` again");
+        assert!(passed(&checks), "{checks:?}");
+
+        let complete = label_checks("o/r", &live_labels(&[]));
+        assert!(complete.iter().all(|c| c.status == Status::Pass), "{complete:?}");
+    }
+
+    #[test]
+    fn a_repo_without_any_other_label_fails() {
+        let checks = label_checks("o/r", &live_labels(&["today", "factory"]));
+        assert!(!passed(&checks), "{checks:?}");
+        let failures: Vec<&Check> = checks.iter().filter(|c| c.status == Status::Fail).collect();
+        assert_eq!(failures.len(), 1, "{checks:?}");
+        assert_eq!(failures[0].detail, "missing: today");
     }
 }
