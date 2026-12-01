@@ -375,6 +375,9 @@ struct Run<'a> {
     /// when the workflow has scoped rounds and a github block. Dropping it
     /// lets the next issue of the project in.
     merge_turn: Option<lock::Held>,
+    /// Whether this run merges its pull request: a github block, without
+    /// `--no-pr` or `--no-merge`. Only such a run takes a place in the queue.
+    merges: bool,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
     /// The patch ID of the issue's own change when the reviewer last approved
@@ -1465,8 +1468,19 @@ impl Run<'_> {
             })?;
             self.merge_turn = Some(turn);
             println!("  {}: in the merge queue for {}", step.name, self.repo);
-            if let BaseMerge::Conflict(outcome) = self.take_in_base(&step.name)? {
-                return Ok(outcome);
+            match self.take_in_base(&step.name)? {
+                BaseMerge::Unmoved => {}
+                BaseMerge::Conflict(outcome) => return Ok(outcome),
+                // A clean merge can still change the issue's own change, when
+                // the base branch changed lines next to it. The reviewer's
+                // approval then doesn't cover it, so the run goes back for a
+                // round and a review, and lets the queue go meanwhile.
+                BaseMerge::Merged(why) => {
+                    if self.approved_patch.as_deref() != Some(self.own_patch()?.as_str()) {
+                        self.merge_turn = None;
+                        return Ok(Outcome::Again(format!("{why}, and that changed this issue's own change, so it is checked and reviewed again")));
+                    }
+                }
             }
         }
         // Shared resources the module names, such as the simulator. Each is a
@@ -1727,7 +1741,14 @@ impl Run<'_> {
     /// through the merge: the full run of a workflow with scoped rounds that
     /// the engine merges on GitHub.
     fn in_merge_queue(&self, step: &Step) -> bool {
-        self.github.is_some() && self.verify_plan == VerifyPlan::IssueFlowsThenAll && step.def.judges_code() && step.def.runs_every_flow()
+        self.merges && self.verify_plan == VerifyPlan::IssueFlowsThenAll && step.def.judges_code() && step.def.runs_every_flow()
+    }
+
+    /// The patch ID of the issue's own change: what the reviewer judges, from
+    /// where the branch last took in the base branch.
+    fn own_patch(&self) -> Result<String> {
+        let from = git::git(&self.worktree, &["merge-base", &self.base_ref, "HEAD"])?;
+        git::patch_id(&self.worktree, &git::diff(&self.worktree, &from, "HEAD")?)
     }
 
     /// Merges the base branch in when it moved, and says how it went.
@@ -2334,6 +2355,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         can_rule: acceptance_step.is_some_and(|s| s.ruling_prompt.is_some()),
         rejection: None,
         merge_turn: None,
+        merges: follows && !opts.no_merge,
         verify: None,
         review: None,
         approved_patch: None,

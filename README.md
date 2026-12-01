@@ -112,7 +112,7 @@ The rest of the body repeats the same data as markdown for people.
    - **review**: one read-only agent call, by a different vendor from the developer.
    - **full**: the repo's plain `./verify.sh`, once, after the review approves. It runs every flow, split across up to three free simulators. A failure goes back to the developer like any other.
 3. The engine's own steps, which are not in `factory.yaml`:
-   - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was. Under a scoped workflow with a `github` block, the full run, the pull request and the merge hold the project's merge lock, so the full run happens once per merge on the latest base branch.
+   - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was. Under a scoped workflow with a `github` block, the full run, the pull request and the merge hold the project's merge lock, so the full run happens once per merge on the latest base branch. If taking the base branch in there changes the issue's own change, the run lets the lock go and goes back for a round and a review. A run with `--no-pr` or `--no-merge` doesn't queue.
    - **pr**: push, and open the pull request with the verified commit, the flows, the verify result and the review verdict in its body.
    - **github**: wait for the checks and the review on the pull request's head commit.
    - **merge**: merge at exactly that commit, then delete the branch and the worktree.

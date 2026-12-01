@@ -259,6 +259,15 @@ case "$STUB_DEV" in
       git clone --quiet "$STUB_DIR/../origin.git" "$STUB_DIR/elsewhere"
       ( cd "$STUB_DIR/elsewhere" && echo "from another issue" > Other.txt && git add -A && git commit --quiet -m "feat: another issue" && git push --quiet origin dev )
     fi ;;
+  near-change)
+    # The issue adds a line after line 5 of the seeded Sources/A.swift, and
+    # another issue changes line 7 on dev: a clean merge that changes the
+    # context of this issue's own change.
+    if [ "$n" = 1 ]; then
+      awk 'NR==5{print; print "// FIXED"; next}1' Sources/A.swift > Sources/A.tmp && mv Sources/A.tmp Sources/A.swift
+      git clone --quiet "$STUB_DIR/../origin.git" "$STUB_DIR/elsewhere"
+      ( cd "$STUB_DIR/elsewhere" && awk 'NR==7{print "line seven, changed on dev"; next}1' Sources/A.swift > Sources/A.tmp && mv Sources/A.tmp Sources/A.swift && git commit --quiet -am "feat: another issue" && git push --quiet origin dev )
+    fi ;;
   base-moves-then-changes)
     # As base-moves, then a fix round that changes the issue's own code.
     if [ "$n" = 1 ]; then
@@ -1313,6 +1322,36 @@ fn a_failed_full_run_leaves_the_merge_queue() {
     let (output, text) = trial.factory(&[], &env);
     assert!(output.status.success(), "{text}");
     assert_eq!(text.matches("in the merge queue for o/r").count(), 2, "{text}");
+}
+
+#[test]
+fn a_run_that_does_not_merge_never_enters_the_merge_queue() {
+    for flag in ["--no-merge", "--no-pr"] {
+        let trial = Trial::build(&format!("queue{flag}"), &queued_workflow(), ISSUE_BODY);
+        let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green")];
+        let (output, text) = trial.factory(&[flag], &env);
+        assert!(output.status.success(), "{flag}: {text}");
+        assert!(!text.contains("merge queue"), "{flag}: {text}");
+    }
+}
+
+#[test]
+fn a_merge_in_that_changes_the_issues_own_change_is_reviewed_again() {
+    // The queue's merge-in is clean, but dev changed a line next to this
+    // issue's change, so the reviewer's approval no longer covers it. The run
+    // goes back for a round and a review before the full run.
+    let trial = Trial::build("queue-near", &queued_workflow(), ISSUE_BODY);
+    let repo = trial.dir.join("repo");
+    fs::create_dir_all(repo.join("Sources")).unwrap();
+    fs::write(repo.join("Sources/A.swift"), (1..=10).map(|n| format!("line {n}\n")).collect::<String>()).unwrap();
+    trial.git(&repo, &["add", "-A"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "seed"]);
+    trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
+    let (output, text) = trial.run_to_github("near-change", "green", &[]);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(trial.stub("claude.count"), "2", "{text}");
+    assert_eq!(full_and_scoped_runs(&trial), (1, 2), "{text}");
+    assert_eq!(trial.json("merge.json")["sha"].as_str().unwrap(), trial.pushed_head());
 }
 
 #[test]
