@@ -112,7 +112,7 @@ The rest of the body repeats the same data as markdown for people.
    - **review**: one read-only agent call, by a different vendor from the developer.
    - **full**: the repo's plain `./verify.sh`, once, after the review approves. It runs every flow, split across up to three free simulators. A failure goes back to the developer like any other.
 3. The engine's own steps, which are not in `factory.yaml`:
-   - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was.
+   - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was. Under a scoped workflow with a `github` block, the full run, the pull request and the merge hold the project's merge lock, so the full run happens once per merge on the latest base branch.
    - **pr**: push, and open the pull request with the verified commit, the flows, the verify result and the review verdict in its body.
    - **github**: wait for the checks and the review on the pull request's head commit.
    - **merge**: merge at exactly that commit, then delete the branch and the worktree.
@@ -352,7 +352,7 @@ What keeps parallel runs apart:
 - **Resource pools.** A module names shared resources in `locks`, and the engine holds one slot of each while its command runs. A pool has one slot unless this machine's config says more, so by default verify, which needs the simulator, runs one at a time. See [Pools](#pools).
 - **A lock around shared git state.** Fetches, pushes and worktree changes in one checkout take turns.
 - **The moved-base check.** When one issue merges while another is still working, the second merges the base branch in and is judged again.
-- **One merge at a time per repository.** The last look at the base branch and the merge happen under one lock. Without it two issues could both see an unmoved base and both merge, and the second would land on code it was never verified with. This covers the runs of one machine. Against a person or a second machine merging in that moment, only a GitHub rule that branches be up to date helps.
+- **One merge at a time per repository.** The last look at the base branch and the merge happen under one lock. Under a scoped workflow with a `github` block, the lock is held from the full run on, a merge queue per project: the full run takes the base branch in and runs once, on what will merge. Without it two issues could both see an unmoved base and both merge, and the second would land on code it was never verified with. This covers the runs of one machine. Against a person or a second machine merging in that moment, only a GitHub rule that branches be up to date helps.
 
 Locks are files under `~/.factory/locks/`, held with the operating system's file lock. The system releases them when a process exits, so a crash leaves none behind.
 

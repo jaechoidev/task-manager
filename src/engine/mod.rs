@@ -371,6 +371,10 @@ struct Run<'a> {
     /// The reason a flow change request was turned down while the code went
     /// on. The developer's next fix round is told it.
     rejection: Option<String>,
+    /// The project's merge lock, held from the full run through the merge
+    /// when the workflow has scoped rounds and a github block. Dropping it
+    /// lets the next issue of the project in.
+    merge_turn: Option<lock::Held>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
     /// The patch ID of the issue's own change when the reviewer last approved
@@ -379,6 +383,16 @@ struct Run<'a> {
     /// Flows a full run failed, as repo paths. Every round runs them too,
     /// until a full run passes.
     carried: Vec<String>,
+}
+
+/// How merging the base branch in went.
+enum BaseMerge {
+    /// It hadn't moved.
+    Unmoved,
+    /// It moved and merged in cleanly, with the line to log.
+    Merged(String),
+    /// It moved and conflicts. The outcome stops the run.
+    Conflict(Outcome),
 }
 
 /// A failure's reason, followed by a flow change rejection when there was one.
@@ -1439,6 +1453,22 @@ impl Run<'_> {
         let judges_code = step.def.judges_code();
         // A check of the code that names no flows runs the whole suite.
         let full = step.def.runs_every_flow();
+        // The full run of a scoped workflow that merges on GitHub takes the
+        // project's merge lock first and holds it through the merge, so the
+        // whole suite runs once, on the base branch as it is at the merge.
+        // Taken before any simulator, so waiting for it never holds one.
+        if self.in_merge_queue(step) && self.merge_turn.is_none() {
+            let name = format!("merge-{}", util::repo_dir_name(&self.repo));
+            let turn = lock::acquire(&self.home, &name, &|| {
+                println!("  {}: waiting in the merge queue for {}", step.name, self.repo);
+                let _ = self.store.set_stage(&self.repo, self.issue.number, &step.name, "waiting", Some("its turn in the merge queue: another issue of this project is merging"));
+            })?;
+            self.merge_turn = Some(turn);
+            println!("  {}: in the merge queue for {}", step.name, self.repo);
+            if let BaseMerge::Conflict(outcome) = self.take_in_base(&step.name)? {
+                return Ok(outcome);
+            }
+        }
         // Shared resources the module names, such as the simulator. Each is a
         // pool on this machine, and the step takes one slot of it. Taken in
         // one order everywhere, and held until the command has finished. The
@@ -1686,6 +1716,22 @@ impl Run<'_> {
     /// contained it. The branch then holds a commit nothing has judged, so
     /// every check runs again. `name` is the step doing the asking.
     fn sync(&mut self, name: &str) -> Result<Outcome> {
+        Ok(match self.take_in_base(name)? {
+            BaseMerge::Unmoved => Outcome::Pass,
+            BaseMerge::Merged(why) => Outcome::Again(why),
+            BaseMerge::Conflict(outcome) => outcome,
+        })
+    }
+
+    /// Whether this step is the full run that holds the project's merge lock
+    /// through the merge: the full run of a workflow with scoped rounds that
+    /// the engine merges on GitHub.
+    fn in_merge_queue(&self, step: &Step) -> bool {
+        self.github.is_some() && self.verify_plan == VerifyPlan::IssueFlowsThenAll && step.def.judges_code() && step.def.runs_every_flow()
+    }
+
+    /// Merges the base branch in when it moved, and says how it went.
+    fn take_in_base(&mut self, name: &str) -> Result<BaseMerge> {
         let started = Instant::now();
         let _git = self.git_lock()?;
         git::git(&self.worktree, &["fetch", "--quiet", "origin"])?;
@@ -1693,7 +1739,7 @@ impl Run<'_> {
             if name == "sync" {
                 self.engine_step(name, "pass", started)?;
             }
-            return Ok(Outcome::Pass);
+            return Ok(BaseMerge::Unmoved);
         }
         let tip = git::git(&self.worktree, &["rev-parse", &self.base_ref])?;
         println!("  {name}: {} moved to {}, merging it in", self.base, &tip[..tip.len().min(10)]);
@@ -1704,15 +1750,15 @@ impl Run<'_> {
                 self.expected = sha.clone();
                 self.head_sha = Some(sha.clone());
                 self.engine_step(name, "merged-base", started)?;
-                Ok(Outcome::Again(format!("{} moved to {tip} and was merged in as {sha}", self.base)))
+                Ok(BaseMerge::Merged(format!("{} moved to {tip} and was merged in as {sha}", self.base)))
             }
             Err(conflicts) => {
                 self.engine_step(name, "conflict", started)?;
-                Ok(Outcome::Stop(format!(
+                Ok(BaseMerge::Conflict(Outcome::Stop(format!(
                     "{} moved to {tip}, and merging it in conflicts in: {}. A person resolves this",
                     self.base,
                     conflicts.join(", ")
-                )))
+                ))))
             }
         }
     }
@@ -1857,7 +1903,11 @@ impl Run<'_> {
         // lands on code it was never verified with. It covers this machine's
         // runs. A person or another machine merging in that moment is only
         // stopped by a GitHub rule that branches be up to date.
-        let _turn = lock::acquire(&self.home, &format!("merge-{}", util::repo_dir_name(&self.repo)), &|| println!("  merge: waiting for another issue's merge to finish"))?;
+        // A run in the merge queue holds the lock already, since its full run.
+        let _turn = match self.merge_turn {
+            Some(_) => None,
+            None => Some(lock::acquire(&self.home, &format!("merge-{}", util::repo_dir_name(&self.repo)), &|| println!("  merge: waiting for another issue's merge to finish"))?),
+        };
         // The base branch may have moved while GitHub was checking.
         match self.sync("merge")? {
             Outcome::Pass => {}
@@ -2283,6 +2333,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         dev_changed: false,
         can_rule: acceptance_step.is_some_and(|s| s.ruling_prompt.is_some()),
         rejection: None,
+        merge_turn: None,
         verify: None,
         review: None,
         approved_patch: None,
@@ -2336,6 +2387,12 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                 _ => Err(anyhow!("step '{}' has a kind the engine can't run yet", step.name)),
             },
         };
+        // The merge queue holds only while every step passes, up to the
+        // merge. Any other outcome, and the merge itself, lets the next
+        // issue of the project in.
+        if name.as_str() == "merge" || !matches!(result, Ok(Outcome::Pass)) {
+            run.merge_turn = None;
+        }
         match result {
             // Parked is not a failure of the step: it ends this process and
             // the issue continues later, at this step.

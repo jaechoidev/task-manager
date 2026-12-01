@@ -1276,6 +1276,53 @@ fn a_full_run_reads_only_the_report_it_wrote() {
     assert!(!prompt.contains("Maestro also reported"), "{prompt}");
 }
 
+/// Scoped rounds and a full run, followed on GitHub: the shape the merge
+/// queue applies to.
+fn queued_workflow() -> String {
+    format!("{WORKFLOW_WITH_FULL_RUN}github:\n  review_check: review\n")
+}
+
+/// How often verify ran the whole suite (no arguments) and how often a
+/// scoped round (`--only`), read from the stub's raw log.
+fn full_and_scoped_runs(trial: &Trial) -> (usize, usize) {
+    let log = fs::read_to_string(trial.dir.join("stub/verify.args")).unwrap_or_default();
+    (log.lines().filter(|line| line.is_empty()).count(), log.lines().filter(|line| line.starts_with("--only")).count())
+}
+
+#[test]
+fn the_full_run_goes_once_when_dev_moved_before_it() {
+    // dev moves while the developer works. Under the merge queue the full run
+    // takes dev in first and runs once, on the merged commit. Before it, the
+    // merge step found dev moved and sent the run back for another round and
+    // another full run.
+    let trial = Trial::build("queue-once", &queued_workflow(), ISSUE_BODY);
+    let (output, text) = trial.run_to_github("base-moves", "green", &[]);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(full_and_scoped_runs(&trial), (1, 1), "{text}");
+    assert!(text.contains("in the merge queue for o/r"), "{text}");
+    assert!(trial.pushed().contains(&"merge: dev into factory/issue-7-a".to_string()), "{text}");
+    assert_eq!(trial.json("merge.json")["sha"].as_str().unwrap(), trial.pushed_head());
+}
+
+#[test]
+fn a_failed_full_run_leaves_the_merge_queue() {
+    // The failed full run must let the lock go: the next full run in this
+    // same process takes it again, and would wait forever otherwise.
+    let trial = Trial::build("queue-leave", &queued_workflow(), ISSUE_BODY);
+    let env = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "approve"), ("STUB_FULL", "no-report"), ("STUB_GITHUB", "green")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(text.matches("in the merge queue for o/r").count(), 2, "{text}");
+}
+
+#[test]
+fn an_old_workflow_never_enters_the_merge_queue() {
+    let trial = Trial::build("queue-old", &github_workflow(2), ISSUE_BODY);
+    let (output, text) = trial.run_to_github("right-first-time", "green", &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(!text.contains("merge queue"), "{text}");
+}
+
 /// A workflow that follows the pull request on GitHub, with `rounds` GitHub
 /// fix rounds.
 fn github_workflow(rounds: u32) -> String {
