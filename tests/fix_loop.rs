@@ -243,12 +243,15 @@ case "$STUB_DEV" in
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
     if [ "$n" = 1 ]; then mkdir -p Other; echo x > Other/X.swift; else rm -rf Other; fi ;;
   base-moves)
-    # Someone else merges into dev while the developer works.
+    # Someone else merges into dev while the first developer works.
+    printf 'let a = 1\n// FIXED\n' > Sources/A.swift
     if [ "$n" = 1 ]; then
-      printf 'let a = 1\n// FIXED\n' > Sources/A.swift
       git clone --quiet "$STUB_DIR/../origin.git" "$STUB_DIR/elsewhere"
       ( cd "$STUB_DIR/elsewhere" && echo "from another issue" > Other.txt && git add -A && git commit --quiet -m "feat: another issue" && git push --quiet origin dev )
     fi ;;
+  commits-itself)
+    printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+    git add -A && git commit --quiet -m "by the developer" ;;
   asks-for-a-flow-change)
     if [ "$n" = 1 ]; then
       printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
@@ -975,6 +978,38 @@ fn a_base_branch_that_moved_is_merged_in_and_everything_is_judged_again() {
     assert!(review.contains(&format!("Commit under review: `{}`", trial.pushed_head())), "{review}");
     assert!(review.contains("Sources/A.swift") && !review.contains("Other.txt"), "{review}");
     assert_eq!(trial.json("merge.json")["sha"].as_str().unwrap(), trial.pushed_head());
+}
+
+#[test]
+fn a_new_attempt_starts_from_dev_as_it_is_now_and_expects_that_commit() {
+    // dev moves in the first attempt, GitHub's check fails, and the judgment
+    // asks for a new attempt. Deleting the old branch fetches the moved dev.
+    let workflow = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n  - verify:  { module: check/verify }\n  - review:  { module: agent/review, vendor: claude }\non_fail:\n  verify: develop\n  review: develop\ngithub:\n  review_check: review\njudgment: { module: judgment/stuck, vendor: claude }\nlimits:\n  github_fix_rounds: 0\n  judgments: 1\n";
+    let trial = Trial::build("moved-retry", workflow, ISSUE_BODY);
+    let env = [("STUB_DEV", "base-moves"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "red-once"), ("STUB_JUDGE", "retry"), ("STUB_REAL_DELETE", "1")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("attempt 2, from nothing"), "{text}");
+    assert!(!text.contains("changed git history"), "{text}");
+
+    // The second attempt names the commit it really starts from, and needs
+    // nothing merged in.
+    let dev = trial.git(&trial.dir.join("origin.git"), &["rev-parse", "dev"]);
+    let second = text.split("attempt 2, from nothing").nth(1).unwrap_or_default();
+    assert!(second.contains(&format!("from dev at {}", &dev[..10])), "{text}");
+    assert!(!second.contains("merging it in"), "{text}");
+    assert!(second.contains("MERGED into dev"), "{text}");
+}
+
+#[test]
+fn an_agent_that_commits_is_stopped_with_both_commits_named() {
+    let trial = Trial::new("commits", 0);
+    let start = trial.git(&trial.dir.join("repo"), &["rev-parse", "HEAD"]);
+    let (output, text) = trial.run("commits-itself", "approve");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let head = trial.git(&trial.dir.join("home/worktrees/o__r/issue-7"), &["rev-parse", "HEAD"]);
+    let said = format!("the developer changed git history: HEAD is {}, and the engine expected {}", &head[..10], &start[..10]);
+    assert!(text.contains(&said), "{text}");
 }
 
 #[test]

@@ -907,8 +907,8 @@ impl Run<'_> {
             Ok(found) => found,
             Err(error) => return Ok(Outcome::Stop(error)),
         };
-        if git::head(&self.worktree)? != self.expected {
-            return self.gate("history", Some("the researcher changed git history; only the engine commits".into()));
+        if let Some(problem) = self.history_changed("the researcher")? {
+            return self.gate("history", Some(problem));
         }
         let changed = git::changed_files(&self.worktree, &self.expected)?;
         if changed != [file.clone()] {
@@ -1017,8 +1017,8 @@ impl Run<'_> {
             Err(error) => return Ok(Outcome::Stop(error)),
         };
 
-        if git::head(&self.worktree)? != self.expected {
-            return self.gate("history", Some("the acceptance writer changed git history; only the engine commits".into()));
+        if let Some(problem) = self.history_changed("the acceptance writer")? {
+            return self.gate("history", Some(problem));
         }
         let changed = git::changed_files(&self.worktree, &self.expected)?;
         let missing: Vec<&String> = new.iter().filter(|f| !changed.contains(f)).collect();
@@ -1133,8 +1133,8 @@ impl Run<'_> {
         };
 
         // Fixed gates. None of these can be turned off by a workflow file.
-        if git::head(&self.worktree)? != self.expected {
-            return self.gate("history", Some("the developer changed git history; only the engine commits".into()));
+        if let Some(problem) = self.history_changed("the developer")? {
+            return self.gate("history", Some(problem));
         }
         let changed = git::changed_files(&self.worktree, &self.expected)?;
         if changed.is_empty() {
@@ -1221,8 +1221,8 @@ impl Run<'_> {
             Err(error) => return Ok(Outcome::Stop(error)),
         };
         println!("  {name}: {} ({})", ruling.decision, ruling.reason.trim());
-        if git::head(&self.worktree)? != self.expected {
-            return self.gate("history", Some("the acceptance writer changed git history; only the engine commits".into()));
+        if let Some(problem) = self.history_changed("the acceptance writer")? {
+            return self.gate("history", Some(problem));
         }
         match ruling.decision.as_str() {
             "reject" => {
@@ -1265,6 +1265,20 @@ impl Run<'_> {
             }
             other => Ok(Outcome::Stop(format!("the acceptance writer returned an unknown decision '{other}'"))),
         }
+    }
+
+    /// Only the engine commits. Names both commits when an agent moved HEAD.
+    fn history_changed(&self, who: &str) -> Result<Option<String>> {
+        let head = git::head(&self.worktree)?;
+        if head == self.expected {
+            return Ok(None);
+        }
+        let short = |sha: &str| sha[..sha.len().min(10)].to_string();
+        Ok(Some(format!(
+            "{who} changed git history: HEAD is {}, and the engine expected {}. Only the engine commits",
+            short(&head),
+            short(&self.expected)
+        )))
     }
 
     /// Every step must leave the branch at the engine's latest commit, with
@@ -1896,7 +1910,9 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         .trim_start_matches("origin/")
         .to_string();
     let base_ref = format!("origin/{base}");
-    let base_sha = git::git(&repo_dir, &["rev-parse", &base_ref])?;
+    // Where an attempt starts. A later attempt starts from the base branch as
+    // it is then, which may have moved.
+    let mut base_sha = git::git(&repo_dir, &["rev-parse", &base_ref])?;
 
     // The workflow and any repo modules are read from the base branch, never
     // from a working copy, so a run always uses reviewed files.
@@ -2000,6 +2016,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
             let run_dir = runs.join(&run_id);
             std::fs::create_dir_all(&run_dir)?;
             git::fresh_worktree(&repo_dir, &worktree, &branch, &base_ref)?;
+            base_sha = git::head(&worktree)?;
             if attempt > 1 {
                 println!("  attempt {attempt}, from nothing");
             }
