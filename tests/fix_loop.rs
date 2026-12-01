@@ -262,6 +262,10 @@ case "$STUB_DEV" in
   commits-itself)
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
     git add -A && git commit --quiet -m "by the developer" ;;
+  null-as-text)
+    # Some models write the JSON string "null" where the schema allows null.
+    printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
+    request='"null"' ;;
   asks-for-a-flow-change)
     if [ "$n" = 1 ]; then
       printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
@@ -874,6 +878,17 @@ fn a_rejected_flow_change_sends_the_developer_back_to_the_code() {
     assert!(prompt.contains("rejected your flow change request"), "{prompt}");
     assert!(prompt.contains("the criteria require that assertion"), "{prompt}");
     assert!(prompt.contains("at the `develop` step"), "{prompt}");
+}
+
+#[test]
+fn a_developer_that_writes_null_as_text_asks_for_no_flow_change() {
+    let trial = Trial::build("null-text", WORKFLOW_WITH_ACCEPTANCE, ISSUE_WITH_FLOW);
+    let (output, text) = trial.run_ruling("null-as-text", "approve", "reject");
+    assert!(output.status.success(), "{text}");
+    // No ruling, and no round lost to one: the first commit goes on to verify and review.
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview");
+    assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 1"]);
+    assert!(!text.contains("Flow change requested"), "{text}");
 }
 
 /// A workflow that follows the pull request on GitHub, with `rounds` GitHub

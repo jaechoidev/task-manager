@@ -77,7 +77,19 @@ struct DevReport {
     files_changed: Vec<String>,
     verify_ran: String,
     notes: String,
+    #[serde(default, deserialize_with = "request_or_none")]
     flow_change_request: Option<String>,
+}
+
+/// A flow change request, or None when there is none. Some models answer
+/// the nullable field with text instead of null, so blank text, "null",
+/// "none" and "n/a" mean no request too.
+fn request_or_none<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Option<String>, D::Error> {
+    let text = Option::<String>::deserialize(de)?;
+    Ok(text.filter(|t| {
+        let t = t.trim();
+        !t.is_empty() && !["null", "none", "n/a"].iter().any(|word| t.eq_ignore_ascii_case(word))
+    }))
 }
 
 /// The acceptance writer's final message.
@@ -2436,6 +2448,19 @@ pub fn status() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flow_change_request_written_as_null_text_is_no_request() {
+        let request = |value: &str| {
+            let json = format!(r#"{{"summary":"s","commit_subject":"c","files_changed":[],"verify_ran":"not_run","notes":"","flow_change_request":{value}}}"#);
+            serde_json::from_str::<DevReport>(&json).unwrap().flow_change_request
+        };
+        for none in ["null", r#""null""#, r#""NULL""#, r#"" None ""#, r#""n/a""#, r#""""#, r#""  ""#] {
+            assert_eq!(request(none), None, "{none}");
+        }
+        assert_eq!(request(r#""a.yaml: drop the last assertion""#).as_deref(), Some("a.yaml: drop the last assertion"));
+        assert_eq!(request(r#""None of the flows can see the color""#).as_deref(), Some("None of the flows can see the color"));
+    }
 
     #[test]
     fn scope_gate_matches_whole_path_parts() {
