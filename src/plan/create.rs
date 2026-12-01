@@ -7,6 +7,7 @@
 use super::model::{Dep, IssueSpec, PlanSet};
 use super::validate::Report;
 use crate::gh;
+use crate::labels::{FACTORY, LABELS};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -78,7 +79,11 @@ pub trait Github {
     /// Every issue in the repo, open or closed, without pull requests.
     fn list_issues(&self) -> Result<Vec<RemoteIssue>>;
     fn get_issue(&self, number: u64) -> Result<Option<RemoteIssue>>;
-    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<RemoteIssue>;
+    /// Creates the label when it is missing. An existing label is left as it is.
+    fn ensure_label(&self, name: &str, color: &str, description: &str) -> Result<()>;
+    /// The number of the milestone with this title, open or closed. Created when missing.
+    fn milestone(&self, title: &str) -> Result<u64>;
+    fn create_issue(&self, title: &str, body: &str, labels: &[String], milestone: Option<u64>) -> Result<RemoteIssue>;
     fn sub_issue_numbers(&self, parent: u64) -> Result<Vec<u64>>;
     fn add_sub_issue(&self, parent: u64, child_id: u64) -> Result<()>;
     fn blocked_by_numbers(&self, number: u64) -> Result<Vec<u64>>;
@@ -185,15 +190,17 @@ pub fn create(
 
     // Pass 1: issues. Parents first, then children in dependency order.
     let mut created: HashSet<Key> = HashSet::new();
+    let mut maker = IssueMaker::new(github);
     for &pi in selected {
         let plan = &report.plans[pi];
         let file = &set.plans[pi].file;
+        let milestone = file.milestone.as_deref();
         let parent_slot: Key = (plan.id.clone(), None);
         if !known.contains_key(&parent_slot) {
             created.insert(parent_slot.clone());
             if !dry_run {
                 let body = parent_body(&plan.id, &plan.path, file.summary.as_deref(), &plan.batches);
-                let issue = github.create_issue(&plan.title, &body, &[])?;
+                let issue = maker.create(&plan.title, &body, &[], milestone, &mut warnings)?;
                 known.insert(parent_slot, issue);
             }
         }
@@ -210,7 +217,7 @@ pub fn create(
             let deps = resolve_deps(&plan.id, spec)?;
             let body = issue_body(&plan.id, &plan.path, spec, &deps, &known);
             let title = spec.title.as_deref().unwrap_or(key).trim();
-            let issue = github.create_issue(title, &body, &spec.labels)?;
+            let issue = maker.create(title, &body, &spec.labels, milestone, &mut warnings)?;
             known.insert(slot, issue);
         }
     }
@@ -300,6 +307,62 @@ pub fn create(
     Ok(Outcome { dry_run, warnings, plans })
 }
 
+/// Creates issues with the `factory` label and their plan's milestone. The
+/// label and each milestone are looked up at the first issue that needs them,
+/// so a run that creates nothing leaves them alone.
+struct IssueMaker<'a> {
+    github: &'a dyn Github,
+    /// Whether new issues get `factory`, once the label has been checked.
+    labelled: Option<bool>,
+    /// Milestone numbers by title.
+    milestones: HashMap<String, u64>,
+}
+
+impl<'a> IssueMaker<'a> {
+    fn new(github: &'a dyn Github) -> Self {
+        IssueMaker { github, labelled: None, milestones: HashMap::new() }
+    }
+
+    /// `labels` are the plan's own. `factory` goes after them.
+    fn create(
+        &mut self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+        milestone: Option<&str>,
+        warnings: &mut Vec<String>,
+    ) -> Result<RemoteIssue> {
+        let github = self.github;
+        // Labels are best-effort. A label that can't be made never stops a plan.
+        let labelled = *self.labelled.get_or_insert_with(|| {
+            let made = LABELS
+                .iter()
+                .find(|l| l.name == FACTORY)
+                .ok_or_else(|| anyhow!("it is not in the label set"))
+                .and_then(|l| github.ensure_label(l.name, l.color, l.description));
+            if let Err(e) = &made {
+                warnings.push(format!("the {FACTORY} label could not be made, so new issues go without it: {e}"));
+            }
+            made.is_ok()
+        });
+        let mut labels = labels.to_vec();
+        if labelled {
+            labels.push(FACTORY.to_string());
+        }
+        let milestone = milestone.map(|m| self.milestone_number(m.trim())).transpose()?;
+        github.create_issue(title, body, &labels, milestone)
+    }
+
+    fn milestone_number(&mut self, title: &str) -> Result<u64> {
+        if let Some(&number) = self.milestones.get(title) {
+            return Ok(number);
+        }
+        let number = self.github.milestone(title)?;
+        self.milestones.insert(title.to_string(), number);
+        Ok(number)
+    }
+}
+
 enum ResolvedDep {
     Planned { plan: String, key: String },
     Number(u64),
@@ -375,6 +438,10 @@ fn issue_body(
     out.push_str("\n\n");
     if let Some(summary) = spec.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let _ = writeln!(out, "{summary}\n");
+    }
+    if !spec.from.is_empty() {
+        let numbers: Vec<String> = spec.from.iter().map(|n| format!("#{n}")).collect();
+        let _ = writeln!(out, "From {}\n", numbers.join(", "));
     }
     let code = |s: &String| format!("`{}`", s.trim());
     bullet_list(&mut out, "Scope", &spec.scope.iter().map(code).collect::<Vec<_>>());
@@ -572,9 +639,43 @@ impl Github for GhIssues {
         }
     }
 
-    fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<RemoteIssue> {
+    fn ensure_label(&self, name: &str, color: &str, description: &str) -> Result<()> {
+        match gh::api("GET", &format!("repos/{}/labels/{}", self.repo, gh::encode(name)), None) {
+            Ok(_) => Ok(()),
+            Err(e) if e.is(404) => {
+                Self::pace();
+                let request = json!({ "name": name, "color": color, "description": description });
+                gh::api("POST", &format!("repos/{}/labels", self.repo), Some(&request))?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn milestone(&self, title: &str) -> Result<u64> {
+        let all = gh::api_list(&format!("repos/{}/milestones?state=all", self.repo))?;
+        let found = all
+            .iter()
+            .find(|m| m.get("title").and_then(|t| t.as_str()) == Some(title))
+            .and_then(|m| m.get("number").and_then(|n| n.as_u64()));
+        if let Some(number) = found {
+            return Ok(number);
+        }
         Self::pace();
-        let request = json!({ "title": title, "body": body, "labels": labels });
+        let request = json!({ "title": title });
+        let value = gh::api("POST", &format!("repos/{}/milestones", self.repo), Some(&request))?;
+        value
+            .get("number")
+            .and_then(|n| n.as_u64())
+            .ok_or_else(|| anyhow!("GitHub returned milestone {title} without a number"))
+    }
+
+    fn create_issue(&self, title: &str, body: &str, labels: &[String], milestone: Option<u64>) -> Result<RemoteIssue> {
+        Self::pace();
+        let mut request = json!({ "title": title, "body": body, "labels": labels });
+        if let Some(number) = milestone {
+            request["milestone"] = json!(number);
+        }
         let value = gh::api("POST", &format!("repos/{}/issues", self.repo), Some(&request))?;
         Self::remote(&value).ok_or_else(|| anyhow!("GitHub returned an issue without an id"))
     }
@@ -618,6 +719,22 @@ mod tests {
         children: RefCell<HashMap<u64, Vec<u64>>>,
         blockers: RefCell<HashMap<u64, Vec<u64>>>,
         writes: RefCell<usize>,
+        /// What each issue was created with, by number.
+        created_with: RefCell<HashMap<u64, CreatedWith>>,
+        /// Every `ensure_label` call, as name, color and description.
+        label_calls: RefCell<Vec<(String, String, String)>>,
+        /// Makes `ensure_label` fail.
+        label_fails: bool,
+        /// Milestone titles. A milestone's number is its place in the list, from 1.
+        milestones: RefCell<Vec<String>>,
+        /// Every title `milestone` was asked for.
+        milestone_lookups: RefCell<Vec<String>>,
+    }
+
+    #[derive(Debug)]
+    struct CreatedWith {
+        labels: Vec<String>,
+        milestone: Option<u64>,
     }
 
     impl Fake {
@@ -633,11 +750,32 @@ mod tests {
         fn get_issue(&self, number: u64) -> Result<Option<RemoteIssue>> {
             Ok(self.issues.borrow().iter().find(|i| i.number == number).cloned())
         }
-        fn create_issue(&self, _title: &str, body: &str, _labels: &[String]) -> Result<RemoteIssue> {
+        fn ensure_label(&self, name: &str, color: &str, description: &str) -> Result<()> {
+            let exists = self.label_calls.borrow().iter().any(|(n, _, _)| n == name);
+            self.label_calls.borrow_mut().push((name.to_string(), color.to_string(), description.to_string()));
+            if self.label_fails {
+                bail!("HTTP 500");
+            }
+            if !exists {
+                *self.writes.borrow_mut() += 1;
+            }
+            Ok(())
+        }
+        fn milestone(&self, title: &str) -> Result<u64> {
+            self.milestone_lookups.borrow_mut().push(title.to_string());
+            if let Some(i) = self.milestones.borrow().iter().position(|t| t == title) {
+                return Ok(i as u64 + 1);
+            }
+            *self.writes.borrow_mut() += 1;
+            self.milestones.borrow_mut().push(title.to_string());
+            Ok(self.milestones.borrow().len() as u64)
+        }
+        fn create_issue(&self, _title: &str, body: &str, labels: &[String], milestone: Option<u64>) -> Result<RemoteIssue> {
             *self.writes.borrow_mut() += 1;
             let number = self.issues.borrow().len() as u64 + 1;
             let issue = RemoteIssue { id: number + 1000, number, body: body.to_string(), url: format!("u/{number}") };
             self.issues.borrow_mut().push(issue.clone());
+            self.created_with.borrow_mut().insert(number, CreatedWith { labels: labels.to_vec(), milestone });
             Ok(issue)
         }
         fn sub_issue_numbers(&self, parent: u64) -> Result<Vec<u64>> {
@@ -705,6 +843,7 @@ issues:
 
         let outcome = create(&set, &report, &[0], &fake, false).unwrap();
         assert_eq!(*fake.writes.borrow(), writes);
+        assert_eq!(fake.label_calls.borrow().len(), 1);
         assert_eq!(counts(&outcome.plans[0]), (0, 4));
         assert_eq!(outcome.plans[0].links_added, 0);
         assert_eq!(outcome.plans[0].issues[2].blocked_by, vec!["#2", "#3"]);
@@ -766,5 +905,109 @@ issues:
         assert_eq!(marker.key.as_deref(), Some("entry-ui"));
         assert_eq!(marker.accept, vec!["Tap --> total changes"]);
         assert_eq!(marker.depends_on, vec!["water-v1/model"]);
+    }
+
+    /// Names the same milestone as `v0.3.0`, with spaces around it.
+    const NEXT: &str = r#"
+plan: next-v1
+title: Next
+milestone: " v0.3.0 "
+issues:
+  - {key: export, title: Export, scope: [Sources/Export/], accept: [x]}
+"#;
+
+    #[test]
+    fn every_created_issue_carries_the_factory_label() {
+        let (set, report) = load(&[("water-v1", PLAN)]);
+        let fake = Fake::default();
+        create(&set, &report, &[0], &fake, false).unwrap();
+
+        let made = fake.created_with.borrow();
+        assert_eq!(made.len(), 4);
+        assert_eq!(made[&1].labels, vec!["factory"]);
+        assert_eq!(made[&2].labels, vec!["size:S", "factory"]);
+        assert!(made.values().all(|m| m.labels.last().map(String::as_str) == Some("factory")), "{made:?}");
+        let def = LABELS.iter().find(|l| l.name == FACTORY).unwrap();
+        let wanted = (def.name.to_string(), def.color.to_string(), def.description.to_string());
+        assert_eq!(*fake.label_calls.borrow(), vec![wanted]);
+    }
+
+    #[test]
+    fn the_milestone_is_found_or_made_once_and_set_on_every_issue() {
+        let water = PLAN.replacen("title: Water tracker\n", "title: Water tracker\nmilestone: v0.3.0\n", 1);
+        let (set, report) = load(&[("water-v1", water.as_str()), ("next-v1", NEXT)]);
+        let fake = Fake { milestones: RefCell::new(vec!["v0.2.0".into()]), ..Fake::default() };
+
+        create(&set, &report, &[0], &fake, false).unwrap();
+        assert_eq!(*fake.milestones.borrow(), vec!["v0.2.0", "v0.3.0"]);
+        assert_eq!(*fake.milestone_lookups.borrow(), vec!["v0.3.0"]);
+        assert_eq!(fake.created_with.borrow().len(), 4);
+        assert!(fake.created_with.borrow().values().all(|m| m.milestone == Some(2)));
+
+        create(&set, &report, &[1], &fake, false).unwrap();
+        assert_eq!(*fake.milestones.borrow(), vec!["v0.2.0", "v0.3.0"]);
+        assert_eq!(*fake.milestone_lookups.borrow(), vec!["v0.3.0", "v0.3.0"]);
+        assert_eq!(fake.created_with.borrow().len(), 6);
+        assert!(fake.created_with.borrow().values().all(|m| m.milestone == Some(2)));
+    }
+
+    #[test]
+    fn a_plan_without_a_milestone_sets_none() {
+        let (set, report) = load(&[("water-v1", PLAN)]);
+        let fake = Fake::default();
+        create(&set, &report, &[0], &fake, false).unwrap();
+
+        assert!(fake.milestone_lookups.borrow().is_empty());
+        assert_eq!(fake.created_with.borrow().len(), 4);
+        assert!(fake.created_with.borrow().values().all(|m| m.milestone.is_none()));
+    }
+
+    #[test]
+    fn an_issue_from_person_made_issues_says_so() {
+        let text = r#"
+plan: collect-v1
+title: Collected
+issues:
+  - {key: export-csv, title: Export CSV, summary: Share every day as CSV., scope: [Sources/Export/], accept: [x], from: [12, 15]}
+  - {key: export-button, title: Export button, scope: [Sources/History/], accept: [x], depends_on: [export-csv]}
+"#;
+        let (set, report) = load(&[("collect-v1", text)]);
+        let fake = Fake::default();
+        create(&set, &report, &[0], &fake, false).unwrap();
+
+        let issues = fake.issues.borrow();
+        let body = &issues[1].body;
+        let lines: Vec<&str> = body.lines().collect();
+        let summary = lines.iter().position(|l| *l == "Share every day as CSV.");
+        let from = lines.iter().position(|l| *l == "From #12, #15");
+        let heading = lines.iter().position(|l| l.starts_with("## "));
+        assert!(summary.is_some() && from.is_some() && heading.is_some(), "{body}");
+        assert!(summary < from && from < heading, "{body}");
+        assert!(!issues[2].body.contains("From #"), "{}", issues[2].body);
+    }
+
+    #[test]
+    fn a_dry_run_makes_no_label_and_no_milestone() {
+        let (set, report) = load(&[("next-v1", NEXT)]);
+        let fake = Fake::default();
+        create(&set, &report, &[0], &fake, true).unwrap();
+
+        assert!(fake.label_calls.borrow().is_empty());
+        assert!(fake.milestone_lookups.borrow().is_empty());
+        assert!(fake.milestones.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_label_does_not_stop_the_plan() {
+        let (set, report) = load(&[("water-v1", PLAN)]);
+        let fake = Fake { label_fails: true, ..Fake::default() };
+        let outcome = create(&set, &report, &[0], &fake, false).unwrap();
+
+        assert_eq!(counts(&outcome.plans[0]), (4, 0));
+        assert_eq!(fake.label_calls.borrow().len(), 1);
+        assert_eq!(fake.created_with.borrow()[&1].labels, Vec::<String>::new());
+        assert_eq!(fake.created_with.borrow()[&2].labels, vec!["size:S"]);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(outcome.warnings[0].contains("factory label"), "{:?}", outcome.warnings);
     }
 }
