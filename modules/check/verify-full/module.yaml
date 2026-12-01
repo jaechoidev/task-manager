@@ -1,0 +1,10 @@
+name: verify-full
+kind: check
+needs: [worktree, head_sha]
+produces: [verify_log]
+# Runs the full suite, sharded across up to three free simulators.
+run: ./verify.sh
+pass_when: exit_code == 0
+timeout_minutes: 40
+locks: [simulator]
+simulators: 3

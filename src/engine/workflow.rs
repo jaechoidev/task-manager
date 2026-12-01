@@ -1,6 +1,7 @@
 //! Loads a repo's workflow (`factory.yaml`) and the modules it names, and
 //! checks the chain before anything runs.
 
+use super::capacity::MAX_SIMULATOR_STEPS;
 use super::github;
 use super::judgment::{DEFAULT_JUDGMENTS, MAX_JUDGMENTS};
 use super::rounds::{DEFAULT_FIX_ROUNDS, DEFAULT_GITHUB_FIX_ROUNDS, MAX_FIX_ROUNDS};
@@ -25,6 +26,8 @@ const BUILTIN: &[(&str, &str, &str)] = &[
     ("agent/review", "prompt.md", include_str!("../../modules/agent/review/prompt.md")),
     ("agent/review", "verdict.schema.json", include_str!("../../modules/agent/review/verdict.schema.json")),
     ("check/verify", "module.yaml", include_str!("../../modules/check/verify/module.yaml")),
+    ("check/verify-flows", "module.yaml", include_str!("../../modules/check/verify-flows/module.yaml")),
+    ("check/verify-full", "module.yaml", include_str!("../../modules/check/verify-full/module.yaml")),
     ("agent/research", "module.yaml", include_str!("../../modules/agent/research/module.yaml")),
     ("agent/research", "prompt.md", include_str!("../../modules/agent/research/prompt.md")),
     ("agent/research", "report.schema.json", include_str!("../../modules/agent/research/report.schema.json")),
@@ -151,6 +154,8 @@ pub struct ModuleDef {
     /// Shared resources. Declared now, enforced once issues run in parallel.
     #[serde(default)]
     pub locks: Vec<String>,
+    /// check: how many simulators it may hold. The first is waited for, extra free simulators are taken without waiting.
+    pub simulators: Option<u32>,
     /// Reserved for routing a step to a macOS runner.
     pub runs_on: Option<String>,
 }
@@ -278,6 +283,15 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
             }
         }
         available.extend(def.produces.iter().cloned());
+
+        if let Some(count) = def.simulators {
+            if count > MAX_SIMULATOR_STEPS {
+                problem(format!("simulators is {count}, and a step may take at most {MAX_SIMULATOR_STEPS}"));
+            }
+            if !def.locks.iter().any(|lock| lock == "simulator") {
+                problem("simulators needs the simulator lock: add `simulator` to locks".into());
+            }
+        }
 
         let mut vendor = None;
         let mut prompt = None;
@@ -544,6 +558,51 @@ on_fail:
         assert_eq!(workflow.steps[0].vendor, Some(Vendor::Codex));
         assert!(workflow.steps[2].prompt.as_deref().unwrap().contains("{{diff}}"));
         assert_eq!(workflow.steps[1].def.locks, vec!["simulator"]);
+    }
+
+    const SCOPED: &str = "
+workflow:
+  - develop: { module: agent/dev, vendor: codex }
+  - verify:  { module: check/verify-flows }
+  - review:  { module: agent/review, vendor: claude }
+  - full:    { module: check/verify-full }
+on_fail:
+  verify: develop
+  review: develop
+  full: develop
+";
+
+    #[test]
+    fn builtin_verify_modules_load() {
+        let workflow = parse(SCOPED, &builtin).unwrap();
+        let step = |name: &str| workflow.steps.iter().find(|s| s.name == name).unwrap().def.clone();
+        let (verify, full) = (step("verify"), step("full"));
+        assert_eq!(verify.run.as_deref(), Some("./verify.sh --only {{issue_flows}}"));
+        assert_eq!((verify.simulators, verify.timeout_minutes), (None, Some(20)));
+        assert_eq!((full.simulators, full.timeout_minutes), (Some(3), Some(40)));
+        assert_eq!(full.run.as_deref(), Some("./verify.sh"));
+        for def in [&verify, &full] {
+            assert_eq!(def.locks, vec!["simulator"]);
+            assert_eq!(def.produces, vec!["verify_log"]);
+        }
+
+        let plain = &parse(GOOD, &builtin).unwrap().steps[1].def;
+        assert_eq!((plain.simulators, plain.timeout_minutes), (None, Some(20)));
+    }
+
+    #[test]
+    fn simulators_needs_the_simulator_lock_and_at_most_three() {
+        let with_override = |module: &str| {
+            let module = module.to_string();
+            move |name: &str, file: &str| if name == "check/verify-full" && file == "module.yaml" { Some(module.clone()) } else { builtin(name, file) }
+        };
+        let full = |extra: &str| format!("name: verify-full\nkind: check\nneeds: [worktree, head_sha]\nproduces: [verify_log]\nrun: ./verify.sh\npass_when: exit_code == 0\n{extra}");
+
+        let too_many = parse(SCOPED, &with_override(&full("locks: [simulator]\nsimulators: 4\n"))).unwrap_err().to_string();
+        assert!(too_many.contains("at most 3"), "{too_many}");
+        let no_lock = parse(SCOPED, &with_override(&full("simulators: 2\n"))).unwrap_err().to_string();
+        assert!(no_lock.contains("needs the simulator lock"), "{no_lock}");
+        assert!(parse(SCOPED, &with_override(&full("locks: [simulator]\nsimulators: 2\n"))).is_ok());
     }
 
     #[test]
