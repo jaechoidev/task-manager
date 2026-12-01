@@ -393,6 +393,30 @@ const VERIFY: &str = r#"#!/bin/sh
 echo "$*" >> "$STUB_DIR/verify.args"
 echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
 if [ "$1" = "--red" ]; then echo "red: $*"; exit 0; fi
+# With STUB_FULL set, the first full call (no arguments) fails. With
+# `report` it leaves a Maestro report in which flow b failed, and with
+# `no-report` it leaves none, as when the build fails. It also removes the
+# crash mark, so a run set to crash is cut off at the next step of that name.
+if [ $# -eq 0 ] && [ -n "$STUB_FULL" ] && [ ! -f "$STUB_DIR/full.failed" ]; then
+  touch "$STUB_DIR/full.failed"
+  if [ "$STUB_FULL" = "report" ]; then
+    mkdir -p build/verify
+    cat > build/verify/report.xml <<'XML'
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="Test Suite" tests="2" failures="1">
+    <testcase id="a" name="a" classname="a" time="1.0" status="SUCCESS"/>
+    <testcase id="b" name="b" classname="b" time="1.0" status="ERROR">
+      <failure>Element not found: Id matching regex: b.c</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+XML
+  fi
+  if [ -n "$FACTORY_TEST_CRASH_MARK" ]; then rm -f "$FACTORY_TEST_CRASH_MARK"; fi
+  echo "flows: failed"
+  exit 1
+fi
 if [ -f "$STUB_DIR/issues.json" ]; then
   # Several issues share this "simulator". Leave a trace of who used it when.
   name=$(basename "$(pwd)")
@@ -979,6 +1003,82 @@ fn a_full_run_with_one_simulator_takes_just_that() {
     let (output, text) = trial.run("right-first-time", "approve");
     assert!(output.status.success(), "{text}");
     assert_eq!(trial.stub("verify.slots").lines().last(), Some("1"), "{text}");
+}
+
+/// An issue that relies on the flow `a.yaml`, which is already there.
+const ISSUE_KEEPING_A_FLOW: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"A.swift carries the marker\"],\"flows\":[{\"file\":\"a.yaml\",\"new\":false}]} -->\n\nAdd the file.\n";
+
+/// A trial of that issue with the full run after review. The repository
+/// has the flows `a.yaml` and `b.yaml`, and ignores `build/` as a project
+/// does, because verify.sh writes its report there.
+fn full_run_trial(name: &str) -> Trial {
+    let trial = Trial::build(name, WORKFLOW_WITH_FULL_RUN, ISSUE_KEEPING_A_FLOW);
+    let repo = trial.dir.join("repo");
+    fs::create_dir_all(repo.join(".maestro")).unwrap();
+    for flow in ["a", "b"] {
+        fs::write(repo.join(format!(".maestro/{flow}.yaml")), "appId: com.example.trial\n---\n- launchApp\n").unwrap();
+    }
+    fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+    trial.git(&repo, &["add", "-A"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "flows a and b"]);
+    trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
+    trial
+}
+
+/// The lines of verify.args that a round wrote, oldest first. A full run
+/// has no arguments.
+fn round_lines(trial: &Trial) -> Vec<String> {
+    trial.stub("verify.args").lines().filter(|line| line.starts_with("--only")).map(str::to_string).collect()
+}
+
+#[test]
+fn flows_the_full_run_failed_join_the_next_rounds() {
+    let trial = full_run_trial("carry");
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_FULL", "report")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml .maestro/b.yaml"], "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("now run in every round until a full run passes: `.maestro/b.yaml`."), "{prompt}");
+    assert!(!prompt.contains("Maestro also reported"), "{prompt}");
+}
+
+#[test]
+fn a_full_run_that_fails_without_a_report_carries_nothing() {
+    let trial = full_run_trial("carry-none");
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_FULL", "no-report")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml"], "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("at the `full` step"), "{prompt}");
+    assert!(!prompt.contains("now run in every round"), "{prompt}");
+}
+
+#[test]
+fn carried_flows_survive_a_restart() {
+    let trial = full_run_trial("carry-resume");
+    // The mark is there until the full run fails, so the run is cut off at
+    // the verify round after it, not the one before.
+    let mark = trial.dir.join("stub/crash");
+    fs::write(&mark, "not yet").unwrap();
+    let cut = [
+        ("STUB_DEV", "right-first-time"),
+        ("STUB_REVIEW", "approve"),
+        ("STUB_FULL", "report"),
+        ("FACTORY_TEST_CRASH_AT", "verify"),
+        ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap()),
+    ];
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml"], "{text}");
+    assert_eq!(trial.stub("codex.count"), "2");
+
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'verify'"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "2");
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml .maestro/b.yaml"], "{text}");
 }
 
 /// A workflow that follows the pull request on GitHub, with `rounds` GitHub

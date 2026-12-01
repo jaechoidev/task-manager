@@ -3,6 +3,8 @@
 //! Maestro itself judges whether a flow passes. These checks only keep the
 //! gate deterministic and the accessibility IDs under contract.
 
+use std::path::Path;
+
 use serde_json::Value;
 
 /// Commands that may not appear in a flow. AI commands would put an LLM in
@@ -22,6 +24,116 @@ pub fn safe_name(file: &str) -> bool {
 /// The path of a flow, relative to the repository root.
 pub fn path(file: &str) -> String {
     format!(".maestro/{file}")
+}
+
+/// The value of one attribute in the inside of an XML start tag, with the
+/// usual entities read back.
+fn attribute(tag: &str, key: &str) -> Option<String> {
+    let mut rest = tag;
+    loop {
+        let equals = rest.find('=')?;
+        let name = rest[..equals].trim();
+        rest = rest[equals + 1..].trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let end = rest[1..].find(quote)? + 1;
+        if name == key {
+            let value = &rest[1..end];
+            return Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"));
+        }
+        rest = &rest[end + 1..];
+    }
+}
+
+/// The flows a Maestro JUnit report says failed, by the names it gives them:
+/// each `<testcase>` whose `status` is there and isn't `SUCCESS`, or that
+/// holds a `<failure` or an `<error`. A report cut short gives what it has.
+pub fn failed_in_report(xml: &str) -> Vec<String> {
+    let mut failed: Vec<String> = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find("<testcase") {
+        rest = &rest[at + "<testcase".len()..];
+        // Not another element whose name starts the same way.
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
+            continue;
+        }
+        // The start tag ends at the first `>` outside quotes.
+        let mut quote = None;
+        let Some(close) = rest.char_indices().find_map(|(i, c)| match (quote, c) {
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                None
+            }
+            (Some(open), _) if c == open => {
+                quote = None;
+                None
+            }
+            (None, '>') => Some(i),
+            _ => None,
+        }) else {
+            break;
+        };
+        let tag = &rest[..close];
+        rest = &rest[close + 1..];
+        let body = if tag.ends_with('/') {
+            ""
+        } else {
+            let end = rest.find("</testcase").unwrap_or(rest.len());
+            let body = &rest[..end];
+            rest = &rest[end..];
+            body
+        };
+        let attributes = tag.trim_end_matches('/');
+        let Some(name) = attribute(attributes, "name") else { continue };
+        let status_failed = attribute(attributes, "status").is_some_and(|status| status != "SUCCESS");
+        if (status_failed || body.contains("<failure") || body.contains("<error")) && !failed.contains(&name) {
+            failed.push(name);
+        }
+    }
+    failed
+}
+
+/// The `name:` in a flow's first document, which Maestro reports it by.
+fn flow_name(text: &str) -> Option<String> {
+    let documents = crate::yaml::documents(text).ok()?;
+    documents.first()?.get("name")?.as_str().map(|name| name.trim().to_string())
+}
+
+/// The flows in `<worktree>/.maestro/` that a report named, as repo paths,
+/// and the names that match none. A name matches a file by its name without
+/// the extension, or by the flow's `name:`. Only files that pass `safe_name`
+/// count, because the paths go into a shell command.
+pub fn files_named(worktree: &Path, names: &[String]) -> (Vec<String>, Vec<String>) {
+    let dir = worktree.join(".maestro");
+    let mut files: Vec<(String, Option<String>)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|file| safe_name(file) && dir.join(file).is_file())
+        .map(|file| {
+            let name = std::fs::read_to_string(dir.join(&file)).ok().and_then(|text| flow_name(&text));
+            (file, name)
+        })
+        .collect();
+    files.sort();
+    let (mut paths, mut unmatched): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for name in names {
+        let wanted = name.trim();
+        let mut found = false;
+        for (file, flow) in &files {
+            let stem = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem);
+            if stem == wanted || flow.as_deref() == Some(wanted) {
+                found = true;
+                if !paths.contains(&path(file)) {
+                    paths.push(path(file));
+                }
+            }
+        }
+        if !found && !unmatched.contains(name) {
+            unmatched.push(name.clone());
+        }
+    }
+    (paths, unmatched)
 }
 
 /// `<part>.<part>[.<part>...]`, lowercase, words inside a part joined by `-`.
@@ -137,6 +249,40 @@ appId: com.example.todotrial
         assert!(read("name: x\n---\n- launchApp\n").unwrap_err().contains("appId"));
         assert!(read("appId: a.b\n---\n[]\n").unwrap_err().contains("non-empty list"));
         assert!(read("appId: [\n---\n- launchApp\n").unwrap_err().contains("not valid YAML"));
+    }
+
+    #[test]
+    fn failed_flows_come_from_a_maestro_junit_report() {
+        let report = r#"<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="Test Suite" device="iPhone 17" tests="3" failures="2">
+    <testcase id="a" name="a" classname="a" time="1.0" status="SUCCESS"/>
+    <testcase classname="b" id="b" name="b" time="2.0">
+      <failure>Element not found: Id matching regex: a.b</failure>
+    </testcase>
+    <testcase id="c" name="c" classname="c" time="0.5" status="ERROR"/>
+  </testsuite>
+</testsuites>
+"#;
+        assert_eq!(failed_in_report(report), vec!["b", "c"]);
+        assert_eq!(failed_in_report(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn failed_names_map_to_flow_files_by_stem_or_name() {
+        let dir = std::env::temp_dir().join(format!("factory-flows-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".maestro")).unwrap();
+        std::fs::write(dir.join(".maestro/b.yaml"), "appId: a.b\n---\n- launchApp\n").unwrap();
+        std::fs::write(dir.join(".maestro/x.yaml"), "appId: a.b\nname: Swipe back\n---\n- launchApp\n").unwrap();
+        let names = ["b", "Swipe back", "gone"].map(String::from);
+        let (paths, unmatched) = files_named(&dir, &names);
+        assert_eq!(paths, vec![".maestro/b.yaml", ".maestro/x.yaml"]);
+        assert_eq!(unmatched, vec!["gone"]);
+        // A file whose name is unsafe in a shell command is never matched.
+        std::fs::write(dir.join(".maestro/it's.yaml"), "appId: a.b\n---\n- launchApp\n").unwrap();
+        assert_eq!(files_named(&dir, &["it's".to_string()]), (Vec::new(), vec!["it's".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -238,6 +238,8 @@ struct Progress {
     ruling: Option<(Ruling, Option<String>)>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
+    #[serde(default)]
+    carried: Vec<String>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -353,6 +355,9 @@ struct Run<'a> {
     ruling: Option<(Ruling, Option<String>)>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
+    /// Flows a full run failed, as repo paths. Every round runs them too,
+    /// until a full run passes.
+    carried: Vec<String>,
 }
 
 fn bullets(items: &[String], code: bool) -> String {
@@ -606,6 +611,7 @@ impl Run<'_> {
             ruling: self.ruling.clone(),
             verify: self.verify.clone(),
             review: self.review.clone(),
+            carried: self.carried.clone(),
         };
         // Written whole or not at all, so a crash never leaves half a file.
         let file = self.run_dir.join("progress.json");
@@ -646,6 +652,7 @@ impl Run<'_> {
         self.ruling = progress.ruling;
         self.verify = progress.verify;
         self.review = progress.review;
+        self.carried = progress.carried;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
 
@@ -863,10 +870,11 @@ impl Run<'_> {
     }
 
     /// The flows a scoped verify round runs, as repo paths: the issue's new
-    /// flows, then those it keeps. Each one appears once.
+    /// flows, then those it keeps, then those a full run failed. Each one
+    /// appears once.
     fn issue_flows(&self) -> Vec<String> {
         let mut paths: Vec<String> = Vec::new();
-        for path in self.flow_paths(true).into_iter().chain(self.flow_paths(false)) {
+        for path in self.flow_paths(true).into_iter().chain(self.flow_paths(false)).chain(self.carried.iter().cloned()) {
             if !paths.contains(&path) {
                 paths.push(path);
             }
@@ -1342,10 +1350,13 @@ impl Run<'_> {
             self.note(step, "skipped")?;
             return Ok(Outcome::Pass);
         }
-        // Flow names were checked to be plain file names before the run began.
+        // Flow names were checked to be plain file names before the run
+        // began, and carried flows when they were read.
         let quoted = |paths: &[String]| paths.iter().map(|f| format!("'{f}'")).collect::<Vec<_>>().join(" ");
         let command = template.replace("{{new_flows}}", &quoted(&new)).replace("{{issue_flows}}", &quoted(&self.issue_flows()));
         let judges_code = step.def.produces.iter().any(|p| p == "verify_log");
+        // A check of the code that names no flows runs the whole suite.
+        let full = judges_code && !template.contains("{{issue_flows}}") && !template.contains("{{new_flows}}");
         // Shared resources the module names, such as the simulator. Each is a
         // pool on this machine, and the step takes one slot of it. Taken in
         // one order everywhere, and held until the command has finished. The
@@ -1427,8 +1438,27 @@ impl Run<'_> {
                 shown.push_str("\n\n--- stderr ---\n");
                 shown.push_str(&errors);
             }
+            let mut carried = String::new();
+            if full {
+                // The flows this run failed join every round until a full
+                // run passes. No report, as when the build failed, names none.
+                let report = std::fs::read_to_string(self.worktree.join("build/verify/report.xml")).unwrap_or_default();
+                let (paths, unmatched) = flows::files_named(&self.worktree, &flows::failed_in_report(&report));
+                for path in &paths {
+                    if !self.carried.contains(path) {
+                        self.carried.push(path.clone());
+                    }
+                }
+                if !paths.is_empty() {
+                    let list = paths.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
+                    carried.push_str(&format!("\n\nThese flows failed and now run in every round until a full run passes: {list}."));
+                }
+                if !unmatched.is_empty() {
+                    carried.push_str(&format!("\n\nMaestro also reported: {}.", unmatched.join(", ")));
+                }
+            }
             return Ok(Outcome::Rework(format!(
-                "`{command}` failed: {why}, on commit `{}`.\n\nThe end of its output:\n\n```\n{shown}\n```\n\nIf flows ran, Maestro's report and its screenshots of each failure are under `build/verify/` in your directory.\n\n{logs}",
+                "`{command}` failed: {why}, on commit `{}`.\n\nThe end of its output:\n\n```\n{shown}\n```\n\nIf flows ran, Maestro's report and its screenshots of each failure are under `build/verify/` in your directory.{carried}\n\n{logs}",
                 self.expected
             )));
         }
@@ -1441,6 +1471,9 @@ impl Run<'_> {
         }
         if judges_code {
             self.verify = Some(result);
+        }
+        if full {
+            self.carried.clear();
         }
         println!("  {}: passed in {}", step.name, seconds(outcome.duration));
         Ok(Outcome::Pass)
@@ -2136,6 +2169,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         ruling: None,
         verify: None,
         review: None,
+        carried: Vec::new(),
     };
 
     let start = match interrupted {
