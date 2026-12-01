@@ -71,6 +71,8 @@ All GitHub access goes through `gh api`, so `gh` must be installed and logged in
 
 The format, the rules for splitting work and the list of checks are in [docs/plan-format.md](docs/plan-format.md).
 
+A plan may name the milestone it targets in `milestone:`, and each entry may name the person-made issues it came from in `from:`, as in `from: [12, 15]`. `plan create` puts every issue it makes in that milestone, creating the milestone when needed, and writes "From #12, #15" in the body. It closes each issue named in `from:` once every entry that names it has an issue, with a comment naming the new issues. It never closes a factory issue. The engine copies an issue's milestone to its pull request, and a split plan keeps the split issue's milestone. The [`factory-collect`](#skills) skill writes these plans from a milestone's open issues.
+
 ## Issue bodies
 
 Every issue `factory` creates starts with one machine-readable line:
@@ -86,6 +88,15 @@ The parent issue carries the same line without `key`. This line is the contract 
 - Execution order comes from GitHub's native blocked-by links, not from this line.
 
 The rest of the body repeats the same data as markdown for people.
+
+### The `factory` and `collected` labels
+
+| Label | On | Added by |
+| --- | --- | --- |
+| `factory` | Every issue and pull request factory makes. Anything without it was made by a person | `plan create`, the engine right after it opens a pull request, and the `factory-plan` and `factory-collect` skills |
+| `collected` | A person-made issue that went into a plan, so it isn't collected twice | The `factory-collect` skill, once the plan's pull request is open |
+
+`repo init` creates both. They are for people. The engine decides nothing from them: the marker line above is what makes an issue runnable. They are best-effort, so a missing label never stops a run, a plan or a pull request. `plan create` makes the `factory` label when it is missing, the engine prints a line and goes on, and the skills open the pull request without it and say to run `repo init`.
 
 ## Running an issue
 
@@ -598,7 +609,8 @@ A project run by factory carries skills for the Claude Code sessions people work
 
 | Skill | For |
 | --- | --- |
-| `factory-plan` | Turning a feature discussion, spec or document into a plan file and its pull request into `main` |
+| `factory-plan` | Turning a feature discussion, spec or document into a plan file and its pull request into `main`, in the milestone the person picks |
+| `factory-collect` | Gathering the open issues people filed in one milestone into a plan, and labelling them `collected` once its pull request is open |
 | `factory-status` | What runs, what is blocked and why, and a retry or a drop when the person asks, through the API |
 | `factory-promote` | The promote pull request, whose merge stays the person's |
 

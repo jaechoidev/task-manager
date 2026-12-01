@@ -1,7 +1,8 @@
 //! The skills a project run by factory carries in `.claude/skills/`, for the
-//! sessions people work in there: writing plans, reading what runs, and
-//! promoting. They are kept in this repository's `skills/` and built into
-//! the program, so a project's copy matches the engine that runs it.
+//! sessions people work in there: writing plans, collecting the issues
+//! people filed into plans, reading what runs, and promoting. They are
+//! kept in this repository's `skills/` and built into the program, so a
+//! project's copy matches the engine that runs it.
 //!
 //! `factory repo init` writes them to the default branch, `factory skills
 //! update` refreshes them, and the preflight compares them. Only folders
@@ -20,6 +21,7 @@ pub const PREFIX: &str = ".claude/skills/factory-";
 
 /// Each skill file as a project gets it.
 pub const BUNDLED: &[(&str, &str)] = &[
+    (".claude/skills/factory-collect/SKILL.md", include_str!("../skills/factory-collect/SKILL.md")),
     (".claude/skills/factory-plan/SKILL.md", include_str!("../skills/factory-plan/SKILL.md")),
     (".claude/skills/factory-promote/SKILL.md", include_str!("../skills/factory-promote/SKILL.md")),
     (".claude/skills/factory-status/SKILL.md", include_str!("../skills/factory-status/SKILL.md")),
@@ -189,6 +191,15 @@ mod tests {
             assert!(path.starts_with(PREFIX) && path.ends_with("/SKILL.md"), "{path}");
             assert!(text.starts_with(&format!("---\nname: {folder}\ndescription: ")), "{path} must start with its front matter");
         }
+    }
+
+    #[test]
+    fn factory_collect_is_bundled() {
+        let (_, text) = BUNDLED
+            .iter()
+            .find(|(path, _)| *path == ".claude/skills/factory-collect/SKILL.md")
+            .expect("factory-collect is not bundled");
+        assert!(text.starts_with("---\nname: factory-collect\n"), "factory-collect must start with its name");
     }
 
     #[test]

@@ -14,6 +14,13 @@ The thinking about what to build can happen anywhere: in this conversation, with
 1. Read `plans/README.md` for the format and `AGENTS.md` for the accessibility ID rules. They are this repo's own copies and win over anything here.
 2. Read the plans merged so far, which live on `main`: `git fetch origin && git ls-tree --name-only origin/main plans/`, then `git show origin/main:plans/<file>`. Read the code under `Sources/`, and `Tests/` if there is one, as it is on `origin/dev`, since scopes and IDs have to fit it.
 3. Find the `factory` program: `command -v factory`, or `~/code/task-manager/target/release/factory`. If neither exists, say so and stop.
+4. Ask the person which milestone the plan targets. List the open ones (`gh` fills in `{owner}` and `{repo}` from this checkout):
+
+   ```bash
+   gh api repos/{owner}/{repo}/milestones --jq '.[].title'
+   ```
+
+   Suggest the most recent one, the highest version when the titles are versions. The person may pick another or name a new one, which `plan create` makes. Put the answer in `milestone:` at the top of the plan. If the person wants none, leave `milestone:` out.
 
 ## Writing the plan
 
@@ -44,11 +51,19 @@ Write `plans/<plan-id>.yaml`, then check it. Fix every error before going on:
 factory plan validate plans/
 ```
 
+Check that the `factory` label exists:
+
+```bash
+gh label list --search factory --json name
+```
+
+The search also matches descriptions, so look for a name that is exactly `factory`. If there is none, leave `--label factory` out below, and tell the person to run `factory repo init` for this repository, which adds the missing labels.
+
 ```bash
 git add plans/<plan-id>.yaml
 git commit -m "plan: add <plan-id>"
 git push -u origin plan/<plan-id>
-gh pr create --base main --head plan/<plan-id> --title "plan: add <plan-id>" --body "<one line per issue: its key and what it adds>"
+gh pr create --base main --head plan/<plan-id> --label factory --title "plan: add <plan-id>" --body "<one line per issue: its key and what it adds>"
 ```
 
 Then switch the checkout back to the branch it was on.
