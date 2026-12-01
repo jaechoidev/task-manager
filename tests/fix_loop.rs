@@ -376,7 +376,7 @@ verdict=approve; items='[]'
 if [ "$STUB_REVIEW" = "changes-once" ] && [ "$n" = 1 ]; then
   verdict=changes; items='["Sources/A.swift: rename the constant"]'
 fi
-echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"structured_output\":{\"verdict\":\"$verdict\",\"head_sha\":\"$sha\",\"summary\":\"looked at it\",\"items\":$items}}"
+echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"structured_output\":{\"verdict\":\"$verdict\",\"head_sha\":\"$sha\",\"criteria\":[\"Adds the file: met at Sources/A.swift:1\"],\"summary\":\"looked at it\",\"items\":$items}}"
 "#;
 
 const VERIFY: &str = r#"#!/bin/sh
@@ -1466,6 +1466,8 @@ fn an_issue_that_asks_for_research_gets_notes_before_anyone_develops() {
     assert!(body.starts_with("Closes #7\n\n## Summary\n\nAdds the marker file.\n\nA clean pass."), "{body}");
     assert!(body.contains("## Research") && body.contains("`research/issue-7.md`"), "{body}");
     assert!(body.contains("## Verification") && body.contains("Scope gate: passed"), "{body}");
+    // The reviewer names where each criterion is met, under its verdict.
+    assert!(body.contains("- Review (claude): approve on `") && body.contains("`\n  - Adds the file: met at Sources/A.swift:1\n"), "{body}");
     assert!(body.contains("- Look at A.swift once") && body.contains("- Open question from research: Is it fast enough?"), "{body}");
     assert!(text.contains("MERGED into dev"), "{text}");
 

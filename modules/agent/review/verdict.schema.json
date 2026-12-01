@@ -1,10 +1,11 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["verdict", "head_sha", "summary", "items"],
+  "required": ["verdict", "head_sha", "criteria", "summary", "items"],
   "properties": {
     "verdict": { "type": "string", "enum": ["approve", "changes"] },
     "head_sha": { "type": "string" },
+    "criteria": { "type": "array", "items": { "type": "string" } },
     "summary": { "type": "string" },
     "items": { "type": "array", "items": { "type": "string" } }
   }

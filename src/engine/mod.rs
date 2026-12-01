@@ -141,6 +141,10 @@ pub struct Summary {
 struct Verdict {
     verdict: String,
     head_sha: String,
+    /// One line per acceptance criterion: where the code meets it, or why it
+    /// doesn't. Empty from a reviewer module that doesn't ask for it.
+    #[serde(default)]
+    criteria: Vec<String>,
     summary: String,
     items: Vec<String>,
 }
@@ -1835,6 +1839,9 @@ impl Run<'_> {
         out.push_str(&format!("- `./verify.sh`, run by the engine on this commit: {}\n", self.verify.as_deref().unwrap_or("not run")));
         if let Some((vendor, verdict)) = &self.review {
             out.push_str(&format!("- Review ({vendor}): {} on `{}`\n", verdict.verdict, verdict.head_sha.trim()));
+            for criterion in verdict.criteria.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+                out.push_str(&format!("  - {criterion}\n"));
+            }
         }
         if !self.fixes.is_empty() {
             out.push_str("\n## Fix rounds\n\n");

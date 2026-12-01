@@ -252,7 +252,7 @@ With a `summary` block in `factory.yaml`, one LLM call writes the part of the bo
 summary: { module: agent/summary, vendor: claude }
 ```
 
-The facts stay the engine's. The verified commit, the gates, the verify result and the review verdict are written by code, below the summary, and the summary module is told not to repeat them. If the summary call fails, the pull request is opened without it.
+The facts stay the engine's. The verified commit, the gates, the verify result and the review verdict are written by code, below the summary, and the summary module is told not to repeat them. Under the verdict, the reviewer names where the code meets each acceptance criterion, or why it doesn't. If the summary call fails, the pull request is opened without it.
 
 ### The handoff
 
