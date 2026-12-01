@@ -1,7 +1,8 @@
 //! Decides whether a set of plan files is acceptable. No LLM, no network.
 //!
 //! Checks: required fields, unique keys, references, cycles, unordered scope
-//! overlap, flow files and labels. Then it computes the parallel batches.
+//! overlap, flow files, labels, the milestone and `from:` numbers. Then it
+//! computes the parallel batches.
 
 use super::model::{is_key, is_plan_id, Dep, PlanSet};
 use crate::labels;
@@ -180,6 +181,9 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
         if file.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
             err(&label, "missing 'title' (the parent issue title)".into());
         }
+        if file.milestone.as_deref().is_some_and(|m| m.trim().is_empty()) {
+            err(&label, "milestone is empty".into());
+        }
         if file.issues.is_empty() {
             err(&label, "plan has no issues".into());
         }
@@ -257,6 +261,14 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             for flow in &issue.flows {
                 if !valid_flow_name(flow.file()) {
                     err(&subject, format!("flow '{}' must be a .yaml file name", flow.file()));
+                }
+            }
+            let mut named = BTreeSet::new();
+            for &number in &issue.from {
+                if number == 0 {
+                    err(&subject, "from: 0 is not an issue number".into());
+                } else if !named.insert(number) {
+                    err(&subject, format!("from: #{number} is listed twice"));
                 }
             }
 
@@ -762,6 +774,66 @@ issues:
                 "marker-v1/b: label 'collected' is set by factory, not by a plan",
             ]
         );
+    }
+
+    #[test]
+    fn a_plan_may_name_its_milestone_and_where_issues_came_from() {
+        let text = r#"
+plan: collect-v1
+title: Collected
+milestone: v0.3.0
+issues:
+  - {key: a, title: A, scope: [a/], accept: [x], from: [12, 15]}
+  - {key: b, title: B, scope: [b/], accept: [x], from: [12]}
+"#;
+        let plans = set(&[("collect-v1", text)]);
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent") });
+        assert!(report.ok, "{:?} {:?}", report.file_errors, messages(&report));
+        let file = &plans.plans[0].file;
+        assert_eq!(file.milestone.as_deref(), Some("v0.3.0"));
+        assert_eq!(file.issues[0].from, vec![12, 15]);
+        assert_eq!(file.issues[1].from, vec![12]);
+    }
+
+    #[test]
+    fn an_empty_milestone_is_refused() {
+        let text = r#"
+plan: empty-v1
+title: Empty
+milestone: "  "
+issues:
+  - {key: a, title: A, scope: [a/], accept: [x]}
+"#;
+        let report = check(&[("empty-v1", text)]);
+        assert!(report.file_errors.is_empty(), "{:?}", report.file_errors);
+        assert_eq!(messages(&report), vec!["empty-v1: milestone is empty"]);
+    }
+
+    #[test]
+    fn from_needs_issue_numbers() {
+        let text = r#"
+plan: from-v1
+title: From
+issues:
+  - {key: a, title: A, scope: [a/], accept: [x], from: [0]}
+  - {key: b, title: B, scope: [b/], accept: [x], from: [12, 12]}
+"#;
+        let report = check(&[("from-v1", text)]);
+        assert!(report.file_errors.is_empty(), "{:?}", report.file_errors);
+        assert_eq!(
+            messages(&report),
+            vec!["from-v1/a: from: 0 is not an issue number", "from-v1/b: from: #12 is listed twice"]
+        );
+    }
+
+    #[test]
+    fn a_plan_without_the_new_fields_still_validates() {
+        let plans = set(&[("water-v1", WATER)]);
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent") });
+        assert!(report.ok, "{:?} {:?}", report.file_errors, messages(&report));
+        let file = &plans.plans[0].file;
+        assert_eq!(file.milestone, None);
+        assert!(file.issues.iter().all(|i| i.from.is_empty()));
     }
 
     #[test]

@@ -18,6 +18,7 @@ factory plan validate plans/
 plan: water-v1                  # plan ID. Must match the file name: plans/water-v1.yaml
 title: Water tracker            # title of the parent issue
 summary: Track daily water intake.   # optional
+milestone: v0.3.0               # optional. The GitHub milestone for every issue
 issues:
   - key: model                  # unique in this plan. Its global name is water-v1/model
     title: Water intake model and storage
@@ -43,6 +44,7 @@ issues:
 | --- | --- | --- |
 | `plan` | yes | Plan ID: `a-z`, `0-9`, `-`, `_`, `.` |
 | `title` | yes | Parent issue title |
+| `milestone` | no | Title of the GitHub milestone the issues go in, for example `v0.3.0` |
 | `issues[].key` | yes | `a-z`, `0-9`, `-`, `_` |
 | `issues[].title` | yes | Issue title |
 | `issues[].scope` | yes | Paths relative to the repo root. A directory covers everything below it. No patterns |
@@ -51,8 +53,38 @@ issues:
 | `issues[].accessibility_ids` | no | IDs the flows use. Development must implement exactly these |
 | `issues[].depends_on` | no | A key in this plan, `other-plan/key`, or an issue number written `"#42"` |
 | `issues[].labels` | no | `size:S`, `size:M`, `needs-sim`, `needs-research`, `priority:high`, `priority:normal`, `priority:low` |
+| `issues[].from` | no | Numbers of person-made issues this entry was collected from, written `[12, 15]` |
 
 An unknown field is an error, so a typo like `depend_on` is caught.
+
+## Milestones and collected issues
+
+`milestone:` names the version a plan targets. `plan create` finds the milestone with that title, open or closed, and creates it when it doesn't exist. It sets it on the parent issue and on every issue of the plan.
+
+`from:` names the issues a person filed by hand that an entry turns into work. One filed issue may become several entries, and several may become one entry. Write the numbers without `#`, because an unquoted `#12` is a YAML comment.
+
+```yaml
+plan: collect-v0.3.0
+title: Collected for v0.3.0
+milestone: v0.3.0
+issues:
+  - key: export-csv
+    title: Export history as CSV
+    scope: [Sources/Export/]
+    accept:
+      - The share sheet offers a CSV of every day
+    from: [12, 15]              # issues #12 and #15
+
+  - key: export-button
+    title: Export button on the history screen
+    scope: [Sources/UI/History/]
+    accept:
+      - Tapping Export opens the share sheet
+    depends_on: [export-csv]
+    from: [12]                  # #12 also needs this entry
+```
+
+After the merge, `plan create` writes a line like "From #12, #15" in each new issue's body. It closes each issue named in `from:` once every entry that names it has an issue. Here #15 closes once `export-csv` exists, and #12 once both entries exist. Before closing, it comments which issues the plan made. An issue that is already closed is left alone. A factory issue is never closed this way.
 
 ## How to split work
 
@@ -72,6 +104,7 @@ An unknown field is an error, so a typo like `depend_on` is caught.
 | Folders people keep | A scope under `.claude/` (the skills people's sessions follow) or `.github/` (the workflows that check every pull request) |
 | Flow files | A flow that doesn't exist, isn't marked new, and isn't created by a dependency |
 | Labels | A label outside the allowed set |
+| Milestone and `from:` | `milestone: ""`, `from: [0]`, or `from: [12, 12]` |
 | File name | `plans/a.yaml` holding `plan: b` |
 
 It can't check a dependency you forgot when scopes don't overlap, whether an issue is the right size, or whether the acceptance criteria are good. Review the batch list for those.

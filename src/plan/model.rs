@@ -16,6 +16,9 @@ pub struct PlanFile {
     /// Title of the parent issue.
     pub title: Option<String>,
     pub summary: Option<String>,
+    /// Title of the GitHub milestone `plan create` sets on every issue.
+    #[serde(default)]
+    pub milestone: Option<String>,
     #[serde(default)]
     pub issues: Vec<IssueSpec>,
 }
@@ -41,6 +44,10 @@ pub struct IssueSpec {
     pub depends_on: Vec<DepRef>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Person-made issues this entry was collected from. `plan create`
+    /// closes each one once every entry naming it has an issue.
+    #[serde(default)]
+    pub from: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
