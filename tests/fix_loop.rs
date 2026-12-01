@@ -973,6 +973,12 @@ fn a_scoped_round_runs_only_the_issues_flows() {
     assert!(output.status.success(), "{text}");
     let args = trial.stub("verify.args");
     assert!(args.lines().any(|line| line == "--only .maestro/a.yaml"), "{args}");
+    // The developer and the reviewer are told what a round runs.
+    let dev = trial.stub("codex.prompt.1");
+    assert!(dev.contains("runs this issue's flows each round"), "{dev}");
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview");
+    let review = trial.stub("claude.prompt.2");
+    assert!(review.contains("the whole suite runs once after this review"), "{review}");
 }
 
 #[test]
@@ -1041,6 +1047,7 @@ fn flows_the_full_run_failed_join_the_next_rounds() {
     let prompt = trial.stub("codex.prompt.2");
     assert!(prompt.contains("now run in every round until a full run passes: `.maestro/b.yaml`."), "{prompt}");
     assert!(!prompt.contains("Maestro also reported"), "{prompt}");
+    assert!(prompt.contains("runs this issue's flows each round"), "{prompt}");
 }
 
 #[test]

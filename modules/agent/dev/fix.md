@@ -40,7 +40,9 @@ Each ID must appear in the code as a string literal, exactly as written, for exa
 
 {{flows}}
 
-These flows decide pass or fail, and you may not edit them. If a flow assumes something the acceptance criteria don't require, or can't work as written, still implement the criteria, then describe the change the flow needs in `flow_change_request`, naming the file. Leave it null when the flows are fine.
+These flows decide pass or fail, and you may not edit them. After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. After the review approves, the whole suite runs once, and a failure comes back to you. A project whose `factory.yaml` verifies with `check/verify` runs the whole suite every round instead.
+
+If a flow assumes something the acceptance criteria don't require, or can't work as written, still implement the criteria, then describe the change the flow needs in `flow_change_request`, naming the file. Leave it null when the flows are fine.
 
 # Rules
 

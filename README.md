@@ -108,10 +108,11 @@ The rest of the body repeats the same data as markdown for people.
    - **acceptance**: one agent call, by a different vendor from the developer, that writes the Maestro flows the issue adds. The engine commits them as their own commit.
    - **red**: `./verify.sh --red <new flows>`. It passes only when each new flow is valid Maestro and fails on the app as it is, which shows the flow tests something new.
    - **develop**: one headless agent call that may only write inside the worktree.
-   - **verify**: the repo's `./verify.sh`, which builds the app, runs the unit tests in `Tests/` if there are any, and runs every flow. Exit code 0 is the only pass.
+   - **verify**: the repo's `./verify.sh --only <flows>`, which builds the app, runs the unit tests in `Tests/` if there are any, and runs only the issue's flows and those a failed full run carried. Exit code 0 is the only pass.
    - **review**: one read-only agent call, by a different vendor from the developer.
+   - **full**: the repo's plain `./verify.sh`, once, after the review approves. It runs every flow, split across up to three free simulators. A failure goes back to the developer like any other.
 3. The engine's own steps, which are not in `factory.yaml`:
-   - **sync**: if the default branch moved, merge it in and run verify and review again.
+   - **sync**: if the default branch moved, merge it in and run every step after develop again.
    - **pr**: push, and open the pull request with the verified commit, the flows, the verify result and the review verdict in its body.
    - **github**: wait for the checks and the review on the pull request's head commit.
    - **merge**: merge at exactly that commit, then delete the branch and the worktree.
@@ -119,6 +120,26 @@ The rest of the body repeats the same data as markdown for people.
 The last two run only when `factory.yaml` has a `github` block. Without it, a run ends with the pull request open.
 
 The acceptance and red steps are skipped for an issue that adds no flow, and a repo without UI flows can leave them out of `factory.yaml`.
+
+The template's workflow, with the module each step runs:
+
+```yaml
+workflow:
+  - research:   { module: agent/research, vendor: claude }
+  - acceptance: { module: agent/acceptance, vendor: claude }
+  - red:        { module: check/acceptance-red }
+  - develop:    { module: agent/dev, vendor: codex }
+  - verify:     { module: check/verify-flows }   # build, unit tests, the issue's own flows
+  - review:     { module: agent/review, vendor: claude }
+  - full:       { module: check/verify-full }    # every flow, once, split across free simulators
+on_fail:
+  red: acceptance
+  verify: develop
+  review: develop
+  full: develop
+```
+
+A project that keeps `verify: { module: check/verify }` and has no `full` step runs every flow in every round instead.
 
 What the engine does itself, and no workflow file can turn off:
 
@@ -136,6 +157,7 @@ A failure the developer can fix sends the issue back to the dev step. The develo
 | What failed | The developer is told |
 | --- | --- |
 | A check, such as verify | The command, its exit code, the end of its output, and where Maestro's failure screenshots are |
+| The full run | The same, and which flows failed. Those flows now run in every round until a full run passes |
 | Review asked for changes | The reviewer's summary and its numbered items |
 | A gate on the developer's own change: scope, locked flows, missing IDs | Which gate and why. Nothing was committed |
 | The acceptance writer rejected a flow change request | The writer's reason |
@@ -429,7 +451,7 @@ factory capacity --prepare    # create the simulators the simulator pool needs
 - **`--write`** replaces `pools` with the proposal and keeps the file's other settings. Agent calls get one entry per provider this machine lists, or `codex` and `claude` when it lists none. Edit the file by hand to choose other numbers.
 - **`--prepare`** creates `factory-sim-1` to `factory-sim-N` on the newest iOS, boots each once, waits for the machine to calm down and shuts it down. A simulator's first boot keeps the machine busy for minutes, and that should not happen in the middle of a run.
 
-A check is told its slot in the environment, as `FACTORY_SLOT_<POOL>`, for example `FACTORY_SLOT_SIMULATOR=2`. What the slot means is the project's business. The template's `verify.sh` uses the simulator named `factory-sim-<slot>`. Slot 1 falls back to the `SIMULATOR` it names when that simulator does not exist. Any other slot fails with a message to run `--prepare`, because two verifies on one simulator would break each other.
+A check is told its slot in the environment, as `FACTORY_SLOT_<POOL>`, for example `FACTORY_SLOT_SIMULATOR=2`. What the slot means is the project's business. The template's `verify.sh` uses the simulator named `factory-sim-<slot>`. Slot 1 falls back to the `SIMULATOR` it names when that simulator does not exist. Any other slot fails with a message to run `--prepare`, because two verifies on one simulator would break each other. The full run can hold several simulator slots at once: see [What a repo's `verify.sh` must do](#what-a-repos-verifysh-must-do).
 
 Slots are lock files, `~/.factory/locks/<pool>-<slot>.lock`. A run that crashes gives its slot back, as with every lock.
 
@@ -569,9 +591,15 @@ timeout_minutes: 20
 locks: [simulator]
 ```
 
-Built-in modules are in [modules/](modules/) and ship inside the binary: `agent/research`, `agent/acceptance`, `check/acceptance-red`, `agent/dev`, `check/verify`, `agent/review`, `agent/summary`, `judgment/stuck`. A repo overrides one by adding `modules/<kind>/<name>/` with the same file names on its default branch.
+Built-in modules are in [modules/](modules/) and ship inside the binary: `agent/research`, `agent/acceptance`, `check/acceptance-red`, `agent/dev`, `check/verify`, `check/verify-flows`, `check/verify-full`, `agent/review`, `agent/summary`, `judgment/stuck`. A repo overrides one by adding `modules/<kind>/<name>/` with the same file names on its default branch.
 
-A check's `run` may contain `{{new_flows}}`, which becomes the paths of the flows the issue adds.
+| Check | Runs | Timeout | Simulators |
+| --- | --- | --- | --- |
+| `check/verify` | `./verify.sh`, every flow, each round | 20 min | 1 |
+| `check/verify-flows` | `./verify.sh --only {{issue_flows}}`, the issue's flows, each round | 20 min | 1 |
+| `check/verify-full` | `./verify.sh`, every flow, once after the review | 40 min | Up to 3 |
+
+A check's `run` may contain `{{new_flows}}`, which becomes the paths of the flows the issue adds, and `{{issue_flows}}`, which becomes the issue's flows, new and kept, then those a failed full run carried.
 
 Before a run, and before a change to the file is proposed, the engine checks that:
 
@@ -602,9 +630,16 @@ Before a run, and before a change to the file is proposed, the engine checks tha
 | Call | Passes (exit 0) when |
 | --- | --- |
 | `./verify.sh` | The build, every unit test in `Tests/` and every flow in `.maestro/` pass |
+| `./verify.sh --only [FLOW...]` | The build, every unit test in `Tests/` and each named flow pass. With no flow named, it runs no flows |
 | `./verify.sh --red FLOW...` | Each named flow is valid Maestro, runs, and fails |
 
-The template repo's `verify.sh` does both for an Xcode project and an iOS simulator. It runs the unit tests only when `Tests/` has a Swift file, one at a time so they stay on the slot's simulator, and never with `--red`. It needs Maestro and Java 17 or newer:
+`check/verify-flows` calls `--only` each round, with the issue's flows. `check/verify-full` calls plain `./verify.sh` once after the review. An older `verify.sh` from the template ignores `--only` and runs every flow, which is slow but not wrong.
+
+A check that holds the simulator gets `FACTORY_SLOT_SIMULATORS`, every simulator slot it holds, comma-separated, the first one first. A round holds one. `check/verify-full` sets `simulators: 3`: it takes its first slot as any check does, then any other free slot up to three, without waiting for more. Plain `./verify.sh` should split the flows across every simulator it is given.
+
+When the full run fails, the engine reads the flows that failed from the JUnit report `verify.sh` leaves at `build/verify/report.xml`. Those flows are carried: they join every later round's `--only` list, after the issue's own, until a full run passes. A restart keeps them. A failure that leaves no report, such as a failed build, carries none.
+
+The template repo's `verify.sh` does all three for an Xcode project and an iOS simulator. It runs the unit tests only when `Tests/` has a Swift file, one at a time so they stay on the first slot's simulator, and never with `--red`. With more than one simulator, plain `./verify.sh` installs the app on each and splits the flows with `maestro test --shard-split`. It needs Maestro and Java 17 or newer:
 
 ```bash
 brew trust --formula mobile-dev-inc/tap/maestro
