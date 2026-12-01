@@ -1,6 +1,6 @@
 # factory-update-project: bring project repos up to date
 
-Status: proposed, 2026-12-01.
+Status: approved and built, 2026-12-01.
 
 ## Why
 

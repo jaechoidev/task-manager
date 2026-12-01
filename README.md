@@ -638,7 +638,7 @@ Their text is in [skills/](skills/) and is built into the program, so a project'
 - **The engine's own agents never see them.** Every agent call runs with skills turned off (`--disable-slash-commands`), and so does the GitHub review in the template's `review.yml`.
 - **No issue can change them.** The validator refuses a scope under `.claude/`, and under `.github/`.
 
-Three more live in this repository's [.claude/skills/](.claude/skills/), for sessions started in it: `factory-new-project` makes a repository and its app skeleton, `factory-register-project` registers it on the machine that runs the engine, and `factory-update-engine` updates that machine and every project's skills.
+Four more live in this repository's [.claude/skills/](.claude/skills/), for sessions started in it: `factory-new-project` makes a repository and its app skeleton, `factory-register-project` registers it on the machine that runs the engine, and `factory-update-engine` updates that machine and every project's skills. `factory-update-project` brings one project or all of them up to date on the owner's machine: settings and labels through `repo init`, and the template's later changes to their files in a pull request, merged in three ways so each project's own edits stay.
 
 ## Build and test
 
@@ -661,7 +661,7 @@ cargo install --path .
 | `src/repo.rs` | `repo init` and the preflight |
 | `src/skills.rs` | The skills a project carries, built in from `skills/`, and how they are compared and committed |
 | `skills/` | The project skills' text. Changing one here and running `factory skills update` is how projects get the change |
-| `.claude/skills/` | This repository's own skills: making a project, registering it on the engine's machine, updating the engine |
+| `.claude/skills/` | This repository's own skills: making a project, registering it on the engine's machine, updating the engine, updating projects |
 | `src/engine/mod.rs` | The steps and the fixed gates |
 | `src/engine/rounds.rs` | The loop: what runs next, and when the rounds run out |
 | `src/engine/queue.rs` | The scheduler: which issues are ready, in what order, how many at once, and which project gets the next place |
