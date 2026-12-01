@@ -9,7 +9,9 @@ pub struct LabelDef {
     pub plan: bool,
 }
 
-/// On every issue and pull request factory makes. Anything without it was made by a person.
+/// On every issue and pull request factory makes. Anything without the label
+/// or the issue marker was made by a person. Older factory issues, and issues
+/// from runs where labelling failed, have the marker but no label.
 pub const FACTORY: &str = "factory";
 /// On a person-made issue that went into a factory plan, so it isn't collected twice.
 pub const COLLECTED: &str = "collected";

@@ -1,6 +1,6 @@
 # Folding lists, usage per project, and collecting issues
 
-Date: 2026-11-30. Status: draft, for Jae's approval.
+Date: 2026-11-30. Status: approved by Jae on 2026-11-30, built on `feat/fold-usage-collect`.
 
 Three independent pieces of work, built in this order on the branch `feat/fold-usage-collect`:
 
@@ -61,7 +61,7 @@ Both labels join `LABELS` in `src/labels.rs` as labels a plan file can't set (`p
 
 - A plan file gets an optional top-level `milestone:`, for example `milestone: v0.3.0`. Plans without it keep working.
 - `plan validate` checks it's a non-empty string.
-- `plan create` finds the milestone by title, open or closed, and creates it when it doesn't exist. It sets it on the parent issue and every issue of the plan.
+- `plan create` finds the milestone by title, open or closed, and creates it when it doesn't exist. It sets it on the parent issue and every new issue the run creates.
 - The engine copies an issue's milestone to the pull request it opens for that issue, so pull requests sort the same way (my call).
 - When the judgment step proposes a split, the plan it writes (`split_plan` in `src/engine/judgment.rs`) gets the split issue's milestone, so split work stays in its version (my call).
 - The `factory-plan` skill asks the person which milestone the plan targets before writing it, and suggests the most recent open milestone.

@@ -93,7 +93,7 @@ The rest of the body repeats the same data as markdown for people.
 
 | Label | On | Added by |
 | --- | --- | --- |
-| `factory` | Every issue and pull request factory makes. Anything without it was made by a person | `plan create`, the engine right after it opens a pull request, and the `factory-plan` and `factory-collect` skills |
+| `factory` | Every issue and pull request factory makes. Anything without the label or the issue marker was made by a person. Older factory issues, and issues from runs where labelling failed, have the marker but no label | `plan create`, the engine right after it opens a pull request, and the `factory-plan` and `factory-collect` skills |
 | `collected` | A person-made issue that went into a plan, so it isn't collected twice | The `factory-collect` skill, once the plan's pull request is open |
 
 `repo init` creates both. They are for people. The engine decides nothing from them: the marker line above is what makes an issue runnable. They are best-effort, so a missing label never stops a run, a plan or a pull request. `plan create` makes the `factory` label when it is missing, the engine prints a line and goes on, and the skills open the pull request without it and say to run `repo init`.
@@ -280,7 +280,8 @@ It is generated from the state database and the run files, with no LLM call, and
 | `POST /v1/workflow/validate?repo=...` | Checks the workflow file in the request body. Answers the problems, or the graph |
 | `POST /v1/workflow/propose?repo=...` | Checks it, then opens a pull request for it |
 | `POST /v1/modules?repo=...` | Scaffolds `{"module": "<kind>/<name>", "role": ...}` into a pull request |
-| `GET /v1/usage` | Calls, tokens and usage limits hit, per vendor. Tokens are what each program counted for its own calls: all input, the cached part of it, and output |
+| `GET /v1/usage` | Calls, tokens, usage limits hit and estimated cost, per vendor, over every run. `?repo=<owner>/<repo>` keeps one project's. `vendor` is an id and `name` is for people: `claude` is Claude, `chatgpt` is ChatGPT, with `codex` calls counted under it, and `glm` is Z.ai. Any other provider keeps its own name for both. Tokens are what each program counted for its own calls: all input, the cached part of it, and output. `cost_usd` is the estimate at API list prices, see [Prices](#prices). `unpriced_calls` counts the calls with no price, whose cost is not in it |
+| `GET /v1/usage/hours` | The same calls by the UTC hour they ended in, such as `2026-11-30T14`, per project and vendor: `hour`, `repo`, `vendor`, calls, tokens, `cost_usd` and `unpriced_calls`. Takes the same `?repo=` |
 | `POST /v1/quota/refresh` | Starts `factory providers refresh`, which reads every provider's plan again |
 | `GET /v1/providers` | What `factory providers` shows, as data: every provider and tier with what its check found, each job's list, the jobs a list can be given for, and the tiers being checked right now |
 | `POST /v1/providers` | Changes `providers.yaml`: `{"tiers": [{"provider", "tier", "model"}], "roles": {"<job>": [{"use", "tier"}]}, "check": true}`. Refused with every reason when the result would not be consistent. With `check`, each tier whose model changed is checked at once |
@@ -431,6 +432,24 @@ factory capacity --prepare    # create the simulators the simulator pool needs
 A check is told its slot in the environment, as `FACTORY_SLOT_<POOL>`, for example `FACTORY_SLOT_SIMULATOR=2`. What the slot means is the project's business. The template's `verify.sh` uses the simulator named `factory-sim-<slot>`. Slot 1 falls back to the `SIMULATOR` it names when that simulator does not exist. Any other slot fails with a message to run `--prepare`, because two verifies on one simulator would break each other.
 
 Slots are lock files, `~/.factory/locks/<pool>-<slot>.lock`. A run that crashes gives its slot back, as with every lock.
+
+### Prices
+
+`GET /v1/usage` and the app's Usage screen give each call an estimated cost: what its tokens would cost on the vendor's API at list prices. Plans are not billed per token, so it is a comparison, not a bill. The engine has its own table of prices. The same `~/.factory/config.yaml` can replace a price or add one:
+
+```yaml
+prices:
+  my-model: {input: 3.0, cached: 0.3, output: 9.0}
+price_aliases:
+  glm/haiku: my-model
+  codex/fast: my-model
+```
+
+- **Units** are US dollars per million tokens. A call costs its input that was not read from a cache at `input`, its cached input at `cached`, and its output at `output`.
+- **A model name matches the longest listed name it starts with.** `claude-opus-5-5-20261101` gets the price of `claude-opus-5-5`, and `glm-5.3-flash` is not taken for `glm-5.3`.
+- **Which price a call gets:** that of the model that answered it, when it is listed. Otherwise the name the engine started the program with, when that is a listed model. Otherwise that name through `price_aliases`. A call with none of these has no price, and counts in `unpriced_calls`.
+- **Alias keys** are `<vendor>/<name it was started with>`, with the vendor as the engine stored it, such as `codex/...` or `glm/haiku`. A call stored as `codex` needs a `codex/...` key, even though it counts under `chatgpt`.
+- **Claude's estimates run low.** Writing to a cache costs more than plain input, but a call's counts don't tell the writes apart, so they count as plain input.
 
 ### Picking up an interrupted run
 

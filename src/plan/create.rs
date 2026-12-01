@@ -383,7 +383,7 @@ fn close_collected(
         else {
             continue;
         };
-        // The plans in selection order, each with the issues it made.
+        // The plans in plan order, each with the issues it made.
         let mut by_plan: Vec<(&str, Vec<u64>)> = Vec::new();
         for (id, made) in entries {
             match by_plan.iter_mut().find(|(p, _)| *p == id) {
