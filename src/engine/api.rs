@@ -558,6 +558,7 @@ mod tests {
                 module: format!("agent/{name}"),
                 vendor: vendor.map(str::to_string),
                 model: vendor.map(|_| "gpt-x".to_string()),
+                answered_model: None,
                 subscription: None,
                 round,
                 attempt: 1,

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS steps (
     module       TEXT NOT NULL,
     vendor       TEXT,
     model        TEXT,
+    answered_model TEXT,
     tokens_in    INTEGER,
     tokens_cached INTEGER,
     tokens_out   INTEGER,
@@ -70,6 +71,8 @@ pub struct StepRecord {
     pub module: String,
     pub vendor: Option<String>,
     pub model: Option<String>,
+    /// The model the call reported answering with. Codex names none.
+    pub answered_model: Option<String>,
     /// Which account ran the call. Only one per vendor exists so far.
     pub subscription: Option<String>,
     /// 0 for the first pass, then one per fix round.
@@ -119,6 +122,10 @@ pub struct Ran {
     pub vendor: Option<String>,
     /// The model it was started with. Empty for steps from before this was kept.
     pub model: Option<String>,
+    /// The model the call reported answering with. It can differ from the
+    /// one it was started with, which may be only a tier alias such as
+    /// `opus`. Empty when the call named none.
+    pub answered_model: Option<String>,
     pub attempt: u32,
     pub verdict: String,
     pub exit_code: Option<i32>,
@@ -130,18 +137,36 @@ pub struct Ran {
     pub tokens: Option<(u64, u64, u64)>,
 }
 
-/// Reads the token counts of agent calls made before the database kept
-/// them, from each call's own output file next to its reply.
-fn backfill_tokens(db: &Connection) -> Result<()> {
+/// What each agent call in the database printed, read from its own output
+/// file next to its reply. A call whose file is gone is left out.
+fn printed_by_calls(db: &Connection) -> Result<impl Iterator<Item = (i64, String)>> {
     let calls: Vec<(i64, String)> = {
         let mut statement = db.prepare("SELECT id, output_path FROM steps WHERE vendor IS NOT NULL AND output_path IS NOT NULL")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (id, output) in calls {
-        let Some(stem) = output.strip_suffix(".out.json") else { continue };
-        let Some(found) = std::fs::read_to_string(format!("{stem}.stdout.log")).ok().and_then(|text| super::agent::tokens(&text)) else { continue };
+    Ok(calls.into_iter().filter_map(|(id, output)| {
+        let stem = output.strip_suffix(".out.json")?;
+        std::fs::read_to_string(format!("{stem}.stdout.log")).ok().map(|text| (id, text))
+    }))
+}
+
+/// Reads the token counts of agent calls made before the database kept
+/// them.
+fn backfill_tokens(db: &Connection) -> Result<()> {
+    for (id, text) in printed_by_calls(db)? {
+        let Some(found) = super::agent::tokens(&text) else { continue };
         db.execute("UPDATE steps SET tokens_in = ?2, tokens_cached = ?3, tokens_out = ?4 WHERE id = ?1", params![id, found.input, found.cached, found.output])?;
+    }
+    Ok(())
+}
+
+/// Reads which model answered the agent calls made before the database
+/// kept it.
+fn backfill_answered_model(db: &Connection) -> Result<()> {
+    for (id, text) in printed_by_calls(db)? {
+        let Some(model) = super::agent::answered_model(&text) else { continue };
+        db.execute("UPDATE steps SET answered_model = ?2 WHERE id = ?1", params![id, model])?;
     }
     Ok(())
 }
@@ -175,6 +200,14 @@ impl Store {
         if !has_tokens {
             db.execute_batch("ALTER TABLE steps ADD COLUMN tokens_in INTEGER; ALTER TABLE steps ADD COLUMN tokens_cached INTEGER; ALTER TABLE steps ADD COLUMN tokens_out INTEGER")?;
             backfill_tokens(&db)?;
+        }
+        // Databases from before the answering model was kept have no
+        // `answered_model` column. It is read from the calls' output the
+        // same way, once.
+        let has_answered_model = db.prepare("SELECT 1 FROM pragma_table_info('steps') WHERE name = 'answered_model'")?.exists([])?;
+        if !has_answered_model {
+            db.execute_batch("ALTER TABLE steps ADD COLUMN answered_model TEXT")?;
+            backfill_answered_model(&db)?;
         }
         // Databases from before parking have no `wake_at` column.
         let has_wake = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = 'wake_at'")?.exists([])?;
@@ -249,8 +282,8 @@ impl Store {
         self.db.execute(
             "INSERT INTO steps (repo, number, run_id, step, kind, module, vendor, attempt, sha, exit_code, timed_out,
                                 verdict, duration_ms, input_path, output_path, session_id, finished_at, round, model,
-                                tokens_in, tokens_cached, tokens_out)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                                tokens_in, tokens_cached, tokens_out, answered_model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 step.repo,
                 step.issue,
@@ -273,7 +306,8 @@ impl Store {
                 step.model,
                 step.tokens_in,
                 step.tokens_cached,
-                step.tokens_out
+                step.tokens_out,
+                step.answered_model
             ],
         )?;
         let mut file = OpenOptions::new().create(true).append(true).open(&self.log)?;
@@ -313,7 +347,7 @@ impl Store {
     /// Steps of one run, oldest first.
     pub fn steps(&self, repo: &str, number: u64, run_id: &str) -> Result<Vec<Ran>> {
         let mut statement = self.db.prepare(
-            "SELECT step, vendor, model, attempt, verdict, exit_code, duration_ms, round, tokens_in, tokens_cached, tokens_out FROM steps
+            "SELECT step, vendor, model, attempt, verdict, exit_code, duration_ms, round, tokens_in, tokens_cached, tokens_out, answered_model FROM steps
              WHERE repo = ?1 AND number = ?2 AND run_id = ?3 ORDER BY id",
         )?;
         let rows = statement.query_map(params![repo, number, run_id], |row| {
@@ -330,6 +364,7 @@ impl Store {
                     (Some(input), cached, Some(output)) => Some((input, cached.unwrap_or(0), output)),
                     _ => None,
                 },
+                answered_model: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -348,35 +383,38 @@ mod tests {
             let store = Store::open(&home).unwrap();
             store.start_issue("o/r", 4, "todo-v1", "shell", "Shell", "run1", "b", "/w", "abc").unwrap();
             store.set_stage("o/r", 4, "verify", "failed", Some("exit 65")).unwrap();
-            store
-                .record(&StepRecord {
-                    ts: util::now(),
-                    repo: "o/r".into(),
-                    issue: 4,
-                    run_id: "run1".into(),
-                    step: "verify".into(),
-                    kind: "check".into(),
-                    module: "check/verify".into(),
-                    vendor: None,
-                    model: None,
-                    subscription: None,
-                    round: 2,
-                    attempt: 1,
-                    sha: Some("def".into()),
-                    exit_code: Some(65),
-                    timed_out: false,
-                    verdict: "fail".into(),
-                    duration_ms: 1200,
-                    input: None,
-                    output: None,
-                    stdout: None,
-                    stderr: None,
-                    session_id: None,
-                    tokens_in: None,
-                    tokens_cached: None,
-                    tokens_out: None,
-                })
-                .unwrap();
+            let check = StepRecord {
+                ts: util::now(),
+                repo: "o/r".into(),
+                issue: 4,
+                run_id: "run1".into(),
+                step: "verify".into(),
+                kind: "check".into(),
+                module: "check/verify".into(),
+                vendor: None,
+                model: None,
+                answered_model: None,
+                subscription: None,
+                round: 2,
+                attempt: 1,
+                sha: Some("def".into()),
+                exit_code: Some(65),
+                timed_out: false,
+                verdict: "fail".into(),
+                duration_ms: 1200,
+                input: None,
+                output: None,
+                stdout: None,
+                stderr: None,
+                session_id: None,
+                tokens_in: None,
+                tokens_cached: None,
+                tokens_out: None,
+            };
+            store.record(&check).unwrap();
+            // An agent call started with a tier alias, which another model answered.
+            let review = StepRecord { step: "review".into(), kind: "agent".into(), vendor: Some("glm".into()), model: Some("haiku".into()), answered_model: Some("glm-5.3-flash".into()), ..check };
+            store.record(&review).unwrap();
         }
         let store = Store::open(&home).unwrap();
         let issues = store.issues().unwrap();
@@ -384,9 +422,10 @@ mod tests {
         assert_eq!((issues[0].stage.as_str(), issues[0].status.as_str()), ("verify", "failed"));
         assert_eq!(issues[0].failure.as_deref(), Some("exit 65"));
         let steps = store.steps("o/r", 4, "run1").unwrap();
-        assert_eq!((steps[0].verdict.as_str(), steps[0].round, steps[0].model.as_deref()), ("fail", 2, None));
+        assert_eq!((steps[0].verdict.as_str(), steps[0].round, steps[0].model.as_deref(), steps[0].answered_model.as_deref()), ("fail", 2, None, None));
+        assert_eq!((steps[1].model.as_deref(), steps[1].answered_model.as_deref()), (Some("haiku"), Some("glm-5.3-flash")));
         let log = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
-        assert!(log.contains("\"module\":\"check/verify\""));
+        assert!(log.contains("\"module\":\"check/verify\"") && log.contains("\"answered_model\":\"glm-5.3-flash\""));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -397,8 +436,8 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         {
             let db = Connection::open(home.join("state.db")).unwrap();
-            let older = SCHEMA.replace("    round        INTEGER NOT NULL DEFAULT 0,\n", "").replace("    model        TEXT,\n", "").replace("    tokens_in    INTEGER,\n    tokens_cached INTEGER,\n    tokens_out   INTEGER,\n", "");
-        assert!(!older.contains("tokens_in"));
+            let older = SCHEMA.replace("    round        INTEGER NOT NULL DEFAULT 0,\n", "").replace("    model        TEXT,\n", "").replace("    answered_model TEXT,\n", "").replace("    tokens_in    INTEGER,\n    tokens_cached INTEGER,\n    tokens_out   INTEGER,\n", "");
+        assert!(!older.contains("tokens_in") && !older.contains("answered_model"));
         db.execute_batch(&older).unwrap();
         // An agent call from then, whose output is still on disk.
         std::fs::write(home.join("03-develop-1.stdout.log"), "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":500,\"cached_input_tokens\":300,\"output_tokens\":20}}\n").unwrap();
@@ -422,6 +461,42 @@ mod tests {
         // with no such file has none.
         let review = steps.iter().find(|ran| ran.step == "review").unwrap();
         assert_eq!((develop.tokens, review.tokens), (None, Some((500, 300, 20))));
+        // Opening again must not try to add the column twice.
+        drop(store);
+        Store::open(&home).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_older_database_gets_the_answered_model_from_its_output_files() {
+        let home = std::env::temp_dir().join(format!("factory-state-answered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        {
+            let db = Connection::open(home.join("state.db")).unwrap();
+            let older = SCHEMA.replace("    answered_model TEXT,\n", "");
+            assert!(!older.contains("answered_model"));
+            db.execute_batch(&older).unwrap();
+            // A call started with a tier alias, whose output is still on disk.
+            let result = "{\"type\":\"result\",\"usage\":{\"input_tokens\":4,\"output_tokens\":822},\"modelUsage\":{\"glm-5.3-flash\":{\"inputTokens\":4,\"outputTokens\":822}}}\n";
+            std::fs::write(home.join("02-review-1.stdout.log"), result).unwrap();
+            let call = |step: &str, output: Option<String>| {
+                db.execute(
+                    "INSERT INTO steps (repo, number, run_id, step, kind, module, vendor, model, attempt, timed_out, verdict, duration_ms, output_path, finished_at)
+                     VALUES ('o/r', 4, 'run0', ?1, 'agent', 'agent/review', 'glm', 'haiku', 1, 0, 'approve', 5, ?2, 't')",
+                    params![step, output],
+                )
+                .unwrap();
+            };
+            call("review", Some(home.join("02-review-1.out.json").display().to_string()));
+            // One whose output is gone, and one that never had any.
+            call("develop", Some(home.join("03-develop-1.out.json").display().to_string()));
+            call("plan", None);
+        }
+        let store = Store::open(&home).unwrap();
+        let steps = store.steps("o/r", 4, "run0").unwrap();
+        let answered: Vec<(&str, Option<&str>, Option<&str>)> = steps.iter().map(|ran| (ran.step.as_str(), ran.model.as_deref(), ran.answered_model.as_deref())).collect();
+        assert_eq!(answered, [("review", Some("haiku"), Some("glm-5.3-flash")), ("develop", Some("haiku"), None), ("plan", Some("haiku"), None)]);
         // Opening again must not try to add the column twice.
         drop(store);
         Store::open(&home).unwrap();

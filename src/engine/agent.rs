@@ -256,6 +256,15 @@ pub fn tokens(stdout: &str) -> Option<Tokens> {
     }))
 }
 
+/// The model that answered a call, as Claude's result names it. A call can
+/// use a small model on the side, so it is the one that wrote the most.
+/// Codex names no model.
+pub fn answered_model(stdout: &str) -> Option<String> {
+    let written = |usage: &Value| usage.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+    let result = stdout.lines().rev().filter(|line| line.contains("\"modelUsage\"")).filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|line| line.get("type").and_then(Value::as_str) == Some("result"))?;
+    result.get("modelUsage")?.as_object()?.iter().max_by_key(|(_, usage)| written(usage)).map(|(model, _)| model.clone())
+}
+
 /// Signs that a call failed because a usage or rate limit was reached. Each
 /// CLI words this differently and neither documents a stable format, so this
 /// looks for the phrases both use.
@@ -539,17 +548,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What `codex exec --json` prints: its session, then a usage record per turn.
+    const CODEX_STREAM: &str = "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":224123,\"cached_input_tokens\":185856,\"output_tokens\":809}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":10}}\n";
+
     #[test]
     fn token_counts_are_read_from_what_either_program_prints() {
         // Claude: cached input is counted apart, so the input is the sum.
         let claude = "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":999}}}\n{\"type\":\"result\",\"usage\":{\"input_tokens\":4,\"cache_creation_input_tokens\":7104,\"cache_read_input_tokens\":82402,\"output_tokens\":653}}\n";
         assert_eq!(tokens(claude), Some(Tokens { input: 89_510, cached: 82_402, output: 653 }));
         // Codex: one record per turn, cached input a part of the input.
-        let codex = "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":224123,\"cached_input_tokens\":185856,\"output_tokens\":809}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1000,\"cached_input_tokens\":0,\"output_tokens\":10}}\n";
-        assert_eq!(tokens(codex), Some(Tokens { input: 225_123, cached: 185_856, output: 819 }));
+        assert_eq!(tokens(CODEX_STREAM), Some(Tokens { input: 225_123, cached: 185_856, output: 819 }));
         // A call that failed before it counted anything has no count.
         assert_eq!(tokens("{\"type\":\"error\",\"message\":\"usage limit\"}"), None);
         assert_eq!(tokens(""), None);
+    }
+
+    #[test]
+    fn the_answered_model_comes_from_model_usage() {
+        let stream = "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"opus\"}\n{\"type\":\"result\",\"is_error\":false,\"modelUsage\":{\"claude-opus-5-5\":{\"inputTokens\":6,\"outputTokens\":822,\"cacheReadInputTokens\":127432}}}\n";
+        assert_eq!(answered_model(stream).as_deref(), Some("claude-opus-5-5"));
+        // A stream cut off before its result names no model.
+        assert_eq!(answered_model(stream.lines().next().unwrap()), None);
+        assert_eq!(answered_model("{\"type\":\"result\",\"modelUsage\":{}}"), None);
+    }
+
+    #[test]
+    fn the_model_that_wrote_most_is_the_one_that_answered() {
+        // A call can use a small model on the side. The one that wrote the
+        // reply wrote the most, whichever way the names sort.
+        let result = |main: u64, side: u64| format!("{{\"type\":\"result\",\"modelUsage\":{{\"glm-5.3\":{{\"outputTokens\":{main}}},\"glm-5.3-flash\":{{\"outputTokens\":{side}}}}}}}");
+        assert_eq!(answered_model(&result(900, 40)).as_deref(), Some("glm-5.3"));
+        assert_eq!(answered_model(&result(40, 900)).as_deref(), Some("glm-5.3-flash"));
+    }
+
+    #[test]
+    fn codex_output_names_no_model() {
+        assert_eq!(answered_model(CODEX_STREAM), None);
     }
 
     #[test]

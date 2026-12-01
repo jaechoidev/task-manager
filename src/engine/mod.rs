@@ -439,8 +439,10 @@ impl Run<'_> {
     fn record(&self, step: &Step, name: &str, attempt: u32, verdict: &str, evidence: Evidence) -> Result<()> {
         let Evidence { outcome, files, session, by } = evidence;
         let path = |p: Option<&Path>| p.map(|p| p.display().to_string());
-        // What an agent call used, as its own program counted it.
-        let used = by.and(files[2]).and_then(|stdout| std::fs::read_to_string(stdout).ok()).and_then(|text| agent::tokens(&text));
+        // What an agent call used and which model answered, as its own
+        // program said.
+        let printed = by.and(files[2]).and_then(|stdout| std::fs::read_to_string(stdout).ok());
+        let used = printed.as_deref().and_then(agent::tokens);
         self.store.record(&StepRecord {
             ts: util::now(),
             repo: self.repo.clone(),
@@ -453,6 +455,7 @@ impl Run<'_> {
             // that is the vendor's name, as before.
             vendor: by.map(|c| c.provider.clone()),
             model: by.and_then(|c| c.runner.model.clone()),
+            answered_model: printed.as_deref().and_then(agent::answered_model),
             subscription: by.map(|c| if c.listed { c.provider.clone() } else { "default".to_string() }),
             round: self.round,
             attempt,
@@ -485,6 +488,7 @@ impl Run<'_> {
             module: format!("engine/{name}"),
             vendor: None,
             model: None,
+            answered_model: None,
             subscription: None,
             round: self.round,
             attempt: 1,
@@ -528,6 +532,7 @@ impl Run<'_> {
             module: format!("engine/{name}"),
             vendor: None,
             model: None,
+            answered_model: None,
             subscription: None,
             round: self.round,
             attempt: 1,
