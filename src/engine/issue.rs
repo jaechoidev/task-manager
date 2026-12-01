@@ -15,6 +15,14 @@ pub struct Issue {
     pub summary: String,
     pub labels: Vec<String>,
     pub marker: Marker,
+    /// The milestone the issue is in. Its pull request goes in the same one.
+    pub milestone: Option<Milestone>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Milestone {
+    pub number: u64,
+    pub title: String,
 }
 
 /// The free text an issue starts with, after the contract line.
@@ -75,6 +83,10 @@ pub fn load(repo: &str, number: u64) -> Result<Issue> {
             .map(|list| list.iter().filter_map(|l| l.get("name").and_then(Value::as_str)).map(str::to_string).collect())
             .unwrap_or_default(),
         marker,
+        // GitHub gives `null` for an issue in no milestone.
+        milestone: value.get("milestone").and_then(|m| {
+            Some(Milestone { number: m.get("number")?.as_u64()?, title: m.get("title")?.as_str()?.to_string() })
+        }),
     })
 }
 

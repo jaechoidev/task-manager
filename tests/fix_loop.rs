@@ -99,6 +99,16 @@ elif method == "POST" and path == "repos/o/r/pulls":
     number = int(head.group(1)) if head else 90  # 90 stands for a plan pull request
     save("pr", number, body)
     out({"number": number + 2, "html_url": f"https://example.invalid/o/r/pull/{number + 2}"})
+elif method == "POST" and (found := match(r"repos/o/r/issues/(\d+)/labels")):
+    # In no-labels mode GitHub refuses every label, as when the label is missing.
+    if mode == "no-labels":
+        sys.stderr.write("gh: Validation Failed (HTTP 422)\n")
+        sys.exit(1)
+    save("labels", int(found.group(1)), body)
+    out([])
+elif method == "PATCH" and (found := match(r"repos/o/r/issues/(\d+)")):
+    save("issue.update", int(found.group(1)), body)
+    out({})
 elif method == "PATCH" and (found := match(r"repos/o/r/pulls/(\d+)")):
     if json.loads(body).get("state") == "closed":
         open(f"{stub}/pr-closed-{int(found.group(1)) - 2}", "w").write("closed")
@@ -1042,6 +1052,40 @@ fn a_pull_request_is_named_after_the_change_even_when_a_gate_held_the_first_atte
     assert!(trial.json("pr.json")["body"].as_str().unwrap().contains("`develop` failed: scope gate"));
 }
 
+/// Puts issue 7 in a milestone as GitHub shows it: an object, or null for none.
+fn in_milestone(trial: &Trial, milestone: serde_json::Value) {
+    let issue = serde_json::json!({ "number": 7, "state": "open", "title": "Add the file", "body": ISSUE_BODY, "milestone": milestone });
+    fs::write(trial.dir.join("stub/issue.json"), issue.to_string()).unwrap();
+}
+
+#[test]
+fn a_pull_request_is_labelled_factory_and_keeps_the_issue_milestone() {
+    let trial = Trial::build("labelled", &github_workflow(2), ISSUE_BODY);
+    in_milestone(&trial, serde_json::json!({ "number": 3, "title": "v0.3.0" }));
+    let (output, text) = trial.run_to_github("right-first-time", "green", &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+
+    let calls = trial.stub("gh.calls");
+    assert!(calls.lines().any(|call| call == "POST repos/o/r/issues/9/labels"), "{calls}");
+    assert!(calls.lines().any(|call| call == "PATCH repos/o/r/issues/9"), "{calls}");
+    assert_eq!(trial.json("labels-9.json")["labels"], serde_json::json!(["factory"]));
+    assert_eq!(trial.json("issue.update-9.json")["milestone"], 3);
+}
+
+#[test]
+fn a_failed_label_does_not_stop_the_run() {
+    let trial = Trial::build("no-labels", &github_workflow(2), ISSUE_BODY);
+    in_milestone(&trial, serde_json::Value::Null);
+    let (output, text) = trial.run_to_github("right-first-time", "no-labels", &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("could not label #9 factory"), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // The issue is in no milestone, so the pull request gets none.
+    let calls = trial.stub("gh.calls");
+    assert!(!calls.lines().any(|call| call == "PATCH repos/o/r/issues/9"), "{calls}");
+}
+
 #[test]
 fn an_interrupted_run_picks_up_at_the_step_it_was_on() {
     let trial = Trial::new("resume", 3);
@@ -1321,6 +1365,7 @@ fn a_judgment_cannot_keep_an_issue_going_past_its_attempts() {
 #[test]
 fn a_split_is_proposed_as_a_plan_for_a_person_and_creates_nothing() {
     let trial = Trial::build("j-split", &judged_workflow(0, 2), ISSUE_BODY);
+    in_milestone(&trial, serde_json::json!({ "number": 3, "title": "v0.3.0" }));
     let env = [("STUB_DEV", "never"), ("STUB_REVIEW", "approve"), ("STUB_JUDGE", "bad-split-then-good")];
     let (output, text) = trial.factory(&["--no-pr"], &env);
     assert_eq!(output.status.code(), Some(1), "the issue waits for a person: {text}");
@@ -1336,6 +1381,9 @@ fn a_split_is_proposed_as_a_plan_for_a_person_and_creates_nothing() {
     assert_eq!(trial.git(&origin, &["diff", "--name-only", "main", "plan/trial-split-7"]), "plans/trial-split-7.yaml");
     let plan = trial.git(&origin, &["show", "plan/trial-split-7:plans/trial-split-7.yaml"]);
     assert!(plan.contains("plan: trial-split-7") && plan.contains("key: part-one") && plan.contains("key: part-two"), "{plan}");
+    // The split stays in the issue's milestone, and its pull request is labelled.
+    assert!(plan.contains("milestone: v0.3.0"), "{plan}");
+    assert_eq!(trial.json("labels-92.json")["labels"], serde_json::json!(["factory"]));
     // No issue was created, and the developer was not called again.
     assert!(!trial.stub("gh.calls").contains("POST repos/o/r/issues\n"), "{}", trial.stub("gh.calls"));
     assert_eq!(trial.stub("codex.count"), "1");

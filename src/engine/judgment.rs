@@ -119,8 +119,9 @@ pub fn settle(reply: Result<Decision, String>, menu: Menu) -> (Action, String) {
     }
 }
 
-/// The plan file for a split, in the format `plan validate` checks.
-pub fn split_plan(plan_id: &str, issue_number: u64, issue_title: &str, reason: &str, issues: &[SplitIssue]) -> Result<String, String> {
+/// The plan file for a split, in the format `plan validate` checks. The
+/// split issues stay in the milestone of the issue they replace.
+pub fn split_plan(plan_id: &str, issue_number: u64, issue_title: &str, reason: &str, issues: &[SplitIssue], milestone: Option<&str>) -> Result<String, String> {
     #[derive(Serialize)]
     struct Flow<'a> {
         file: &'a str,
@@ -145,12 +146,15 @@ pub fn split_plan(plan_id: &str, issue_number: u64, issue_title: &str, reason: &
         plan: &'a str,
         title: String,
         summary: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        milestone: Option<&'a str>,
         issues: Vec<Issue<'a>>,
     }
     let plan = Plan {
         plan: plan_id,
         title: format!("Split of #{issue_number}: {}", issue_title.trim()),
         summary: format!("Proposed by the judgment step after issue #{issue_number} could not be finished. {}", reason.trim()),
+        milestone,
         issues: issues
             .iter()
             .map(|i| Issue {
@@ -229,12 +233,23 @@ mod tests {
 
     #[test]
     fn a_split_becomes_a_plan_file_the_validator_reads() {
-        let text = split_plan("todo-v1-split-7", 7, "Filter todos", "It mixed two changes.", &decision("split", 2).split).unwrap();
+        let text = split_plan("todo-v1-split-7", 7, "Filter todos", "It mixed two changes.", &decision("split", 2).split, None).unwrap();
         let plan = crate::plan::model::parse_str(&text).unwrap();
         assert_eq!(plan.plan.as_deref(), Some("todo-v1-split-7"));
         assert_eq!(plan.issues.len(), 2);
         assert_eq!(plan.issues[1].depends_on.len(), 1);
         assert!(plan.issues[0].flows[0].is_new());
         assert!(text.contains("Split of #7: Filter todos"), "{text}");
+    }
+
+    #[test]
+    fn a_split_keeps_the_issue_milestone() {
+        let issues = decision("split", 2).split;
+        let text = split_plan("todo-v1-split-7", 7, "Filter todos", "It mixed two changes.", &issues, Some("v0.3.0")).unwrap();
+        assert_eq!(crate::plan::model::parse_str(&text).unwrap().milestone.as_deref(), Some("v0.3.0"));
+        // An issue in no milestone gives a plan with no milestone key.
+        let text = split_plan("todo-v1-split-7", 7, "Filter todos", "It mixed two changes.", &issues, None).unwrap();
+        assert_eq!(crate::plan::model::parse_str(&text).unwrap().milestone, None);
+        assert!(!text.contains("milestone"), "{text}");
     }
 }

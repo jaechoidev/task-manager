@@ -6,6 +6,7 @@
 //! commit says nothing about this one.
 
 use crate::gh;
+use crate::labels::FACTORY;
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -166,12 +167,23 @@ pub fn job_log(repo: &str, check_id: u64) -> String {
     gh::api_text(&format!("repos/{repo}/actions/jobs/{check_id}/logs")).unwrap_or_default()
 }
 
-/// Opens a pull request and returns its number and URL.
+/// Opens a pull request, labels it `factory`, and returns its number and URL.
+/// The label is for people. A failure to add it is printed and the pull
+/// request stays open.
 pub fn open_pr(repo: &str, base: &str, head: &str, title: &str, body: &str) -> Result<(u64, String)> {
     let value = gh::api("POST", &format!("repos/{repo}/pulls"), Some(&json!({ "title": title, "head": head, "base": base, "body": body })))?;
     let number = value.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("GitHub returned no pull request number"))?;
     let url = value.get("html_url").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Err(e) = gh::api("POST", &format!("repos/{repo}/issues/{number}/labels"), Some(&json!({ "labels": [FACTORY] }))) {
+        println!("  could not label #{number} {FACTORY}: {e}");
+    }
     Ok((number, url))
+}
+
+/// Puts an issue or a pull request in the milestone with this number.
+pub fn set_milestone(repo: &str, number: u64, milestone: u64) -> Result<()> {
+    gh::api("PATCH", &format!("repos/{repo}/issues/{number}"), Some(&json!({ "milestone": milestone })))?;
+    Ok(())
 }
 
 /// The open pull request for a branch, when there is one already.

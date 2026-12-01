@@ -1568,6 +1568,12 @@ impl Run<'_> {
                 };
                 self.store.set_pr(&self.repo, self.issue.number, number, &url)?;
                 println!("  pr: opened {url}");
+                // The pull request goes in its issue's milestone. A failure only prints a line.
+                if let Some(milestone) = &self.issue.milestone {
+                    if let Err(e) = github::set_milestone(&self.repo, number, milestone.number) {
+                        println!("  could not set milestone {} on #{number}: {e:#}", milestone.title);
+                    }
+                }
                 self.pr = Some((number, url));
             }
         }
@@ -1728,7 +1734,8 @@ impl Run<'_> {
     /// pull request's URL, or what the plan validator found wrong.
     fn propose_split(&self, issues: &[judgment::SplitIssue], reason: &str) -> Result<std::result::Result<String, String>> {
         let plan_id = format!("{}-split-{}", self.issue.plan, self.issue.number);
-        let text = match judgment::split_plan(&plan_id, self.issue.number, &self.issue.title, reason, issues) {
+        let milestone = self.issue.milestone.as_ref().map(|m| m.title.as_str());
+        let text = match judgment::split_plan(&plan_id, self.issue.number, &self.issue.title, reason, issues, milestone) {
             Ok(text) => text,
             Err(problem) => return Ok(Err(problem)),
         };
