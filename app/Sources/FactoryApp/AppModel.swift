@@ -170,6 +170,42 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Lent Macs being checked now, by host.
+    @Published var checking: Set<String> = []
+
+    /// Lends a Mac (true) or pauses it (false).
+    func setLending(_ host: String, on: Bool) async {
+        do {
+            try await client.post("remote/\(host)/\(on ? "resume" : "pause")")
+            notice = on ? "\(host) is lent again." : "\(host) is paused: full runs leave it alone."
+        } catch {
+            notice = "Could not \(on ? "resume" : "pause") \(host): \(error.localizedDescription)"
+        }
+        await refresh()
+    }
+
+    /// Asks a lent Mac for its probe now. The engine answers at once and
+    /// asks in the background, so this watches the schedule until the
+    /// Mac's answer changes, for at most 20 s.
+    func checkLent(_ host: String) async {
+        let before = schedule?.lent.first { $0.host == host }?.last?.at
+        checking.insert(host)
+        defer { checking.remove(host) }
+        do {
+            try await client.post("remote/\(host)/check")
+        } catch {
+            notice = "Could not check \(host): \(error.localizedDescription)"
+            return
+        }
+        for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await refresh()
+            let mac = schedule?.lent.first { $0.host == host }
+            if mac?.last?.at != before || mac?.inUse != nil { return }
+        }
+        notice = "\(host) didn't answer within 20 s."
+    }
+
     func act(_ action: String, on issue: Issue) async {
         do {
             try await client.post("\(issue.path)/\(action)")

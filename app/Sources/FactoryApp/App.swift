@@ -117,11 +117,18 @@ struct RootView: View {
         case .schedule:
             page {
                 if let schedule = model.schedule {
-                    SchedulePane(schedule: schedule, project: model.project) { id in
-                        model.selected = id
-                        screen = .issue
-                        Task { await model.refresh() }
-                    }
+                    SchedulePane(
+                        schedule: schedule,
+                        project: model.project,
+                        open: { id in
+                            model.selected = id
+                            screen = .issue
+                            Task { await model.refresh() }
+                        },
+                        checking: model.checking,
+                        setLending: { host, on in Task { await model.setLending(host, on: on) } },
+                        check: { host in Task { await model.checkLent(host) } }
+                    )
                 } else {
                     missing("This engine does not report its schedule. Build a newer `factory`.")
                 }

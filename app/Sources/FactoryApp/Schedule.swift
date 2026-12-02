@@ -8,6 +8,12 @@ struct SchedulePane: View {
     var project: String?
     /// Opens an issue, by its id.
     var open: (String) -> Void = { _ in }
+    /// The lent Macs being checked now, by host.
+    var checking: Set<String> = []
+    /// Lends a Mac (true) or pauses it (false), by host.
+    var setLending: (String, Bool) -> Void = { _, _ in }
+    /// Asks a lent Mac for its probe now, by host.
+    var check: (String) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
@@ -59,6 +65,10 @@ struct SchedulePane: View {
                             ForEach(Array(schedule.pools.enumerated()), id: \.offset) { index, pool in
                                 if index > 0 { Rectangle().fill(Theme.hairline).frame(height: 1) }
                                 poolRow(pool)
+                            }
+                            ForEach(schedule.lent) { mac in
+                                Rectangle().fill(Theme.hairline).frame(height: 1)
+                                lentRow(mac)
                             }
                         }
                     }
@@ -157,6 +167,39 @@ struct SchedulePane: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    /// A Mac whose simulators full runs borrow: its slots, what it last
+    /// said, the Lend switch and Check now.
+    private func lentRow(_ mac: LentMac) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(mac.host).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text).lineLimit(1)
+                Text("\(mac.slots) simulator\(mac.slots == 1 ? "" : "s")").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+            }
+            .frame(width: 110, alignment: .leading)
+            VStack(alignment: .leading, spacing: 6) {
+                Flow(spacing: 8, lineSpacing: 8) {
+                    ForEach(1...max(mac.slots, 1), id: \.self) { slot in
+                        slotTile(Slot(slot: slot, holder: mac.inUse.map { Holder(repo: $0.repo, number: $0.number, what: "full, lent", since: $0.since) }))
+                    }
+                }
+                Text(mac.stateLine(now: Double(schedule.now))).font(.system(size: 12)).foregroundStyle(mac.last.map { $0.lendable } == false && mac.inUse == nil && !mac.paused ? Theme.amber : Theme.secondary)
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 6) {
+                Toggle("Lend", isOn: Binding(get: { !mac.paused }, set: { setLending(mac.host, $0) }))
+                    .toggleStyle(.switch)
+                    .help("Paused: full runs leave this Mac alone. To close it, turn off Remote Login on the Mac.")
+                if checking.contains(mac.host) {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Check now") { check(mac.host) }
+                        .disabled(mac.inUse != nil)
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
     private func poolRow(_ pool: Pool) -> some View {

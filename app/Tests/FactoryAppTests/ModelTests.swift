@@ -173,6 +173,40 @@ final class ModelTests: XCTestCase {
         XCTAssertNil(schedule.quota[0].outUntil)
     }
 
+    func testScheduleDecodesLentMacs() throws {
+        let json = """
+        {"now": 1000, "schedulers": [], "pools": [], "out": [], "quota": [],
+         "lent": [{"host": "jae-macbook.local", "user": "factory-runner", "slots": 3, "paused": false,
+                   "last": {"at": 900, "lendable": true, "why": null, "probe": {"protocol": 1}},
+                   "in_use": {"repo": "jaechoidev/my-favorite-thing", "number": 176, "since": 760, "pid": 42}}]}
+        """
+        let schedule = try JSONDecoder.api.decode(Schedule.self, from: Data(json.utf8))
+        XCTAssertEqual(schedule.lent.count, 1)
+        XCTAssertEqual(schedule.lent[0].host, "jae-macbook.local")
+        XCTAssertEqual(schedule.lent[0].inUse?.number, 176)
+        XCTAssertEqual(schedule.lent[0].last?.lendable, true)
+    }
+
+    func testScheduleWithoutLentDecodesEmpty() throws {
+        // An engine from before lending answers without the key.
+        let schedule = try JSONDecoder.api.decode(Schedule.self, from: Data(scheduleJSON.utf8))
+        XCTAssertEqual(schedule.lent, [])
+    }
+
+    func testLentMacStateLines() {
+        let now = 1000.0
+        var mac = LentMac(host: "jae-macbook.local", user: "factory-runner", slots: 3, paused: false, last: nil, inUse: nil)
+        XCTAssertEqual(mac.stateLine(now: now), "not checked yet")
+        mac.last = LastAnswer(at: 940, lendable: true, why: nil)
+        XCTAssertEqual(mac.stateLine(now: now), "lendable · checked 60 s")
+        mac.last = LastAnswer(at: 880, lendable: false, why: "not quiet: CPU 41% idle")
+        XCTAssertEqual(mac.stateLine(now: now), "not lent: not quiet: CPU 41% idle · 2 min 0 s")
+        mac.paused = true
+        XCTAssertEqual(mac.stateLine(now: now), "paused")
+        mac.inUse = InUse(repo: "jaechoidev/my-favorite-thing", number: 176, since: 760, pid: 42)
+        XCTAssertEqual(mac.stateLine(now: now), "lent to my-favorite-thing #176 · 4 min 0 s")
+    }
+
     func testSmallPhrasesOfTheSchedule() throws {
         var board = try JSONDecoder.api.decode(Schedule.self, from: Data(scheduleJSON.utf8)).schedulers[0]
         board.inOrder = true

@@ -156,6 +156,61 @@ struct Schedule: Codable, Equatable {
     var pools: [Pool]
     var out: [OutOfQuota]
     var quota: [QuotaReading]
+    /// The Macs this machine borrows simulators from. An engine from before
+    /// lending leaves it out.
+    var lent: [LentMac] = []
+}
+
+extension Schedule {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        now = try values.decode(Int.self, forKey: .now)
+        schedulers = try values.decode([SchedulerBoard].self, forKey: .schedulers)
+        pools = try values.decode([Pool].self, forKey: .pools)
+        out = try values.decode([OutOfQuota].self, forKey: .out)
+        quota = try values.decode([QuotaReading].self, forKey: .quota)
+        lent = try values.decodeIfPresent([LentMac].self, forKey: .lent) ?? []
+    }
+}
+
+/// A Mac whose simulators this machine's full runs borrow, as
+/// `remote_simulators` in its config lists it.
+struct LentMac: Codable, Equatable, Identifiable {
+    var host: String
+    var user: String
+    var slots: Int
+    var paused: Bool
+    /// What it last answered, from a full run or a check.
+    var last: LastAnswer?
+    /// The run using it now.
+    var inUse: InUse?
+    var id: String { host }
+
+    /// One line for its row, most important first.
+    func stateLine(now: Double) -> String {
+        if let use = inUse {
+            return "lent to \(shortRepo(use.repo)) #\(use.number) · \(duration(max(0, now - Double(use.since))))"
+        }
+        if paused { return "paused" }
+        if let last {
+            let age = duration(max(0, now - Double(last.at)))
+            return last.lendable ? "lendable · checked \(age)" : "not lent: \(last.why ?? "no reason given") · \(age)"
+        }
+        return "not checked yet"
+    }
+}
+
+struct LastAnswer: Codable, Equatable {
+    var at: Int
+    var lendable: Bool
+    var why: String?
+}
+
+struct InUse: Codable, Equatable {
+    var repo: String
+    var number: Int
+    var since: Int
+    var pid: Int
 }
 
 /// One running `factory schedule` or `factory queue`.
