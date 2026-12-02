@@ -3,12 +3,15 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{flows, util};
+use super::{flows, state, util};
 
 /// How many past times of a flow the history keeps.
 const KEPT: usize = 5;
@@ -212,6 +215,182 @@ pub fn merge(reports: &[String], missing: &[String]) -> String {
     format!(
         "<?xml version='1.0' encoding='UTF-8'?>\n<testsuites>\n  <testsuite name=\"Test Suite\" tests=\"{tests}\" failures=\"{failures}\" time=\"{time:.3}\">\n{body}  </testsuite>\n</testsuites>\n"
     )
+}
+
+/// What `factory flows run` is asked to do. `verify.sh` has built the app
+/// and installed it on every device by now.
+pub struct RunFlows {
+    /// Simulator UDIDs, one Maestro each.
+    pub devices: Vec<String>,
+    pub report: PathBuf,
+    pub debug_output: PathBuf,
+    /// `owner/name`, for the history. Without it nothing is remembered.
+    pub repo: Option<String>,
+    pub issue: Option<u64>,
+    pub step: Option<String>,
+    /// A file the summary line is appended to, for the engine's own log.
+    pub summary: Option<PathBuf>,
+    /// Flow files, or directories of them.
+    pub flows: Vec<String>,
+}
+
+fn plural(count: usize, word: &str) -> String {
+    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
+}
+
+/// Prints each line from a child's output with a prefix, as it comes.
+fn relay<R: Read + Send + 'static>(from: Option<R>, prefix: String, to_stderr: bool) -> Option<JoinHandle<()>> {
+    from.map(|from| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(from).lines().map_while(std::result::Result::ok) {
+                if to_stderr {
+                    eprintln!("{prefix}{line}");
+                } else {
+                    println!("{prefix}{line}");
+                }
+            }
+        })
+    })
+}
+
+/// A directory with a Maestro workspace `config.yaml` goes to one Maestro
+/// whole, as `verify.sh` ran it before: such a config can change which
+/// flows run and how.
+fn run_whole(opts: &RunFlows, dir: &str) -> Result<bool> {
+    let mut command = Command::new("maestro");
+    if opts.devices.len() > 1 {
+        command.args(["test", "--shard-split", &opts.devices.len().to_string(), "--device", &opts.devices.join(",")]);
+    } else {
+        command.args(["--device", &opts.devices[0], "test"]);
+    }
+    command.args(["--format", "junit", "--output"]).arg(&opts.report).arg("--debug-output").arg(&opts.debug_output).arg(dir);
+    println!("{dir} has a Maestro config.yaml, so it runs whole, split by count");
+    Ok(command.status().context("starting maestro")?.success())
+}
+
+/// Runs the flows on the devices, one Maestro each, split by past times,
+/// and leaves one report. True when every flow passed.
+pub fn run_flows(opts: &RunFlows) -> Result<bool> {
+    if opts.devices.is_empty() {
+        bail!("no simulator to run on: --devices is empty");
+    }
+    if let Some(parent) = opts.report.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let cwd = std::env::current_dir()?;
+    let mut flows: Vec<String> = Vec::new();
+    for arg in &opts.flows {
+        let dir = cwd.join(arg);
+        if !dir.is_dir() {
+            if !flows.contains(arg) {
+                flows.push(arg.clone());
+            }
+            continue;
+        }
+        if dir.join("config.yaml").is_file() {
+            return run_whole(opts, arg);
+        }
+        let mut found: Vec<String> = std::fs::read_dir(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| name.ends_with(".yaml") || name.ends_with(".yml"))
+            .map(|name| format!("{}/{name}", arg.trim_end_matches('/')))
+            .collect();
+        found.sort();
+        for flow in found {
+            if !flows.contains(&flow) {
+                flows.push(flow);
+            }
+        }
+    }
+
+    let home = util::home()?;
+    let mut history = opts.repo.as_deref().map(|repo| History::load(&home, repo)).unwrap_or_default();
+    let timed: Vec<(String, f64)> = flows.iter().map(|flow| (flow.clone(), history.expected(flow))).collect();
+    let lists = split(&timed, opts.devices.len());
+    let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
+    let longest = lists.iter().map(|list| list.iter().map(|flow| history.expected(flow)).sum::<f64>()).fold(0.0, f64::max);
+    let line = format!(
+        "{}: {}, about {} s each on {}",
+        opts.step.as_deref().unwrap_or("flows"),
+        plural(flows.len(), "flow"),
+        longest.round() as u64,
+        plural(used.len(), "simulator")
+    );
+    println!("{line}");
+    if let Some(file) = &opts.summary {
+        use std::io::Write;
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(file).with_context(|| format!("opening {}", file.display()))?;
+        writeln!(out, "{line}")?;
+    }
+    if let (Some(repo), Some(issue), Some(step)) = (&opts.repo, opts.issue, &opts.step) {
+        let detail = format!("running every flow on {}", plural(used.len(), "simulator"));
+        state::Store::open(&home)?.set_stage(repo, issue, step, "running", Some(&detail))?;
+    }
+
+    // An earlier run's shard reports must not be read as this run's.
+    let shard_dir = opts.report.parent().unwrap_or(Path::new(".")).join("shards");
+    let _ = std::fs::remove_dir_all(&shard_dir);
+    std::fs::create_dir_all(&shard_dir).with_context(|| format!("creating {}", shard_dir.display()))?;
+    let mut running = Vec::new();
+    for &i in &used {
+        let output = shard_dir.join(format!("{}.xml", i + 1));
+        // The children stay in this process group, so a step's timeout,
+        // which kills the group, ends them too.
+        let mut child = Command::new("maestro")
+            .args(["--device", &opts.devices[i], "test", "--format", "junit", "--output"])
+            .arg(&output)
+            .arg("--debug-output")
+            .arg(opts.debug_output.join(format!("sim-{}", i + 1)))
+            .args(&lists[i])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("starting maestro")?;
+        let prefix = format!("[{}] ", i + 1);
+        let relays = [relay(child.stdout.take(), prefix.clone(), false), relay(child.stderr.take(), prefix, true)];
+        running.push((i, child, output, relays));
+    }
+    let mut reports = Vec::new();
+    for (i, mut child, output, relays) in running {
+        let status = child.wait().context("waiting for maestro")?;
+        for relay in relays.into_iter().flatten() {
+            let _ = relay.join();
+        }
+        println!("[{}] maestro exit: {}", i + 1, status.code().map_or("killed".to_string(), |code| code.to_string()));
+        if let Ok(text) = std::fs::read_to_string(&output) {
+            reports.push(text);
+        }
+    }
+
+    let all: Vec<Case> = reports.iter().flat_map(|report| cases(report)).collect();
+    let mut missing = Vec::new();
+    let mut passed = true;
+    for flow in &flows {
+        let mine: Vec<&Case> = all.iter().filter(|case| file_of(case, &flows, &cwd).as_deref() == Some(flow.as_str())).collect();
+        if mine.is_empty() {
+            missing.push(flow.clone());
+            passed = false;
+        } else if mine.iter().any(|case| !case.passed) {
+            passed = false;
+        }
+    }
+    std::fs::write(&opts.report, merge(&reports, &missing)).with_context(|| format!("writing {}", opts.report.display()))?;
+
+    if let Some(repo) = &opts.repo {
+        for case in &all {
+            if let (Some(file), Some(seconds)) = (file_of(case, &flows, &cwd), case.seconds) {
+                history.record(&file, seconds);
+            }
+        }
+        // A history that can't be saved only makes the next split less even.
+        if let Err(e) = history.save(&home, repo) {
+            eprintln!("the flow times were not saved: {e:#}");
+        }
+    }
+    Ok(passed)
 }
 
 #[cfg(test)]

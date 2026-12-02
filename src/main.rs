@@ -38,6 +38,12 @@ enum Top {
         #[command(subcommand)]
         command: SkillsCommand,
     },
+    /// Run Maestro flows across simulators. verify.sh calls this for the
+    /// engine's full run
+    Flows {
+        #[command(subcommand)]
+        command: FlowsCommand,
+    },
     /// Take one issue through develop, verify and review, then open a pull request
     Run {
         /// Issue number
@@ -305,6 +311,42 @@ enum WorkflowCommand {
 }
 
 #[derive(Subcommand)]
+enum FlowsCommand {
+    /// Split the flows across the simulators by how long each took before,
+    /// run one Maestro per simulator, and leave one JUnit report. Exits 1
+    /// when any flow failed or left no result
+    Run {
+        /// The built app. verify.sh has installed it on every device already
+        #[arg(long)]
+        app: PathBuf,
+        /// Simulator UDIDs, comma-separated
+        #[arg(long, value_delimiter = ',', required = true)]
+        devices: Vec<String>,
+        /// Where the merged JUnit report goes
+        #[arg(long)]
+        report: PathBuf,
+        /// Where each simulator's Maestro debug output goes, one folder each
+        #[arg(long)]
+        debug_output: PathBuf,
+        /// The repository, owner/name, whose flow times to use and update
+        #[arg(long)]
+        repo: Option<String>,
+        /// With --repo and --step, the issue whose stage to set
+        #[arg(long)]
+        issue: Option<u64>,
+        /// The step's name, for the summary line and the stage
+        #[arg(long)]
+        step: Option<String>,
+        /// A file to append the summary line to
+        #[arg(long)]
+        summary: Option<PathBuf>,
+        /// Flow files, or directories of them
+        #[arg(required = true)]
+        flows: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ModuleCommand {
     /// List the built-in modules and the repository's own
     List {
@@ -505,6 +547,10 @@ fn run() -> Result<bool> {
             Ok(repo::passed(&checks))
         }
 
+        // The app is for a share on another Mac. Here verify.sh installed it.
+        Top::Flows { command: FlowsCommand::Run { app: _, devices, report, debug_output, repo, issue, step, summary, flows } } => {
+            engine::shards::run_flows(&engine::shards::RunFlows { devices, report, debug_output, repo, issue, step, summary, flows })
+        }
         Top::Skills { command: SkillsCommand::Check { repo } } => {
             let (branch, drift) = skills::status(&repo)?;
             if drift.is_empty() {
