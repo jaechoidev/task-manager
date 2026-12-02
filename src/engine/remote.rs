@@ -302,14 +302,15 @@ pub fn deadline(planned_seconds: f64) -> Duration {
 }
 
 /// The `ssh` to a lent Mac that asks it for `what`, `probe` or `run`. It
-/// uses the engine's own key and known hosts, never the account's. The
-/// program is `$FACTORY_SSH` when that is set, as the tests set it.
+/// uses the engine's own key and known hosts, and reads no config file,
+/// so nothing of the account's `~/.ssh` counts. The program is
+/// `$FACTORY_SSH` when that is set, as the tests set it.
 fn ssh(home: &Path, host: &RemoteHost, what: &str) -> Command {
     let program = std::env::var_os("FACTORY_SSH").filter(|value| !value.is_empty()).unwrap_or_else(|| "ssh".into());
     let dir = home.join("remote");
     let mut command = Command::new(program);
     command
-        .arg("-i")
+        .args(["-F", "none", "-i"])
         .arg(dir.join("id_ed25519"))
         .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", "-o"])
         .arg(format!("UserKnownHostsFile={}", dir.join("known_hosts").display()))

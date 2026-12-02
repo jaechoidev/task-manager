@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::config::{Config, RemoteHost};
-use super::remote::{self, Manifest, Probe, SlotFlows};
+use super::remote::{self, Manifest, Probe, SlotFlows, Status};
 use super::{flows, lock, state, util};
 
 /// How many past times and outcomes of a flow the history keeps.
@@ -328,6 +328,24 @@ fn theirs_run_here(count: usize) -> String {
     format!("its {} here", if count == 1 { "1 flow runs".to_string() } else { format!("{count} flows run") })
 }
 
+/// The note that a lent Mac was busy during its share: below 50% idle for
+/// more than a minute, next to a flow that failed there for real. A person
+/// reading that failure then knows the Mac may have been too slow for it.
+fn busy_note(step: &str, host: &str, status: &Status, failed_for_real: bool) -> Option<String> {
+    (failed_for_real && status.busy_seconds > BUSY_SECONDS).then(|| format!("{step}: {host} was busy during its share (CPU {}% idle)", status.min_idle))
+}
+
+/// How long a share may take, from the time planned for it. A debug build
+/// takes `FACTORY_TEST_SHARE_DEADLINE` seconds instead when that is set, so
+/// a test can pass the deadline. Not in release builds.
+fn share_deadline(planned: f64) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("FACTORY_TEST_SHARE_DEADLINE").ok().and_then(|value| value.parse().ok()) {
+        return Duration::from_secs(seconds);
+    }
+    remote::deadline(planned)
+}
+
 /// A Mac lent to this run, held for it by its lock on this Mac.
 struct Lent {
     host: RemoteHost,
@@ -574,7 +592,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             let flows: Vec<String> = slots.iter().flat_map(|slot| slot.flows.iter().cloned()).collect();
             let versions = &lent.ours;
             let manifest = Manifest { protocol: remote::PROTOCOL, xcode: versions.xcode.clone(), runtime: versions.runtime.clone(), maestro: versions.maestro.clone(), app: opts.app.display().to_string(), slots };
-            Some(Share { lent, manifest, dirs: flow_dirs(&flows), flows, results: opts.debug_output.join(format!("{}-share", lent.host.host)), deadline: remote::deadline(planned) })
+            Some(Share { lent, manifest, dirs: flow_dirs(&flows), flows, results: opts.debug_output.join(format!("{}-share", lent.host.host)), deadline: share_deadline(planned) })
         })
         .collect();
 
@@ -635,8 +653,8 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             let exit = status.slots.iter().find(|done| done.slot == n).map_or("unknown".to_string(), |done| done.exit.clone());
             shards.push(Shard { name: format!("{host}'s simulator {n}"), host: host.clone(), flows: slot.flows.clone(), report: Some(report), exit });
         }
-        if failed_for_real && status.busy_seconds > BUSY_SECONDS {
-            note(opts, &format!("{label}: {host} was busy during its share (CPU {}% idle)", status.min_idle))?;
+        if let Some(line) = busy_note(label, host, &status, failed_for_real) {
+            note(opts, &line)?;
         }
     }
     let reruns = if rerun.is_empty() {
@@ -798,6 +816,17 @@ mod tests {
         assert_eq!(kept, [("m", false), ("here", true), ("m", true), ("here", false), ("m", true)]);
         history.save(&home, "o/r").unwrap();
         assert_eq!(History::load(&home, "o/r").outcomes, history.outcomes);
+    }
+
+    #[test]
+    fn a_busy_lent_mac_is_named_only_next_to_a_real_failure() {
+        let status = |busy_seconds| Status { slots: vec![], busy_seconds, min_idle: 20 };
+        assert_eq!(busy_note("full", "m", &status(70), true).as_deref(), Some("full: m was busy during its share (CPU 20% idle)"));
+        // A minute is not more than a minute.
+        assert_eq!(busy_note("full", "m", &status(60), true), None);
+        // Busy, but every flow there passed or was the Mac's own failure.
+        assert_eq!(busy_note("full", "m", &status(70), false), None);
+        assert_eq!(busy_note("full", "m", &status(0), true), None);
     }
 
     #[test]

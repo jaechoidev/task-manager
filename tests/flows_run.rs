@@ -122,10 +122,12 @@ echo "ran$flows on $device"
 exit $code
 "#;
 
-/// Stands in for `ssh` to the MacBook. It runs `factory remote serve` there
-/// for the command in its last argument, as the forced command would, with
-/// the MacBook's home, its stubs first on a forced command's `PATH`, and its
-/// own log and temporary folder. `STUB_SSH` makes it fail as `ssh` does:
+/// Stands in for `ssh` to the MacBook, and logs its arguments. It runs
+/// `factory remote serve` there for the command in its last argument, as
+/// the forced command would, with the MacBook's home, its stubs first on a
+/// forced command's `PATH`, and its own log and temporary folder. `serve`
+/// is its child, so when it is killed, `serve` is left as by a connection
+/// that dropped. `STUB_SSH` makes it fail as `ssh` does:
 /// `refused`, `hang`, or `drop-after-start`, where the connection drops once
 /// the share's first Maestro has started. `silent` fails saying nothing, and
 /// `garbled` answers with what isn't a probe.
@@ -154,7 +156,7 @@ if [ "${STUB_SSH:-}" = "drop-after-start" ] && [ "$last" = run ]; then
   echo "Connection to m closed by remote host." >&2
   exit 255
 fi
-exec env SSH_ORIGINAL_COMMAND="$last" FACTORY_HOME="$STUB_MAC_HOME" PATH="$STUB_MAC_PATH" STUB_LOG="$STUB_MAC_LOG" TMPDIR="$STUB_MAC_TMP" \
+env SSH_ORIGINAL_COMMAND="$last" FACTORY_HOME="$STUB_MAC_HOME" PATH="$STUB_MAC_PATH" STUB_LOG="$STUB_MAC_LOG" TMPDIR="$STUB_MAC_TMP" \
   "$STUB_FACTORY" remote serve
 "#;
 
@@ -375,9 +377,9 @@ fn a_lent_host_runs_its_share_and_one_report_comes_back() {
     // The MacBook's progress reaches this run's output under its name.
     assert!(stdout(&output).contains("[m] "), "{text}");
 
-    // Every ssh uses the engine's own key and known hosts.
+    // Every ssh uses the engine's own key and known hosts, and no config file.
     let home = bench.path("home").display().to_string();
-    let options = format!("-i {home}/remote/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes -o UserKnownHostsFile={home}/remote/known_hosts -o ServerAliveInterval=10 -o ServerAliveCountMax=3 r@m");
+    let options = format!("-F none -i {home}/remote/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes -o UserKnownHostsFile={home}/remote/known_hosts -o ServerAliveInterval=10 -o ServerAliveCountMax=3 r@m");
     assert_eq!(bench.log("log/ssh"), [format!("{options} probe"), format!("{options} run")]);
 
     // The history says which Mac ran each flow.
@@ -426,6 +428,23 @@ fn a_dropped_share_reruns_here() {
     assert_eq!(here.len(), 4, "{here:?}");
     assert!(all_flows_in(&here), "{here:?}");
     assert!(bench.path("repo/build/verify/shards/rerun-1.xml").is_file(), "{text}");
+}
+
+#[test]
+fn a_share_past_its_deadline_reruns_here() {
+    let bench = lent_bench("deadline");
+    let started = Instant::now();
+    let (output, text) = bench.run(FULL, &[("FACTORY_TEST_SHARE_DEADLINE", "3"), ("STUB_MAC_SLEEP", "60")]);
+    assert!(started.elapsed() < Duration::from_secs(30), "took {:?}: {text}", started.elapsed());
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m's share was lost after"), "{text}");
+    assert!(stdout(&output).contains("(no result by its deadline), so its 2 flows run here"), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    // The MacBook saw its connection go and cleaned up.
+    let left: Vec<_> = fs::read_dir(bench.path("mac/tmp")).unwrap().flatten().map(|entry| entry.file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
