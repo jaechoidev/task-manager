@@ -1,6 +1,6 @@
 # A lent Mac's share: timing per phase, and a speed factor in the split
 
-Status: written 2026-12-02, waiting for Jae's approval. A small change on top of lending (`2026-12-01-lent-simulators-design.md`).
+Status: approved by Jae, 2026-12-02. Not built yet. A small change on top of lending (`2026-12-01-lent-simulators-design.md`).
 
 ## Why
 
