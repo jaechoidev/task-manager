@@ -873,6 +873,22 @@ impl Trial {
             .unwrap()
     }
 
+    /// Starts `factory queue` without waiting for it. Its output goes to `queue.log`.
+    fn spawn_queue(&self, env: &[(&str, &str)]) -> std::process::Child {
+        let log = fs::File::create(self.dir.join("stub/queue.log")).unwrap();
+        self.command(env!("CARGO_BIN_EXE_factory"))
+            .args(["queue", "--repo-dir"])
+            .arg(self.dir.join("repo"))
+            .envs([("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green")])
+            .envs(env.iter().copied())
+            .env("FACTORY_POLL_SECONDS", "0")
+            .env("FACTORY_SETTLE_SECONDS", "0")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap()
+    }
+
     /// Waits for a stand-in to leave this file, for up to a minute.
     fn wait_for(&self, file: &str) {
         let path = self.dir.join("stub").join(file);
@@ -2902,4 +2918,36 @@ fn stop_marks_a_parked_issue_stopped_and_kills_nothing_it_cannot_name() {
     let (_, blocked) = trial.cli(&["blocked"], &[]);
     assert!(blocked.contains("stopped by hand at develop"), "{blocked}");
     assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]));
+}
+
+#[test]
+fn the_queue_says_a_stopped_issue_stopped_and_does_not_count_it_blocked() {
+    let trial = Trial::build("q-stop", &github_workflow(2), ISSUE_BODY).with_issues(&[(7, "a", "Sources/I7/", &["today"], &[])]);
+    let mut queue = trial.spawn_queue(&[("STUB_DEV", "hang")]);
+    trial.wait_for("hang.ready");
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(ended(&mut queue).success(), "{}", trial.stub("queue.log"));
+    let log = trial.stub("queue.log");
+    assert!(log.contains("#7 a stopped by hand at develop"), "{log}");
+    assert!(log.contains("queue done. Merged: none. Pull request open: none. Blocked: none"), "{log}");
+}
+
+#[test]
+fn a_parked_issue_that_is_stopped_is_not_resumed_by_the_queue() {
+    let trial = Trial::build("q-stop-parked", &github_workflow(2), ISSUE_BODY).with_issues(&[(7, "a", "Sources/I7/", &["today"], &[])]);
+    let env = [("STUB_DEV", "limit-once"), ("FACTORY_RATE_WAIT_SECONDS", "8"), ("FACTORY_PARK_AFTER_SECONDS", "1")];
+    let mut queue = trial.spawn_queue(&env);
+    for _ in 0..300 {
+        if trial.stub("queue.log").contains("parked after") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert!(output.status.success() && text.contains("nothing was running it"), "{text}\n{}", trial.stub("queue.log"));
+    assert!(ended(&mut queue).success(), "{}", trial.stub("queue.log"));
+    let log = trial.stub("queue.log");
+    assert!(log.contains("#7 a was stopped while parked"), "{log}");
+    assert_eq!(trial.stub("codex.count"), "1", "{log}");
 }

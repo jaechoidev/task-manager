@@ -507,11 +507,21 @@ pub fn run(opts: &Options) -> Result<bool> {
             }
         }
         // A parked issue whose time has come goes first: it is half done.
+        // One a person stopped meanwhile stays where it is.
         let now = util::now_secs();
         let mut starts: Vec<(usize, Candidate)> = Vec::new();
         for (project, state) in states.iter_mut().enumerate() {
             let mut still = Vec::new();
-            for (candidate, wake) in state.parked.drain(..) {
+            for (candidate, wake) in std::mem::take(&mut state.parked) {
+                let status = store.issue(&state.repo, candidate.number)?.map(|row| row.status);
+                if status.as_deref() != Some("waiting") {
+                    println!("  {} {} was stopped while parked", names.tag(project, candidate.number), candidate.key);
+                    // Watching, it is picked up again once its label is lifted.
+                    if opts.watch {
+                        state.tried.remove(&candidate.number);
+                    }
+                    continue;
+                }
                 if wake <= now && running.len() + starts.len() < opts.parallel {
                     starts.push((project, candidate));
                 } else {
@@ -648,6 +658,18 @@ pub fn run(opts: &Options) -> Result<bool> {
             if opts.watch {
                 state.tried.remove(&number);
             }
+            continue;
+        }
+        // Stopped by a person, not failed. It carries the `blocked` label now.
+        let row = store.issue(&state.repo, number)?;
+        if !status.success() && (super::stop::stopping(&home, &state.repo, number) || row.as_ref().is_some_and(|row| row.status == "stopped")) {
+            let stage = row.map(|row| row.stage).unwrap_or_default();
+            println!("  {name} {} stopped by hand at {stage} after {:.0} s", done.candidate.key, done.started.elapsed().as_secs_f64());
+            // Watching, it is picked up again once its label is lifted.
+            if opts.watch {
+                state.tried.remove(&number);
+            }
+            publish(&states, &running, held_back.as_deref());
             continue;
         }
         println!("  {name} {} ended after {:.0} s: {result}", done.candidate.key, done.started.elapsed().as_secs_f64());
