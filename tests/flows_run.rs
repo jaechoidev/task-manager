@@ -537,6 +537,22 @@ fn the_use_mark_goes_when_the_share_ends() {
 }
 
 #[test]
+fn a_slower_mac_gets_fewer_flows() {
+    // Over five flows, the Mac took 1.5 times as long as the Studio.
+    let bench = Bench::new("slower");
+    let outcomes: Vec<String> = (1..=5).map(|i| format!(r#""x{i}":[{{"host":"here","passed":true,"seconds":10.0}},{{"host":"m","passed":true,"seconds":15.0}}]"#)).collect();
+    bench.history(&format!(r#"{{"flows":{{".maestro/a.yaml":[60.0],".maestro/b.yaml":[50.0],".maestro/c.yaml":[40.0],".maestro/d.yaml":[30.0]}},"outcomes":{{{}}}}}"#, outcomes.join(",")));
+    bench.lend_slots(1);
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("1 lent by m at 1.5 times the time"), "{text}");
+    // At equal speed it would get c and d. At 1.5, d stays here.
+    let there = bench.mac_calls();
+    assert_eq!(there.len(), 1, "{there:?}");
+    assert!(there[0].ends_with(" .maestro/c.yaml"), "{there:?}");
+}
+
+#[test]
 fn a_paused_host_is_not_contacted() {
     let bench = Bench::new("paused");
     bench.history(PAST);
