@@ -77,7 +77,8 @@ const SYSCTL: &str = "#!/bin/sh\necho 1\n";
 /// The MacBook's Maestro: says its version, or runs the flows it's given,
 /// which must be in its working folder, the share's payload. It fails
 /// `STUB_MAC_FAIL` with the text `STUB_MAC_FAIL_TEXT`. `STUB_MAC_SLEEP`
-/// makes it wait first.
+/// makes it wait first. On the device `STUB_MAC_NO_REPORT` it dies with no
+/// report, and its report leaves out the flows in `STUB_MAC_LEAVE_OUT`.
 const MAC_MAESTRO: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
   echo 2.12.1
@@ -98,6 +99,10 @@ done
 if [ -n "${STUB_MAC_SLEEP:-}" ]; then
   sleep "$STUB_MAC_SLEEP"
 fi
+if [ -n "${STUB_MAC_NO_REPORT:-}" ] && [ "$device" = "$STUB_MAC_NO_REPORT" ]; then
+  echo "the device went away" >&2
+  exit 1
+fi
 for f in $flows; do
   [ -f "$f" ] || { echo "no flow $f in $(pwd)" >&2; exit 1; }
 done
@@ -108,6 +113,7 @@ code=0
   echo "<?xml version='1.0' encoding='UTF-8'?>"
   echo '<testsuites><testsuite name="Test Suite">'
   for f in $flows; do
+    case " ${STUB_MAC_LEAVE_OUT:-} " in *" $f "*) continue ;; esac
     stem=$(basename "$f" .yaml)
     if [ "$f" = "${STUB_MAC_FAIL:-}" ]; then
       code=1
@@ -194,7 +200,12 @@ impl Bench {
 
     /// Lends the MacBook, `m`, with three simulators.
     fn lend(&self) {
-        fs::write(self.dir.join("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
+        self.lend_slots(3);
+    }
+
+    /// Lends the MacBook, `m`, with this many simulators.
+    fn lend_slots(&self, slots: u32) {
+        fs::write(self.dir.join("home/config.yaml"), format!("remote_simulators: [{{ host: m, user: r, slots: {slots} }}]\n")).unwrap();
     }
 
     fn history(&self, json: &str) {
@@ -445,6 +456,44 @@ fn a_share_past_its_deadline_reruns_here() {
     // The MacBook saw its connection go and cleaned up.
     let left: Vec<_> = fs::read_dir(bench.path("mac/tmp")).unwrap().flatten().map(|entry| entry.file_name()).collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_lent_slot_with_no_report_reruns_its_flows_here() {
+    let bench = lent_bench("slot-lost");
+    // Slot 1 is factory-sim-1, which ran c.
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_NO_REPORT", "UDID-1")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m's simulator 1 left no result, so its 1 flow runs here\n"), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    let here = bench.calls();
+    assert_eq!(here.len(), 3, "{here:?}");
+    assert!(here[2].ends_with(" .maestro/c.yaml"), "{here:?}");
+    assert!(bench.path("repo/build/verify/shards/m-2.xml").is_file() && !bench.path("repo/build/verify/shards/m-1.xml").exists(), "{text}");
+}
+
+#[test]
+fn a_lent_slot_missing_a_flow_reruns_it_here() {
+    let bench = Bench::new("slot-short");
+    bench.history(PAST);
+    // With one simulator lent, it gets c and then d, as the least loaded.
+    bench.lend_slots(1);
+    // The Studio's case for d takes 7.5 s, so it can be told from the MacBook's.
+    fs::write(bench.path("log/times"), ".maestro/d.yaml 7.5\n").unwrap();
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_LEAVE_OUT", ".maestro/d.yaml")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 70 s each on 3 simulators (2 here, 1 lent by m)"), "{text}");
+    assert!(bench.mac_calls().iter().any(|call| call.ends_with(" .maestro/c.yaml .maestro/d.yaml")), "{:?}", bench.mac_calls());
+    assert!(stdout(&output).contains("full: m's simulator 1 left no result for 1 flow, so it runs here\n"), "{text}");
+    assert!(!text.contains("didn't run"), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    // c from the MacBook's report, and d from the Studio's rerun.
+    assert!(report.contains("file=\".maestro/c.yaml\" time=\"1.0\" status=\"SUCCESS\""), "{report}");
+    assert!(report.contains("file=\".maestro/d.yaml\" time=\"7.5\" status=\"SUCCESS\""), "{report}");
 }
 
 #[test]

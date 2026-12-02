@@ -614,8 +614,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     })?;
 
     // What a lent Mac lost runs here once this Mac's own Maestros are done:
-    // a whole share, a simulator that left no report, and each flow Maestro
-    // couldn't drive its simulator for.
+    // a whole share, a simulator that left no report, each flow a report
+    // left out, and each flow Maestro couldn't drive its simulator for. A
+    // lent Mac's problem never fails the run.
     let mut rerun: Vec<String> = Vec::new();
     for (share, (result, took)) in shares.iter().zip(sent) {
         let host = &share.lent.host.host;
@@ -641,7 +642,8 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             let debug = opts.debug_output.join(format!("{host}-{n}"));
             let _ = std::fs::remove_dir_all(&debug);
             let _ = std::fs::rename(from.join("debug"), &debug);
-            for case in cases(&report).iter().filter(|case| !case.passed) {
+            let found = cases(&report);
+            for case in found.iter().filter(|case| !case.passed) {
                 match driver_lost(case, &flows, &cwd) {
                     Some(flow) => {
                         note(opts, &format!("{label}: {flow} failed on {host} because Maestro couldn't drive its simulator, so it runs here"))?;
@@ -649,6 +651,13 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
                     }
                     None => failed_for_real = true,
                 }
+            }
+            // A flow its report has no case for is lost as a slot with no report is.
+            let left_out: Vec<String> = slot.flows.iter().filter(|flow| !found.iter().any(|case| file_of(case, &flows, &cwd).as_deref() == Some(flow.as_str()))).cloned().collect();
+            if !left_out.is_empty() {
+                let they = if left_out.len() == 1 { "it runs" } else { "they run" };
+                note(opts, &format!("{label}: {host}'s simulator {n} left no result for {}, so {they} here", plural(left_out.len(), "flow")))?;
+                rerun.extend(left_out);
             }
             let exit = status.slots.iter().find(|done| done.slot == n).map_or("unknown".to_string(), |done| done.exit.clone());
             shards.push(Shard { name: format!("{host}'s simulator {n}"), host: host.clone(), flows: slot.flows.clone(), report: Some(report), exit });
