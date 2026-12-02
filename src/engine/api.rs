@@ -69,6 +69,7 @@ pub fn describe(row: &IssueRow) -> (&'static str, String) {
     let failure = row.failure.clone().unwrap_or_default();
     match (row.stage.as_str(), row.status.as_str()) {
         ("merged", _) => ("merged", String::new()),
+        (stage, "stopped") => ("needs-a-person", format!("stopped by hand at {stage}")),
         (_, "failed") => ("needs-a-person", first_line(failure.split("\n\nJudgment: ").next().unwrap_or(""))),
         (_, "dropped") => ("dropped", String::new()),
         (_, "waiting") => ("waiting", first_line(&failure)),
@@ -348,7 +349,7 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                 (200, json!(rows.iter().map(|row| issue_json(&store, row)).collect::<Result<Vec<_>>>()?))
             }
             ("GET", ["v1", "blocked"]) => {
-                let rows: Vec<IssueRow> = store.issues()?.into_iter().filter(|r| r.status == "failed").collect();
+                let rows: Vec<IssueRow> = store.issues()?.into_iter().filter(|r| matches!(r.status.as_str(), "failed" | "stopped")).collect();
                 (200, json!(rows.iter().map(|row| issue_json(&store, row)).collect::<Result<Vec<_>>>()?))
             }
             ("GET", ["v1", "usage"]) => (200, usage_json(&store, &prices(&context.home), request.query.get("repo").map(String::as_str))?),
@@ -713,6 +714,23 @@ mod tests {
         assert_eq!(get(&context, "/v1/issues/o/r/99").0, 404);
         assert_eq!(get(&context, "/v2/issues").0, 404);
         assert_eq!(get(&context, "/v1/workflow?repo=o/r").0, 404);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_stopped_issue_needs_a_person() {
+        let home = home("stopped");
+        let store = Store::open(&home).unwrap();
+        store.start_issue("o/r", 9, "trial", "c", "Stopped by hand", "run1", "b", "/w", "abc").unwrap();
+        store.set_stage("o/r", 9, "develop", "stopped", Some("stopped by hand")).unwrap();
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+
+        let (_, list) = get(&context, "/v1/issues");
+        let issue = &list[0];
+        assert_eq!((issue["state"].as_str(), issue["status"].as_str()), (Some("needs-a-person"), Some("stopped")));
+        assert_eq!(issue["waits_on"], "stopped by hand at develop");
+        let (_, blocked) = get(&context, "/v1/blocked");
+        assert_eq!(blocked.as_array().unwrap().iter().map(|i| i["number"].as_u64().unwrap()).collect::<Vec<_>>(), vec![9]);
         let _ = std::fs::remove_dir_all(&home);
     }
 

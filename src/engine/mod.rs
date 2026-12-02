@@ -2288,10 +2288,10 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     let mut research_question: Option<String> = None;
     let mut git_lock = Some(git_lock);
     loop {
-    // An earlier run that was cut off still says it is running or waiting.
-    // This process holds the issue's lock, so nothing else is running it.
+    // An earlier run that was cut off, or stopped by hand, picks up where it
+    // was. This process holds the issue's lock, so nothing else is running it.
     let interrupted = match store.issue(&repo, issue.number)? {
-        Some(row) if attempt == 1 && !opts.restart && matches!(row.status.as_str(), "running" | "waiting") => {
+        Some(row) if attempt == 1 && !opts.restart && matches!(row.status.as_str(), "running" | "waiting" | "stopped") => {
             let dir = runs.join(&row.run_id);
             let saved = std::fs::read_to_string(dir.join("progress.json")).ok().and_then(|text| serde_json::from_str::<Progress>(&text).ok());
             saved.filter(|_| worktree.exists()).map(|progress| (row.run_id, dir, progress))
@@ -2622,13 +2622,22 @@ pub fn reconcile() -> Result<usize> {
 pub fn blocked() -> Result<()> {
     let home = util::home()?;
     let store = Store::open(&home)?;
-    let waiting: Vec<_> = store.issues()?.into_iter().filter(|row| row.status == "failed").collect();
+    let waiting: Vec<_> = store.issues()?.into_iter().filter(|row| matches!(row.status.as_str(), "failed" | "stopped")).collect();
     if waiting.is_empty() {
         println!("no issue is waiting for a person");
         return Ok(());
     }
     for row in waiting {
         println!("{}#{} {}  {}", row.repo, row.number, row.key, row.title);
+        if row.status == "stopped" {
+            println!("  stopped by hand at {}, {}", row.stage, row.updated_at);
+            println!(
+                "  next: `factory run {n}` picks it up at {}, `factory retry {n}` starts it over, `factory drop {n}` takes it off the queue",
+                row.stage,
+                n = row.number
+            );
+            continue;
+        }
         println!("  stopped at {}, {}", row.stage, row.updated_at);
         let failure = row.failure.unwrap_or_default();
         // The judgment's answer is what a person reads first.
