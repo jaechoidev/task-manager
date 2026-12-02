@@ -71,6 +71,26 @@ fn path(home: &Path, name: &str) -> PathBuf {
     home.join("locks").join(format!("{safe}.lock"))
 }
 
+/// Where a note about the lock `name` is kept, with this extension.
+pub fn note_path(home: &Path, name: &str, extension: &str) -> PathBuf {
+    path(home, name).with_extension(extension)
+}
+
+/// Leaves this process's id next to a held lock, for as long as it is held,
+/// so another process can tell who holds it.
+pub fn note_pid(home: &Path, name: &str, held: &mut Held) -> Result<()> {
+    let note = note_path(home, name, "pid");
+    std::fs::write(&note, std::process::id().to_string()).with_context(|| format!("writing {}", note.display()))?;
+    held.note = Some(note);
+    Ok(())
+}
+
+/// The process id left next to the lock `name`, if there is one. A process
+/// that was killed leaves its note behind, so the id may be of one that is gone.
+pub fn noted_pid(home: &Path, name: &str) -> Option<u32> {
+    std::fs::read_to_string(note_path(home, name, "pid")).ok()?.trim().parse().ok()
+}
+
 fn open(home: &Path, name: &str) -> Result<File> {
     let file = path(home, name);
     if let Some(dir) = file.parent() {
@@ -203,6 +223,22 @@ mod tests {
         // Each extra slot says who has it, like the first.
         let slots: Vec<u32> = holders(&home).iter().map(|h| h.slot).collect();
         assert_eq!(slots, vec![1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_pid_note_lasts_as_long_as_the_lock() {
+        let home = std::env::temp_dir().join(format!("factory-lock-pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(noted_pid(&home, "issue o/r#7"), None);
+        let mut held = try_acquire(&home, "issue o/r#7").unwrap().unwrap();
+        note_pid(&home, "issue o/r#7", &mut held).unwrap();
+        assert_eq!(noted_pid(&home, "issue o/r#7"), Some(std::process::id()));
+        assert!(note_path(&home, "issue o/r#7", "pid").exists());
+        // It is not a slot's note, so nobody looking at the slots sees it.
+        assert!(holders(&home).is_empty());
+        drop(held);
+        assert_eq!(noted_pid(&home, "issue o/r#7"), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 

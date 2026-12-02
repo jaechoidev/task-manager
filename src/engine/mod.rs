@@ -466,6 +466,11 @@ pub(crate) fn repo_name(repo_dir: &Path) -> Result<String> {
     Ok(name)
 }
 
+/// The name of the lock a process holds while it works on an issue.
+pub fn issue_lock(repo: &str, number: u64) -> String {
+    format!("issue-{}-{number}", util::repo_dir_name(repo))
+}
+
 /// Labels mirror the state for people. A failure here never fails the run.
 fn label(repo: &str, number: u64, add: Option<&str>, remove: Option<&str>) {
     if let Some(name) = remove {
@@ -2201,9 +2206,14 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     println!("run {repo}#{} {}/{}: {}", issue.number, issue.plan, issue.key, issue.title);
     let name = util::repo_dir_name(&repo);
     // One process per issue. The system drops the lock if this process dies.
-    let Some(_issue_lock) = lock::try_acquire(&home, &format!("issue-{name}-{}", issue.number))? else {
+    let lock_name = issue_lock(&repo, issue.number);
+    let Some(mut held_issue) = lock::try_acquire(&home, &lock_name)? else {
         bail!("issue #{} {ALREADY_RUNNING}", issue.number);
     };
+    // Says which process this is, so `factory stop` can find it. A marker
+    // an earlier stop left behind is not about this run.
+    lock::note_pid(&home, &lock_name, &mut held_issue)?;
+    let _ = std::fs::remove_file(lock::note_path(&home, &lock_name, "stopping"));
     // Other runs share this checkout's refs and worktree list.
     let git_lock = lock::acquire(&home, &format!("git-{name}"), &|| {})?;
 
@@ -2647,7 +2657,7 @@ pub fn drop_issue(repo_dir: &Path, number: u64) -> Result<bool> {
     let home = util::home()?;
     let store = Store::open(&home)?;
     let name = util::repo_dir_name(&repo);
-    let Some(_issue_lock) = lock::try_acquire(&home, &format!("issue-{name}-{number}"))? else {
+    let Some(_issue_lock) = lock::try_acquire(&home, &issue_lock(&repo, number))? else {
         bail!("issue #{number} is being run by another process");
     };
     let Some(row) = store.issue(&repo, number)? else {
