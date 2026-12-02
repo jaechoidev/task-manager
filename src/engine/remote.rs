@@ -127,18 +127,26 @@ pub struct SlotFlows {
     pub flows: Vec<String>,
 }
 
-/// `status.json`, in a share's result.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// `status.json`, in a share's result. Its times are seconds since the
+/// lent Mac's `serve` started. One on an older factory sends none.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Status {
     pub slots: Vec<SlotStatus>,
     /// Seconds the lent Mac's CPU spent below 50% idle during the share.
     pub busy_seconds: u32,
     /// Its lowest idle share during the share, in percent.
     pub min_idle: u32,
+    /// When the payload was unpacked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpacked: Option<f64>,
+    /// When it began to send the results back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results_started: Option<f64>,
 }
 
-/// How one simulator of the lent Mac ended its flows.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// How one simulator of the lent Mac ended its flows, and when each of
+/// its phases ended, as far as it got.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct SlotStatus {
     pub slot: u32,
     /// Maestro's exit code, or `killed`. When Maestro never ran, why:
@@ -147,6 +155,19 @@ pub struct SlotStatus {
     pub exit: String,
     /// Whether it left `slot-<n>/report.xml`.
     pub report: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booted: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maestro_started: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maestro_ended: Option<f64>,
+}
+
+/// Seconds since `began`, to the millisecond.
+fn since(began: Instant) -> f64 {
+    (began.elapsed().as_secs_f64() * 1000.0).round() / 1000.0
 }
 
 impl Probe {
@@ -443,9 +464,60 @@ pub fn probe_host(home: &Path, host: &RemoteHost) -> Result<Probe, String> {
 /// `[<host>] `, as it comes. Past `deadline` the `ssh` is killed. It stays
 /// in this process group, so a step's timeout ends it too.
 ///
-/// The error is why the share was lost.
-pub fn send_share(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flow_dirs: &[PathBuf], results_dir: &Path, deadline: Duration) -> Result<Status, String> {
-    let ends = Instant::now() + deadline;
+/// The error is why the share was lost. The clock says when each part
+/// ended on this Mac, either way.
+pub fn send_share(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flow_dirs: &[PathBuf], results_dir: &Path, deadline: Duration) -> (Result<Status, String>, ShareClock) {
+    let began = Instant::now();
+    let mut clock = ShareClock::default();
+    let result = exchange(home, host, manifest, app, flow_dirs, results_dir, began + deadline, began, &mut clock);
+    if clock.ssh_exited == 0.0 {
+        // It was lost before `ssh` ran.
+        clock.ssh_exited = since(began);
+    }
+    (result, clock)
+}
+
+/// When each part of a share ended on this Mac, in seconds since
+/// `send_share` started. Never compared with the lent Mac's own times,
+/// which start from its own clock.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ShareClock {
+    /// When the payload's `tar` had written all of it to `ssh`.
+    pub payload_sent: Option<f64>,
+    /// When the results' `tar` had unpacked all of them.
+    pub results_unpacked: Option<f64>,
+    pub ssh_exited: f64,
+}
+
+/// The share's timing line for the step's output, with the parts it can
+/// compute: `<label>: <host>'s share took <total> s: payload <a> s, boot
+/// and install <b> s, flows <c> s, results back <d> s`. Each part's two
+/// ends come from one Mac's clock, except results back, which is this
+/// Mac's total less how long the lent Mac took to start sending them.
+pub fn timing_line(label: &str, host: &str, total: f64, clock: &ShareClock, status: Option<&Status>) -> String {
+    let secs = |seconds: f64| seconds.max(0.0).round() as u64;
+    let mut parts: Vec<String> = clock.payload_sent.map(|sent| format!("payload {} s", secs(sent))).into_iter().collect();
+    if let Some(status) = status {
+        let started: Vec<f64> = status.slots.iter().filter_map(|slot| slot.maestro_started).collect();
+        let (first, last) = (started.iter().copied().reduce(f64::min), started.iter().copied().reduce(f64::max));
+        let ended = status.slots.iter().filter_map(|slot| slot.maestro_ended).reduce(f64::max);
+        if let (Some(unpacked), Some(last)) = (status.unpacked, last) {
+            parts.push(format!("boot and install {} s", secs(last - unpacked)));
+        }
+        if let (Some(first), Some(ended)) = (first, ended) {
+            parts.push(format!("flows {} s", secs(ended - first)));
+        }
+        if let Some(results) = status.results_started {
+            parts.push(format!("results back {} s", secs(total - results)));
+        }
+    }
+    let parts = if parts.is_empty() { String::new() } else { format!(": {}", parts.join(", ")) };
+    format!("{label}: {host}'s share took {} s{parts}", secs(total))
+}
+
+/// `send_share`'s work, until `ends`.
+#[allow(clippy::too_many_arguments)]
+fn exchange(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flow_dirs: &[PathBuf], results_dir: &Path, ends: Instant, began: Instant, clock: &mut ShareClock) -> Result<Status, String> {
     let _ = fs::remove_dir_all(results_dir);
     fs::create_dir_all(results_dir).map_err(|e| format!("creating {}: {e}", results_dir.display()))?;
     let text = serde_json::to_string(manifest).map_err(|e| format!("writing the manifest: {e}"))?;
@@ -458,7 +530,7 @@ pub fn send_share(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Pat
     let (Some(to_ssh), Some(from_ssh)) = (to_ssh, from_ssh) else {
         return Err("ssh gave no pipes".to_string());
     };
-    let _pack = Ended(
+    let mut pack = Ended(
         Command::new("/usr/bin/tar")
             .arg("-cf")
             .arg("-")
@@ -474,9 +546,20 @@ pub fn send_share(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Pat
     );
     let mut unpack = Ended(Command::new("/usr/bin/tar").arg("-xf").arg("-").arg("-C").arg(results_dir).stdin(from_ssh).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| not_started("tar", e))?);
 
-    let status = wait_until(&mut connection.0, ends);
+    let status = watch_until(&mut connection.0, ends, || {
+        let ended = |child: &mut Ended, at: &mut Option<f64>| {
+            if at.is_none() && matches!(child.0.try_wait(), Ok(Some(_))) {
+                *at = Some(since(began));
+            }
+        };
+        ended(&mut pack, &mut clock.payload_sent);
+        ended(&mut unpack, &mut clock.results_unpacked);
+    });
+    clock.ssh_exited = since(began);
     // Whatever came back before the end is unpacked, so a status that came is read.
-    let _ = wait_until(&mut unpack.0, Instant::now() + UNPACKING);
+    if wait_until(&mut unpack.0, Instant::now() + UNPACKING).is_some() && clock.results_unpacked.is_none() {
+        clock.results_unpacked = Some(since(began));
+    }
     let last = said.recv_timeout(AFTER_SSH).unwrap_or_default();
     let Some(status) = status else {
         return Err("no result by its deadline".to_string());
@@ -503,7 +586,13 @@ impl Drop for Ended {
 
 /// Waits for a child until `deadline`. Past it, kills the child and gives `None`.
 fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    watch_until(child, deadline, || ())
+}
+
+/// `wait_until`, calling `watch` before each look at the child.
+fn watch_until(child: &mut Child, deadline: Instant, mut watch: impl FnMut()) -> Option<ExitStatus> {
     loop {
+        watch();
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
@@ -589,6 +678,7 @@ fn with_homebrew(path: &str) -> String {
 /// each slot's flows on its simulator, and writes the results to stdout.
 /// Whatever it started is undone on the way out, however it goes.
 fn run_share(home: &Path) -> Result<bool> {
+    let began = Instant::now();
     let Some(_share) = lock::try_acquire(home, SHARE_LOCK)? else {
         return Err(refuse("busy with another full run"));
     };
@@ -611,6 +701,7 @@ fn run_share(home: &Path) -> Result<bool> {
     if !unpacked.success() {
         bail!("the payload on stdin could not be unpacked");
     }
+    let unpacked = since(began);
     let text = fs::read_to_string(payload.join("manifest.json")).context("the payload has no manifest.json")?;
     let manifest: Manifest = serde_json::from_str(&text).context("reading manifest.json")?;
     let here = local_probe(home, None);
@@ -627,14 +718,14 @@ fn run_share(home: &Path) -> Result<bool> {
     sample_cpu(Arc::clone(&load), Arc::clone(&stop));
     let app = payload.join(&manifest.app);
     let slots = thread::scope(|scope| {
-        let running: Vec<_> = manifest.slots.iter().map(|slot| scope.spawn(|| run_slot(slot, &simctl, &manifest.runtime, &app, &payload, &results, &leftovers))).collect();
+        let running: Vec<_> = manifest.slots.iter().map(|slot| scope.spawn(|| run_slot(slot, &simctl, &manifest.runtime, &app, &payload, &results, &leftovers, began))).collect();
         running.into_iter().map(|slot| slot.join().map_err(|_| anyhow!("a slot's thread panicked"))).collect::<Result<Vec<SlotStatus>>>()
     })?;
     // A sample still being taken is left out.
     stop.store(true, Ordering::Relaxed);
     let status = {
         let load = locked(&load);
-        Status { slots, busy_seconds: load.busy_seconds, min_idle: load.min_idle }
+        Status { slots, busy_seconds: load.busy_seconds, min_idle: load.min_idle, unpacked: Some(unpacked), results_started: Some(since(began)) }
     };
     fs::write(results.join("status.json"), serde_json::to_string(&status)?).context("writing status.json")?;
     send_results(&results)
@@ -662,8 +753,10 @@ fn pool_device(json: &str, slot: u32, runtime: &str) -> Option<String> {
 /// Runs one slot's flows on its simulator in `simctl`'s JSON, the one on
 /// the share's iOS, `runtime`, and says how it ended. Its report and debug
 /// output go to `slot-<n>/` in `results`.
-fn run_slot(slot: &SlotFlows, simctl: &str, runtime: &str, app: &Path, payload: &Path, results: &Path, leftovers: &Mutex<Leftovers>) -> SlotStatus {
+#[allow(clippy::too_many_arguments)]
+fn run_slot(slot: &SlotFlows, simctl: &str, runtime: &str, app: &Path, payload: &Path, results: &Path, leftovers: &Mutex<Leftovers>, began: Instant) -> SlotStatus {
     let n = slot.slot;
+    let mut phases = SlotStatus { slot: n, ..SlotStatus::default() };
     let name = capacity::simulator_name(n);
     let out = results.join(format!("slot-{n}"));
     let exit = match pool_device(simctl, n, runtime) {
@@ -671,25 +764,29 @@ fn run_slot(slot: &SlotFlows, simctl: &str, runtime: &str, app: &Path, payload: 
             say(&format!("slot {n}: there is no {name} on iOS {}", or_unknown(runtime)));
             "no simulator".to_string()
         }
-        Some(udid) => match start_simulator(&udid, app, leftovers) {
+        Some(udid) => match start_simulator(&udid, app, leftovers, began, &mut phases.booted) {
             Err((exit, said)) => {
                 say(&format!("slot {n}: {name} {exit}: {said}"));
                 exit.to_string()
             }
             Ok(()) => {
+                phases.installed = Some(since(began));
                 say(&format!("slot {n}: {} flow(s) on {name}", slot.flows.len()));
+                phases.maestro_started = Some(since(began));
                 let exit = run_maestro(&udid, &slot.flows, payload, &out, n, leftovers);
+                phases.maestro_ended = Some(since(began));
                 say(&format!("slot {n}: maestro exit {exit}"));
                 exit
             }
         },
     };
-    SlotStatus { slot: n, exit, report: out.join("report.xml").is_file() }
+    SlotStatus { exit, report: out.join("report.xml").is_file(), ..phases }
 }
 
 /// Boots a simulator and installs the app on it. When it can't, the slot's
-/// exit, `did not boot` or `install failed`, and what `simctl` said.
-fn start_simulator(udid: &str, app: &Path, leftovers: &Mutex<Leftovers>) -> Result<(), (&'static str, String)> {
+/// exit, `did not boot` or `install failed`, and what `simctl` said. When
+/// it booted, in seconds since `began`, goes in `booted`.
+fn start_simulator(udid: &str, app: &Path, leftovers: &Mutex<Leftovers>, began: Instant, booted: &mut Option<f64>) -> Result<(), (&'static str, String)> {
     {
         let mut left = locked(leftovers);
         if left.cleaned {
@@ -700,6 +797,7 @@ fn start_simulator(udid: &str, app: &Path, leftovers: &Mutex<Leftovers>) -> Resu
     // One that is booted already fails to boot. `bootstatus` says whether it is up.
     let _ = simctl(&["boot", udid]);
     simctl(&["bootstatus", udid]).map_err(|said| ("did not boot", said))?;
+    *booted = Some(since(began));
     simctl(&[OsStr::new("install"), OsStr::new(udid), app.as_os_str()]).map_err(|said| ("install failed", said))
 }
 
@@ -1514,10 +1612,24 @@ mod tests {
         let text = serde_json::to_string(&manifest).unwrap();
         assert_eq!(text, r#"{"protocol":1,"xcode":"27B52","runtime":"27.2","maestro":"2.12.1","app":"build/verify/App.app","slots":[{"slot":1,"flows":[".maestro/a.yaml"]}]}"#);
         assert_eq!(serde_json::from_str::<Manifest>(&text).unwrap(), manifest);
-        let status = Status { slots: vec![SlotStatus { slot: 1, exit: "0".into(), report: true }], busy_seconds: 20, min_idle: 41 };
+        let status = Status { slots: vec![SlotStatus { slot: 1, exit: "0".into(), report: true, ..SlotStatus::default() }], busy_seconds: 20, min_idle: 41, ..Status::default() };
         let text = serde_json::to_string(&status).unwrap();
         assert_eq!(text, r#"{"slots":[{"slot":1,"exit":"0","report":true}],"busy_seconds":20,"min_idle":41}"#);
         assert_eq!(serde_json::from_str::<Status>(&text).unwrap(), status);
+    }
+
+    #[test]
+    fn the_timing_line_has_each_part_it_can_compute() {
+        let slot = |slot, started: f64, ended| SlotStatus { slot, exit: "0".into(), report: true, booted: Some(started - 4.0), installed: Some(started - 1.0), maestro_started: Some(started), maestro_ended: Some(ended) };
+        let status = Status { slots: vec![slot(1, 20.0, 450.0), slot(2, 26.0, 466.0)], busy_seconds: 0, min_idle: 80, unpacked: Some(2.0), results_started: Some(470.0) };
+        let clock = ShareClock { payload_sent: Some(9.0), results_unpacked: Some(481.0), ssh_exited: 482.0 };
+        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&status)), "full: m's share took 482 s: payload 9 s, boot and install 24 s, flows 446 s, results back 12 s");
+        assert_eq!(timing_line("full", "m", 482.0, &clock, None), "full: m's share took 482 s: payload 9 s");
+        // A lent Mac on an older factory sends no phase times.
+        let older: Status = serde_json::from_str(r#"{"slots":[{"slot":1,"exit":"0","report":true}],"busy_seconds":20,"min_idle":41}"#).unwrap();
+        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&older)), "full: m's share took 482 s: payload 9 s");
+        let lost = ShareClock { payload_sent: None, results_unpacked: None, ssh_exited: 3.0 };
+        assert_eq!(timing_line("full", "m", 3.4, &lost, None), "full: m's share took 3 s");
     }
 
     #[test]

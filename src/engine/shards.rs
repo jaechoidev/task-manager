@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::config::{Config, RemoteHost};
-use super::remote::{self, Manifest, Probe, SlotFlows, Status};
+use super::remote::{self, Manifest, Probe, ShareClock, SlotFlows, Status};
 use super::{flows, lock, state, util};
 
 /// How many past times and outcomes of a flow the history keeps.
@@ -691,13 +691,13 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             .map(|share| {
                 scope.spawn(|| {
                     let started = Instant::now();
-                    let result = remote::send_share(&home, &share.lent.host, &share.manifest, &opts.app, &share.dirs, &share.results, share.deadline);
-                    (result, started.elapsed())
+                    let (result, clock) = remote::send_share(&home, &share.lent.host, &share.manifest, &opts.app, &share.dirs, &share.results, share.deadline);
+                    (result, clock, started.elapsed())
                 })
             })
             .collect();
         let here = run_here(opts, &lists[..opts.devices.len()], &shard_dir, false);
-        let sent: Vec<_> = sending.into_iter().map(|share| share.join().unwrap_or_else(|_| (Err("its thread panicked".to_string()), Duration::ZERO))).collect();
+        let sent: Vec<_> = sending.into_iter().map(|share| share.join().unwrap_or_else(|_| (Err("its thread panicked".to_string()), ShareClock::default(), Duration::ZERO))).collect();
         here.map(|here| (here, sent))
     })?;
 
@@ -706,8 +706,10 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     // left out, and each flow Maestro couldn't drive its simulator for. A
     // lent Mac's problem never fails the run.
     let mut rerun: Vec<String> = Vec::new();
-    for (share, (result, took)) in shares.iter().zip(sent) {
+    for (share, (result, clock, took)) in shares.iter().zip(sent) {
         let host = &share.lent.host.host;
+        // Where the share's time went, kept in the engine's log.
+        note(opts, &remote::timing_line(label, host, took.as_secs_f64(), &clock, result.as_ref().ok()))?;
         let status = match result {
             Ok(status) => status,
             Err(why) => {
@@ -921,7 +923,7 @@ mod tests {
 
     #[test]
     fn a_busy_lent_mac_is_named_only_next_to_a_real_failure() {
-        let status = |busy_seconds| Status { slots: vec![], busy_seconds, min_idle: 20 };
+        let status = |busy_seconds| Status { slots: vec![], busy_seconds, min_idle: 20, ..Status::default() };
         assert_eq!(busy_note("full", "m", &status(70), true).as_deref(), Some("full: m was busy during its share (CPU 20% idle)"));
         // A minute is not more than a minute.
         assert_eq!(busy_note("full", "m", &status(60), true), None);

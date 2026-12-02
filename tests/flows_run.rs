@@ -427,6 +427,18 @@ fn a_lent_host_runs_its_share_and_one_report_comes_back() {
 }
 
 #[test]
+fn a_lent_run_logs_its_share_timing() {
+    let bench = lent_bench("timing");
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let out = stdout(&output);
+    let line = out.lines().find(|line| line.starts_with("full: m's share took ")).unwrap_or_else(|| panic!("no timing line in {text}"));
+    for part in [": payload ", ", boot and install ", ", flows ", ", results back "] {
+        assert!(line.contains(part), "{line}");
+    }
+}
+
+#[test]
 fn remote_login_off_runs_here_alone() {
     let bench = lent_bench("refused");
     let (output, text) = bench.run(FULL, &[("STUB_SSH", "refused")]);

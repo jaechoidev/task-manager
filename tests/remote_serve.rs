@@ -276,6 +276,25 @@ fn anything_else_is_refused() {
 }
 
 #[test]
+fn run_records_each_phase() {
+    let bench = Bench::new("phases");
+    let payload = bench.payload(&manifest(1, "27B52"));
+    let output = bench.serve("run", Some(&payload));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    let results = bench.unpack(&output.stdout, "results");
+    let status: serde_json::Value = serde_json::from_str(&fs::read_to_string(results.join("status.json")).unwrap()).unwrap();
+    let at = |value: &serde_json::Value, key: &str| value[key].as_f64().unwrap_or_else(|| panic!("no {key} in {status}"));
+    let (unpacked, results_started) = (at(&status, "unpacked"), at(&status, "results_started"));
+    let slots = status["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2, "{status}");
+    for slot in slots {
+        let phases = [unpacked, at(slot, "booted"), at(slot, "installed"), at(slot, "maestro_started"), at(slot, "maestro_ended"), results_started];
+        assert!(phases.windows(2).all(|pair| pair[0] <= pair[1]), "{status}");
+    }
+}
+
+#[test]
 fn run_returns_each_slots_report() {
     let bench = Bench::new("run");
     let payload = bench.payload(&manifest(1, "27B52"));
