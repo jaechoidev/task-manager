@@ -20,6 +20,7 @@ factory handoff
 factory promote --repo-dir <checkout>
 factory retry <issue> --repo-dir <checkout>
 factory drop <issue> --repo-dir <checkout>
+factory stop <issue> --repo-dir <checkout>
 factory workflow validate --repo-dir <checkout>
 factory workflow propose --file <factory.yaml> --repo-dir <checkout>
 factory module list --repo-dir <checkout>
@@ -269,6 +270,8 @@ A new attempt closes the pull request and deletes the branch the earlier attempt
 
 Without a `judgment` block, a stuck issue goes straight to a person. `factory blocked` lists everything that waits, `factory retry` starts one over, and `factory drop` takes one off the queue.
 
+`factory stop` ends an issue that is running: its run, and every process the run started, such as the agent at work or Maestro under `verify.sh`. The issue keeps its worktree, branch and pull request, and waits for a person with the `blocked` label, so no scheduler picks it up. `factory run` picks it up at the step it stopped at, and `factory retry` starts it over. A parked issue can be stopped too, so it doesn't continue by itself.
+
 ## Documents
 
 ### The pull request body
@@ -317,6 +320,7 @@ It is generated from the state database and the run files, with no LLM call, and
 | `GET /v1/capacity` | What `factory capacity` reports, as data |
 | `POST /v1/issues/<owner>/<repo>/<n>/retry` | Starts `factory retry` for the issue |
 | `POST /v1/issues/<owner>/<repo>/<n>/drop` | Runs `factory drop` for the issue |
+| `POST /v1/issues/<owner>/<repo>/<n>/stop` | Runs `factory stop` for the issue: 200 once stopped, 409 when nothing was running it |
 
 The two commands and the workflow need a checkout: give `serve` one `--repo-dir` per repository.
 

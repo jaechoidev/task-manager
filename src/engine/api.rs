@@ -445,13 +445,14 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                 Some(row) => (200, log_json(&context.home, &row, request.query.get("file").map(String::as_str))),
                 None => return not_found(),
             },
-            ("POST", ["v1", "issues", owner, name, number, action @ ("retry" | "drop")]) => {
+            ("POST", ["v1", "issues", owner, name, number, action @ ("retry" | "drop" | "stop")]) => {
                 let repo = format!("{owner}/{name}");
                 let (Some(row), Some(dir)) = (find(&store, owner, name, number)?, context.repos.get(&repo)) else {
                     return Ok((404, json!({ "error": format!("issue {repo}#{number} is unknown, or the server has no checkout of {repo}") })));
                 };
                 // The same commands a person types. A retry runs on its own,
-                // with its output in the queue's log folder.
+                // with its output in the queue's log folder. A drop or a stop
+                // is answered once it is done.
                 let logs = context.home.join("queue").join(util::repo_dir_name(&repo));
                 std::fs::create_dir_all(&logs)?;
                 let log = logs.join(format!("issue-{}-{}-{action}.log", row.number, util::run_id()));
@@ -462,6 +463,16 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                 if *action == "drop" {
                     let status = command.status().context("running factory drop")?;
                     (if status.success() { 200 } else { 500 }, json!({ "ok": status.success(), "log": log.display().to_string() }))
+                } else if *action == "stop" {
+                    // Answered once the run and what it started are gone.
+                    // `factory stop` exits 1 when nothing was running it.
+                    let status = command.status().context("running factory stop")?;
+                    let code = match status.code() {
+                        Some(0) => 200,
+                        Some(1) => 409,
+                        _ => 500,
+                    };
+                    (code, json!({ "ok": status.success(), "log": log.display().to_string() }))
                 } else {
                     command.spawn().context("starting factory retry")?;
                     (202, json!({ "ok": true, "started": true, "log": log.display().to_string() }))
@@ -731,6 +742,34 @@ mod tests {
         assert_eq!(issue["waits_on"], "stopped by hand at develop");
         let (_, blocked) = get(&context, "/v1/blocked");
         assert_eq!(blocked.as_array().unwrap().iter().map(|i| i["number"].as_u64().unwrap()).collect::<Vec<_>>(), vec![9]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stop_answers_by_what_factory_stop_said() {
+        let home = home("stop");
+        let store = Store::open(&home).unwrap();
+        store.start_issue("o/r", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        // Stands in for `factory`: says what it was asked, and exits as told.
+        let program = home.join("factory-stand-in");
+        std::fs::write(&program, format!("#!/bin/sh\necho \"$@\" > '{0}/args'\nexit $(cat '{0}/code')\n", home.display())).unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let context = Context_ { home: home.clone(), repos: BTreeMap::from([("o/r".to_string(), home.clone())]), program };
+        let post = |code: &str| {
+            std::fs::write(home.join("code"), code).unwrap();
+            route(&context, &Request { method: "POST", path: "/v1/issues/o/r/7/stop", query: BTreeMap::new(), body: "" })
+        };
+
+        let (status, stopped) = post("0");
+        assert_eq!((status, stopped["ok"].as_bool()), (200, Some(true)));
+        assert!(stopped["log"].as_str().unwrap().ends_with("-stop.log"), "{stopped}");
+        assert_eq!(std::fs::read_to_string(home.join("args")).unwrap().trim(), format!("stop 7 --repo-dir {}", home.display()));
+        // Nothing was running it.
+        let (status, idle) = post("1");
+        assert_eq!((status, idle["ok"].as_bool()), (409, Some(false)));
+        assert_eq!(post("2").0, 500);
+        // An issue the engine never ran is not found.
+        assert_eq!(route(&context, &Request { method: "POST", path: "/v1/issues/o/r/8/stop", query: BTreeMap::new(), body: "" }).0, 404);
         let _ = std::fs::remove_dir_all(&home);
     }
 
