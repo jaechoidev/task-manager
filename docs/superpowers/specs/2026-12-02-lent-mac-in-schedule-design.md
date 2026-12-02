@@ -1,6 +1,6 @@
 # The lent Mac in the Schedule screen, with a pause switch
 
-Status: written 2026-12-02, waiting for Jae's approval. A small change on top of lending (`2026-12-01-lent-simulators-design.md`).
+Status: approved by Jae, 2026-12-02. Not built yet. A small change on top of lending (`2026-12-01-lent-simulators-design.md`).
 
 ## Why
 
