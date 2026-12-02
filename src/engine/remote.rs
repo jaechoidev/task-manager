@@ -484,14 +484,17 @@ pub fn send_share(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Pat
 pub struct ShareClock {
     /// When the payload's `tar` had written all of it to `ssh`.
     pub payload_sent: Option<f64>,
-    /// When the results' `tar` had unpacked all of them.
+    /// When the results' `tar` had unpacked all of them. It stops at the
+    /// archive's end, without waiting for `ssh`.
     pub results_unpacked: Option<f64>,
+    /// After the lent Mac's cleanup, which shuts its simulators down.
     pub ssh_exited: f64,
 }
 
 /// The share's timing line for the step's output, with the parts it can
 /// compute: `<label>: <host>'s share took <total> s: payload <a> s, boot
-/// and install <b> s, flows <c> s, results back <d> s`. Each part's two
+/// and install <b> s, flows <c> s, results back <d> s, cleanup <e> s`,
+/// where cleanup is the end of results back. Each part's two
 /// ends come from one Mac's clock, except results back, which is this
 /// Mac's total less how long the lent Mac took to start sending them.
 pub fn timing_line(label: &str, host: &str, total: f64, clock: &ShareClock, status: Option<&Status>) -> String {
@@ -509,6 +512,11 @@ pub fn timing_line(label: &str, host: &str, total: f64, clock: &ShareClock, stat
         }
         if let Some(results) = status.results_started {
             parts.push(format!("results back {} s", secs(total - results)));
+        }
+        // The end of results back: from the results arriving here to `ssh`
+        // ending, while the lent Mac shuts its simulators down.
+        if let Some(unpacked) = clock.results_unpacked {
+            parts.push(format!("cleanup {} s", secs(clock.ssh_exited - unpacked)));
         }
     }
     let parts = if parts.is_empty() { String::new() } else { format!(": {}", parts.join(", ")) };
@@ -1623,11 +1631,11 @@ mod tests {
         let slot = |slot, started: f64, ended| SlotStatus { slot, exit: "0".into(), report: true, booted: Some(started - 4.0), installed: Some(started - 1.0), maestro_started: Some(started), maestro_ended: Some(ended) };
         let status = Status { slots: vec![slot(1, 20.0, 450.0), slot(2, 26.0, 466.0)], busy_seconds: 0, min_idle: 80, unpacked: Some(2.0), results_started: Some(470.0) };
         let clock = ShareClock { payload_sent: Some(9.0), results_unpacked: Some(481.0), ssh_exited: 482.0 };
-        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&status)), "full: m's share took 482 s: payload 9 s, boot and install 24 s, flows 446 s, results back 12 s");
+        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&status)), "full: m's share took 482 s: payload 9 s, boot and install 24 s, flows 446 s, results back 12 s, cleanup 1 s");
         assert_eq!(timing_line("full", "m", 482.0, &clock, None), "full: m's share took 482 s: payload 9 s");
-        // A lent Mac on an older factory sends no phase times.
+        // A lent Mac on an older factory sends no phase times, so the line has the Studio's parts only.
         let older: Status = serde_json::from_str(r#"{"slots":[{"slot":1,"exit":"0","report":true}],"busy_seconds":20,"min_idle":41}"#).unwrap();
-        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&older)), "full: m's share took 482 s: payload 9 s");
+        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&older)), "full: m's share took 482 s: payload 9 s, cleanup 1 s");
         let lost = ShareClock { payload_sent: None, results_unpacked: None, ssh_exited: 3.0 };
         assert_eq!(timing_line("full", "m", 3.4, &lost, None), "full: m's share took 3 s");
     }

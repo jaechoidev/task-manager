@@ -433,7 +433,7 @@ fn a_lent_run_logs_its_share_timing() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     let out = stdout(&output);
     let line = out.lines().find(|line| line.starts_with("full: m's share took ")).unwrap_or_else(|| panic!("no timing line in {text}"));
-    for part in [": payload ", ", boot and install ", ", flows ", ", results back "] {
+    for part in [": payload ", ", boot and install ", ", flows ", ", results back ", ", cleanup "] {
         assert!(line.contains(part), "{line}");
     }
 }
@@ -469,6 +469,10 @@ fn a_dropped_share_reruns_here() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(stdout(&output).contains("full: m's share was lost after"), "{text}");
     assert!(stdout(&output).contains("so its 2 flows run here"), "{text}");
+    // A lost share still logs its time, with no cleanup, since no results came.
+    let out = stdout(&output);
+    let line = out.lines().find(|line| line.starts_with("full: m's share took ")).unwrap_or_else(|| panic!("no timing line in {text}"));
+    assert!(!line.contains("cleanup"), "{line}");
     let report = bench.report();
     assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
     assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
