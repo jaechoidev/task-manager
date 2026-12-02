@@ -204,6 +204,19 @@ enum Top {
         #[arg(long)]
         refresh: bool,
     },
+    /// Lend this Mac's simulators to another Mac's full runs, over SSH
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCommand {
+    /// The forced command of the other Mac's key. Answers `probe` and runs
+    /// a share for `run`, as SSH_ORIGINAL_COMMAND says. Refuses anything
+    /// else, and exits 2 when it refuses
+    Serve,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -836,6 +849,8 @@ fn run() -> Result<bool> {
             print!("{}", repo::report(&opts.repo, &checks));
             Ok(repo::passed(&checks))
         }
+
+        Top::Remote { command: RemoteCommand::Serve } => engine::remote::serve(&engine::util::home()?),
     }
 }
 
@@ -868,6 +883,11 @@ fn main() -> ExitCode {
             println!("  nothing failed. Run it again after that time, or let `factory queue` do it");
             println!("PARKED: {e}");
             ExitCode::from(engine::PARKED_EXIT_CODE)
+        }
+        // The other Mac reads this line as the reason.
+        Err(e) if e.is::<engine::remote::Refused>() => {
+            eprintln!("refused: {e}");
+            ExitCode::from(2)
         }
         Err(e) => {
             eprintln!("error: {e:#}");

@@ -10,10 +10,19 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
-use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{capacity, lock};
@@ -29,6 +38,18 @@ const QUIET_IDLE: u32 = 50;
 
 /// Why, when the lent Mac didn't answer in time or its name didn't resolve.
 const NO_ANSWER: &str = "no answer in 5 s";
+
+/// Homebrew's folders, where `maestro` and the Java it runs on are.
+const HOMEBREW: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// The system's own folders. The forced command's `PATH` has only these.
+const SYSTEM: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// How often a share looks whether the other Mac is still there.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+
+/// The length of each CPU sample a share takes while it runs, in seconds.
+const SAMPLE_SECONDS: u32 = 10;
 
 /// Failures that are Maestro losing the lent Mac's simulator, not the app
 /// failing. They are the words of Maestro 2.12.1's iOS driver.
@@ -96,10 +117,51 @@ pub struct Status {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SlotStatus {
     pub slot: u32,
-    /// Maestro's exit code, or `killed`.
+    /// Maestro's exit code, or `killed`. When Maestro never ran, why:
+    /// `no simulator`, `did not boot`, `install failed` or `did not start`.
     pub exit: String,
     /// Whether it left `slot-<n>/report.xml`.
     pub report: bool,
+}
+
+/// The versions two Macs must share: the protocol, then Xcode, iOS and Maestro.
+type Versions<'a> = (u32, [&'a str; 3]);
+
+impl Probe {
+    fn versions(&self) -> Versions<'_> {
+        (self.protocol, [&self.xcode, &self.runtime, &self.maestro])
+    }
+}
+
+impl Manifest {
+    fn versions(&self) -> Versions<'_> {
+        (self.protocol, [&self.xcode, &self.runtime, &self.maestro])
+    }
+}
+
+/// The first of the versions that differs between the other Mac's, `there`,
+/// and this one's, `here`, in words. `None` when they all match.
+fn mismatch(there: Versions, here: Versions) -> Option<String> {
+    if there.0 != here.0 {
+        return Some(format!("protocol {} there, {} here", there.0, here.0));
+    }
+    ["Xcode", "iOS", "Maestro"].into_iter().zip(there.1.into_iter().zip(here.1)).find(|(_, (there, here))| there != here).map(|(tool, (there, here))| format!("{tool} {there} there, {here} here"))
+}
+
+/// Why `serve` would not do what it was asked. It exits 2 with `refused: <why>`.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refuse(why: impl Into<String>) -> anyhow::Error {
+    Refused(why.into()).into()
 }
 
 /// What a command printed when it ran and succeeded. Empty otherwise.
@@ -175,13 +237,8 @@ pub fn local_probe(home: &Path) -> Probe {
 /// this Mac's `ours`: how many of its simulators to use, at most `slots`, or
 /// why not. The first check that fails gives the reason.
 pub fn lendable(theirs: &Probe, ours: &Probe, slots: u32) -> Result<u32, String> {
-    if theirs.protocol != ours.protocol {
-        return Err(format!("protocol {} there, {} here", theirs.protocol, ours.protocol));
-    }
-    for (tool, there, here) in [("Xcode", &theirs.xcode, &ours.xcode), ("iOS", &theirs.runtime, &ours.runtime), ("Maestro", &theirs.maestro, &ours.maestro)] {
-        if there != here {
-            return Err(format!("{tool} {there} there, {here} here"));
-        }
+    if let Some(why) = mismatch(theirs.versions(), ours.versions()) {
+        return Err(why);
     }
     if theirs.busy {
         return Err("busy with another full run".to_string());
@@ -226,6 +283,341 @@ pub fn macbook_own(failure_text: &str) -> bool {
 /// and two minutes more. Past it, the share is lost.
 pub fn deadline(planned_seconds: f64) -> Duration {
     Duration::from_secs((2.0 * planned_seconds.max(0.0) + 120.0).ceil() as u64)
+}
+
+/// `factory remote serve`, the forced command of the other Mac's key. It
+/// does what `SSH_ORIGINAL_COMMAND` says: `probe` prints this Mac's probe
+/// as one JSON line, and `run` runs the share on stdin and writes its
+/// results to stdout. Anything else is refused. False when stdout went
+/// away, which means the other Mac did.
+pub fn serve(home: &Path) -> Result<bool> {
+    // Before anything runs a program, and before any thread starts.
+    std::env::set_var("PATH", with_homebrew(&std::env::var_os("PATH").unwrap_or_default().to_string_lossy()));
+    let command = std::env::var_os("SSH_ORIGINAL_COMMAND").unwrap_or_default();
+    match command.to_string_lossy().as_ref() {
+        "probe" => {
+            let line = serde_json::to_string(&local_probe(home))?;
+            let mut out = io::stdout().lock();
+            Ok(writeln!(out, "{line}").and_then(|()| out.flush()).is_ok())
+        }
+        "run" => run_share(home),
+        other => Err(refuse(other)),
+    }
+}
+
+/// `path` with Homebrew's folders ahead of the system's own, so its
+/// `maestro` and Java are found, and not macOS's `java` stand-in. The
+/// forced command's `PATH` is only the system's, so there they go first.
+fn with_homebrew(path: &str) -> String {
+    let mut dirs: Vec<&str> = path.split(':').filter(|dir| !dir.is_empty()).collect();
+    let at = dirs.iter().position(|dir| SYSTEM.contains(dir)).unwrap_or(dirs.len());
+    dirs.splice(at..at, HOMEBREW);
+    dirs.join(":")
+}
+
+/// Runs the share on stdin: checks it was made for this Mac's tools, runs
+/// each slot's flows on its simulator, and writes the results to stdout.
+/// Whatever it started is undone on the way out, however it goes.
+fn run_share(home: &Path) -> Result<bool> {
+    let Some(_share) = lock::try_acquire(home, SHARE_LOCK)? else {
+        return Err(refuse("busy with another full run"));
+    };
+    let leftovers = Arc::new(Mutex::new(Leftovers::default()));
+    // Declared after the lock, so it is dropped first: the lock is let go
+    // only once everything is cleaned up.
+    let _cleanup = Cleanup(Arc::clone(&leftovers));
+    watch_parent(Arc::clone(&leftovers));
+
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
+    let folder = std::env::temp_dir().join(format!("factory-share-{}-{stamp}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    locked(&leftovers).folder = Some(folder.clone());
+    let (payload, results) = (folder.join("payload"), folder.join("results"));
+    for dir in [&payload, &results] {
+        fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+
+    let unpacked = Command::new("/usr/bin/tar").arg("-xf").arg("-").arg("-C").arg(&payload).stdout(Stdio::null()).status().context("starting tar")?;
+    if !unpacked.success() {
+        bail!("the payload on stdin could not be unpacked");
+    }
+    let text = fs::read_to_string(payload.join("manifest.json")).context("the payload has no manifest.json")?;
+    let manifest: Manifest = serde_json::from_str(&text).context("reading manifest.json")?;
+    let here = local_probe(home);
+    if let Some(why) = mismatch(manifest.versions(), here.versions()) {
+        return Err(refuse(why));
+    }
+    if let Some(path) = std::iter::once(&manifest.app).chain(manifest.slots.iter().flat_map(|slot| &slot.flows)).find(|path| !in_payload(path)) {
+        return Err(refuse(format!("{path} is not in the payload")));
+    }
+
+    let simctl = stdout("xcrun", &["simctl", "list", "devices", "available", "-j"]);
+    let load = Arc::new(Mutex::new(Load { busy_seconds: 0, min_idle: here.cpu_idle }));
+    let stop = Arc::new(AtomicBool::new(false));
+    sample_cpu(Arc::clone(&load), Arc::clone(&stop));
+    let app = payload.join(&manifest.app);
+    let slots = thread::scope(|scope| {
+        let running: Vec<_> = manifest.slots.iter().map(|slot| scope.spawn(|| run_slot(slot, pool_device(&simctl, slot.slot), &app, &payload, &results, &leftovers))).collect();
+        running.into_iter().map(|slot| slot.join().map_err(|_| anyhow!("a slot's thread panicked"))).collect::<Result<Vec<SlotStatus>>>()
+    })?;
+    // A sample still being taken is left out.
+    stop.store(true, Ordering::Relaxed);
+    let status = {
+        let load = locked(&load);
+        Status { slots, busy_seconds: load.busy_seconds, min_idle: load.min_idle }
+    };
+    fs::write(results.join("status.json"), serde_json::to_string(&status)?).context("writing status.json")?;
+    send_results(&results)
+}
+
+/// Whether a path the manifest names is in the payload: relative, with no
+/// `..`, and not something Maestro could take for an option.
+fn in_payload(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('-') && Path::new(path).components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+}
+
+/// The UDID of the simulator of `slot` in `simctl`'s JSON: the one named
+/// `factory-sim-<slot>`, on the newest iOS runtime that has one.
+fn pool_device(json: &str, slot: u32) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let name = capacity::simulator_name(slot);
+    value
+        .get("devices")?
+        .as_object()?
+        .iter()
+        .filter_map(|(key, list)| Some((capacity::runtime_version(key)?, list.as_array()?)))
+        .flat_map(|(version, list)| list.iter().map(move |device| (version.clone(), device)))
+        .filter(|(_, device)| device.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+        .filter_map(|(version, device)| Some((version, device.get("udid")?.as_str()?.to_string())))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, udid)| udid)
+}
+
+/// Runs one slot's flows on its simulator, `udid`, and says how it ended.
+/// Its report and debug output go to `slot-<n>/` in `results`.
+fn run_slot(slot: &SlotFlows, udid: Option<String>, app: &Path, payload: &Path, results: &Path, leftovers: &Mutex<Leftovers>) -> SlotStatus {
+    let n = slot.slot;
+    let name = capacity::simulator_name(n);
+    let out = results.join(format!("slot-{n}"));
+    let exit = match udid {
+        None => {
+            say(&format!("slot {n}: there is no {name}"));
+            "no simulator".to_string()
+        }
+        Some(udid) => match start_simulator(&udid, app, leftovers) {
+            Err((exit, said)) => {
+                say(&format!("slot {n}: {name} {exit}: {said}"));
+                exit.to_string()
+            }
+            Ok(()) => {
+                say(&format!("slot {n}: {} flow(s) on {name}", slot.flows.len()));
+                let exit = run_maestro(&udid, &slot.flows, payload, &out, n, leftovers);
+                say(&format!("slot {n}: maestro exit {exit}"));
+                exit
+            }
+        },
+    };
+    SlotStatus { slot: n, exit, report: out.join("report.xml").is_file() }
+}
+
+/// Boots a simulator and installs the app on it. When it can't, the slot's
+/// exit, `did not boot` or `install failed`, and what `simctl` said.
+fn start_simulator(udid: &str, app: &Path, leftovers: &Mutex<Leftovers>) -> Result<(), (&'static str, String)> {
+    {
+        let mut left = locked(leftovers);
+        if left.cleaned {
+            return Err(("killed", "the share stopped first".to_string()));
+        }
+        left.simulators.push(udid.to_string());
+    }
+    // One that is booted already fails to boot. `bootstatus` says whether it is up.
+    let _ = simctl(&["boot", udid]);
+    simctl(&["bootstatus", udid]).map_err(|said| ("did not boot", said))?;
+    simctl(&[OsStr::new("install"), OsStr::new(udid), app.as_os_str()]).map_err(|said| ("install failed", said))
+}
+
+/// Runs `xcrun simctl`. The first line it wrote, when it failed.
+fn simctl<S: AsRef<OsStr>>(args: &[S]) -> Result<(), String> {
+    let out = Command::new("xcrun").arg("simctl").args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    Err(said.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no reason given").to_string())
+}
+
+/// Runs Maestro on one slot's flows from the payload, in a process group
+/// of its own so all of it can be killed. Its exit code, or `killed`.
+fn run_maestro(udid: &str, flows: &[String], payload: &Path, out: &Path, n: u32, leftovers: &Mutex<Leftovers>) -> String {
+    let _ = fs::create_dir_all(out);
+    let mut command = Command::new("maestro");
+    command
+        .args(["--device", udid, "test", "--format", "junit", "--output"])
+        .arg(out.join("report.xml"))
+        .arg("--debug-output")
+        .arg(out.join("debug"))
+        .args(flows)
+        .current_dir(payload)
+        .env("MAESTRO_CLI_NO_ANALYTICS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = {
+        let mut left = locked(leftovers);
+        if left.cleaned {
+            return "killed".to_string();
+        }
+        match command.spawn() {
+            Ok(child) => {
+                left.groups.push(child.id());
+                child
+            }
+            Err(e) => {
+                say(&format!("slot {n}: maestro did not start: {e}"));
+                return "did not start".to_string();
+            }
+        }
+    };
+    let pgid = child.id();
+    let prefix = format!("[{n}] ");
+    relay(child.stdout.take(), prefix.clone());
+    relay(child.stderr.take(), prefix);
+    let status = child.wait();
+    // What it left running in its group goes too, now, before the group's
+    // number could be given to another.
+    let mut left = locked(leftovers);
+    if let Some(at) = left.groups.iter().position(|&group| group == pgid) {
+        kill_group(left.groups.remove(at));
+    }
+    status.ok().and_then(|status| status.code()).map_or("killed".to_string(), |code| code.to_string())
+}
+
+/// Writes each line of a child's output to stderr after `prefix`, as it comes.
+fn relay<R: Read + Send + 'static>(from: Option<R>, prefix: String) {
+    if let Some(from) = from {
+        thread::spawn(move || {
+            for line in BufReader::new(from).split(b'\n').map_while(std::result::Result::ok) {
+                say(&format!("{prefix}{}", String::from_utf8_lossy(&line)));
+            }
+        });
+    }
+}
+
+/// A progress line on stderr, which the other Mac puts in its log. A
+/// stderr that is gone is no reason to stop.
+fn say(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
+/// How busy this Mac was during a share.
+struct Load {
+    busy_seconds: u32,
+    min_idle: u32,
+}
+
+/// Samples the CPU, ten seconds at a time, until `stop` is set.
+fn sample_cpu(load: Arc<Mutex<Load>>, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let Some(idle) = capacity::cpu_idle(SAMPLE_SECONDS) else {
+                thread::sleep(Duration::from_secs(SAMPLE_SECONDS.into()));
+                continue;
+            };
+            let mut load = locked(&load);
+            if idle < QUIET_IDLE {
+                load.busy_seconds += SAMPLE_SECONDS;
+            }
+            load.min_idle = load.min_idle.min(idle);
+        }
+    });
+}
+
+/// Streams the results folder to stdout as a tar. False when stdout went
+/// away: the other Mac is gone.
+fn send_results(results: &Path) -> Result<bool> {
+    let mut tar = Command::new("/usr/bin/tar").arg("-cf").arg("-").arg("-C").arg(results).arg(".").stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("starting tar")?;
+    let mut packed = tar.stdout.take().context("tar gave no output")?;
+    let mut out = io::stdout().lock();
+    if io::copy(&mut packed, &mut out).and_then(|_| out.flush()).is_err() {
+        // With nobody reading, it would wait forever.
+        let _ = tar.kill();
+        let _ = tar.wait();
+        return Ok(false);
+    }
+    if !tar.wait().context("waiting for tar")?.success() {
+        bail!("tar could not pack the results");
+    }
+    Ok(true)
+}
+
+/// What a share has started and must undo: Maestro's process groups, the
+/// simulators it booted, and its folder.
+#[derive(Default)]
+struct Leftovers {
+    groups: Vec<u32>,
+    simulators: Vec<String>,
+    folder: Option<PathBuf>,
+    /// Set by `clean`. Nothing new starts after it.
+    cleaned: bool,
+}
+
+impl Leftovers {
+    fn clean(&mut self) {
+        self.cleaned = true;
+        for pgid in self.groups.drain(..) {
+            kill_group(pgid);
+        }
+        for udid in self.simulators.drain(..) {
+            let _ = simctl(&["shutdown", &udid]);
+        }
+        if let Some(folder) = self.folder.take() {
+            // A Maestro just told to stop may still be writing in it.
+            for _ in 0..3 {
+                if fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// Cleans up a share's leftovers when dropped.
+struct Cleanup(Arc<Mutex<Leftovers>>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        locked(&self.0).clean();
+    }
+}
+
+/// `kill -TERM` to every process in a group.
+fn kill_group(pgid: u32) {
+    let _ = Command::new("/bin/kill").args(["-TERM", "--", &format!("-{pgid}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Watches for the other Mac to go. When the connection drops, sshd's
+/// session ends and this process is left to launchd, pid 1. Then it cleans
+/// up and exits 1, holding the leftovers so nothing new starts meanwhile.
+fn watch_parent(leftovers: Arc<Mutex<Leftovers>>) {
+    thread::spawn(move || loop {
+        thread::sleep(WATCH_EVERY);
+        if std::os::unix::process::parent_id() == 1 {
+            let mut left = locked(&leftovers);
+            if left.cleaned {
+                return;
+            }
+            say("the connection dropped, so the share stops");
+            left.clean();
+            std::process::exit(1);
+        }
+    });
+}
+
+/// A mutex's value, even when a thread panicked holding it.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -343,11 +735,28 @@ mod tests {
         let home = std::env::temp_dir().join(format!("factory-remote-share-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         assert!(!share_running(&home));
-        // Looking let the lock go, so it can be taken now.
-        let held = lock::try_acquire(&home, SHARE_LOCK).unwrap().expect("the lock is free after a look");
+        // Looking let the lock go, so it can be taken now. Another test may
+        // be starting a child process at this instant, and for a moment that
+        // child holds a copy of the lock's file. Allow for it, here and below.
+        let held = (0..50)
+            .find_map(|_| {
+                let held = lock::try_acquire(&home, SHARE_LOCK).unwrap();
+                if held.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                held
+            })
+            .expect("the lock is free after a look");
         assert!(share_running(&home));
         drop(held);
-        assert!(!share_running(&home));
+        let let_go = (0..50).any(|_| {
+            let free = !share_running(&home);
+            if !free {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            free
+        });
+        assert!(let_go);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -368,5 +777,52 @@ mod tests {
         let text = serde_json::to_string(&status).unwrap();
         assert_eq!(text, r#"{"slots":[{"slot":1,"exit":"0","report":true}],"busy_seconds":20,"min_idle":41}"#);
         assert_eq!(serde_json::from_str::<Status>(&text).unwrap(), status);
+    }
+
+    #[test]
+    fn a_manifest_is_checked_as_a_probe_is() {
+        let mut manifest = Manifest { protocol: PROTOCOL, xcode: "27B52".into(), runtime: "27.2".into(), maestro: "2.12.1".into(), app: "T.app".into(), slots: vec![] };
+        assert_eq!(mismatch(manifest.versions(), quiet().versions()), None);
+        manifest.maestro = "2.13.0".into();
+        manifest.runtime = "27.3".into();
+        assert_eq!(mismatch(manifest.versions(), quiet().versions()).as_deref(), Some("iOS 27.3 there, 27.2 here"));
+        manifest.protocol = 99;
+        assert_eq!(mismatch(manifest.versions(), quiet().versions()).as_deref(), Some("protocol 99 there, 1 here"));
+    }
+
+    #[test]
+    fn homebrew_goes_ahead_of_the_system_folders() {
+        assert_eq!(with_homebrew("/usr/bin:/bin:/usr/sbin:/sbin"), "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        // A folder put ahead of the system's on purpose, as a test's stubs are, stays ahead.
+        assert_eq!(with_homebrew("/stubs:/usr/bin:/bin"), "/stubs:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+        assert_eq!(with_homebrew(""), "/opt/homebrew/bin:/usr/local/bin");
+        // An empty entry would mean the working folder, so it goes.
+        assert_eq!(with_homebrew("::/usr/bin"), "/opt/homebrew/bin:/usr/local/bin:/usr/bin");
+    }
+
+    #[test]
+    fn a_slot_runs_on_its_simulator_of_the_newest_runtime() {
+        let json = r#"{"devices":{
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"name":"factory-sim-1","udid":"OLD-1"},{"name":"factory-sim-2","udid":"OLD-2"}],
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"factory-sim-1","udid":"NEW-1"},{"name":"factory-sim-10","udid":"NEW-10"},{"name":"iPhone 17","udid":"PHONE"}],
+            "com.apple.CoreSimulator.SimRuntime.watchOS-12-0":[{"name":"factory-sim-3","udid":"WATCH-3"}]}}"#;
+        assert_eq!(pool_device(json, 1).as_deref(), Some("NEW-1"));
+        // Only on an older runtime, it is that one.
+        assert_eq!(pool_device(json, 2).as_deref(), Some("OLD-2"));
+        assert_eq!(pool_device(json, 10).as_deref(), Some("NEW-10"));
+        // Not on an iOS runtime, or not there at all.
+        assert_eq!(pool_device(json, 3), None);
+        assert_eq!(pool_device(json, 4), None);
+        assert_eq!(pool_device("not json", 1), None);
+    }
+
+    #[test]
+    fn the_manifest_names_only_paths_in_the_payload() {
+        for path in ["T.app", "build/verify/T.app", ".maestro/a.yaml", "./a.yaml", ".maestro/-a.yaml"] {
+            assert!(in_payload(path), "{path}");
+        }
+        for path in ["", "/etc/hosts", "../a.yaml", ".maestro/../../a.yaml", "--output", "-a.yaml"] {
+            assert!(!in_payload(path), "{path}");
+        }
     }
 }
