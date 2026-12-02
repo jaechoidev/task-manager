@@ -10,7 +10,7 @@
 
 use super::prices::{cost, vendor_of, Prices};
 use super::state::{Call, IssueRow, Store};
-use super::{board, config::Config, editing, first_line, git, ledger, lock, providers, providers_edit, qualify, util};
+use super::{board, config::Config, editing, first_line, git, ledger, lock, providers, providers_edit, qualify, remote, util};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -305,7 +305,23 @@ fn schedule_json(home: &Path, store: &Store) -> Result<Value> {
         .iter()
         .map(|(provider, reading)| json!({ "provider": provider, "at": reading.at, "windows": reading.windows, "out_until": reading.out_until.filter(|until| *until > now) }))
         .collect();
-    Ok(json!({ "now": now, "schedulers": schedulers, "pools": pools, "out": out, "quota": quota }))
+    // Each lent Mac, with what it last answered and the run using it. The
+    // engine doesn't ask a Mac here: that is a full run's or a check's job.
+    let lent: Vec<Value> = config
+        .remote_simulators
+        .iter()
+        .map(|host| {
+            json!({
+                "host": host.host,
+                "user": host.user,
+                "slots": host.slots,
+                "paused": host.paused,
+                "last": remote::last_answer(home, &host.host),
+                "in_use": remote::in_use(home, &host.host),
+            })
+        })
+        .collect();
+    Ok(json!({ "now": now, "schedulers": schedulers, "pools": pools, "out": out, "quota": quota, "lent": lent }))
 }
 
 /// The providers file as `factory providers` shows it, with the jobs a
@@ -445,6 +461,32 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                 Some(row) => (200, log_json(&context.home, &row, request.query.get("file").map(String::as_str))),
                 None => return not_found(),
             },
+            ("POST", ["v1", "remote", host, action @ ("pause" | "resume")]) => {
+                let paused = *action == "pause";
+                if remote::set_paused(&context.home, host, paused)? {
+                    (200, json!({ "ok": true, "paused": paused }))
+                } else {
+                    (404, json!({ "error": format!("{host} is not in remote_simulators") }))
+                }
+            }
+            ("POST", ["v1", "remote", host, "check"]) => {
+                let Some(entry) = Config::load(&context.home)?.remote_simulators.into_iter().find(|known| known.host == *host) else {
+                    return Ok((404, json!({ "error": format!("{host} is not in remote_simulators") })));
+                };
+                // A run using it holds it, so asking would only disturb the
+                // share. Otherwise the probe takes seconds, and this server
+                // answers one request at a time: it runs on its own, and the
+                // answer reaches clients through the schedule.
+                if let Some(use_) = remote::in_use(&context.home, host) {
+                    (200, json!({ "ok": true, "in_use": use_ }))
+                } else {
+                    let home = context.home.clone();
+                    std::thread::spawn(move || {
+                        remote::check_now(&home, &entry);
+                    });
+                    (202, json!({ "ok": true, "checking": true }))
+                }
+            }
             ("POST", ["v1", "issues", owner, name, number, action @ ("retry" | "drop" | "stop")]) => {
                 let repo = format!("{owner}/{name}");
                 let (Some(row), Some(dir)) = (find(&store, owner, name, number)?, context.repos.get(&repo)) else {
@@ -660,6 +702,68 @@ mod tests {
     fn get(context: &Context_, path: &str) -> (u16, Value) {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         route(context, &Request { method: "GET", path, query: parse_query(query), body: "" })
+    }
+
+    fn post(context: &Context_, path: &str) -> (u16, Value) {
+        route(context, &Request { method: "POST", path, query: BTreeMap::new(), body: "" })
+    }
+
+    fn lent_home(name: &str, entry: &str) -> (PathBuf, Context_) {
+        let home = home(name);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.yaml"), format!("remote_simulators: [{entry}]\n")).unwrap();
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+        (home, context)
+    }
+
+    #[test]
+    fn the_schedule_lists_each_lent_mac() {
+        let (home, context) = lent_home("lent-schedule", "{ host: jae-macbook.local, user: r, slots: 3, paused: true }");
+        let answer = super::super::remote::LastAnswer { at: 5, lendable: false, why: Some("not quiet: CPU 41% idle".into()), probe: None };
+        super::super::remote::record_answer(&home, "jae-macbook.local", &answer).unwrap();
+        let _mark = super::super::remote::mark_in_use(&home, "jae-macbook.local", "o/r", 176).unwrap();
+        let (status, schedule) = get(&context, "/v1/schedule");
+        assert_eq!(status, 200, "{schedule}");
+        let lent = &schedule["lent"][0];
+        assert_eq!((lent["host"].as_str(), lent["user"].as_str(), lent["slots"].as_u64(), lent["paused"].as_bool()), (Some("jae-macbook.local"), Some("r"), Some(3), Some(true)), "{lent}");
+        assert_eq!(lent["last"]["why"], "not quiet: CPU 41% idle", "{lent}");
+        assert_eq!(lent["last"]["lendable"], false, "{lent}");
+        assert_eq!((lent["in_use"]["repo"].as_str(), lent["in_use"]["number"].as_u64()), (Some("o/r"), Some(176)), "{lent}");
+        assert_eq!(lent["in_use"]["pid"].as_u64(), Some(std::process::id() as u64), "{lent}");
+    }
+
+    #[test]
+    fn the_schedule_has_an_empty_lent_list_without_hosts() {
+        let home = home("lent-none");
+        priced(&home);
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+        let (_, schedule) = get(&context, "/v1/schedule");
+        assert_eq!(schedule["lent"], json!([]), "{schedule}");
+    }
+
+    #[test]
+    fn pause_and_resume_through_the_api() {
+        let (home, context) = lent_home("lent-pause", "{ host: jae-macbook.local, user: r, slots: 3 }");
+        let (status, body) = post(&context, "/v1/remote/jae-macbook.local/pause");
+        assert_eq!((status, body["paused"].as_bool()), (200, Some(true)), "{body}");
+        assert!(Config::load(&home).unwrap().remote_simulators[0].paused);
+        let (status, body) = post(&context, "/v1/remote/jae-macbook.local/resume");
+        assert_eq!((status, body["paused"].as_bool()), (200, Some(false)), "{body}");
+        assert!(!Config::load(&home).unwrap().remote_simulators[0].paused);
+        assert_eq!(post(&context, "/v1/remote/nope.local/pause").0, 404);
+        assert_eq!(post(&context, "/v1/remote/nope.local/check").0, 404);
+    }
+
+    #[test]
+    fn a_check_while_in_use_answers_without_contacting() {
+        let (home, context) = lent_home("lent-check", "{ host: jae-macbook.local, user: r, slots: 3 }");
+        let _mark = super::super::remote::mark_in_use(&home, "jae-macbook.local", "o/r", 176).unwrap();
+        let (status, body) = post(&context, "/v1/remote/jae-macbook.local/check");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["in_use"]["number"].as_u64(), Some(176), "{body}");
+        // Nothing was asked of the Mac, so no answer was recorded.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(super::super::remote::last_answer(&home, "jae-macbook.local").is_none());
     }
 
     #[test]

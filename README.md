@@ -321,6 +321,9 @@ It is generated from the state database and the run files, with no LLM call, and
 | `POST /v1/issues/<owner>/<repo>/<n>/retry` | Starts `factory retry` for the issue |
 | `POST /v1/issues/<owner>/<repo>/<n>/drop` | Runs `factory drop` for the issue |
 | `POST /v1/issues/<owner>/<repo>/<n>/stop` | Runs `factory stop` for the issue: 200 once stopped, 409 when nothing was running it |
+| `POST /v1/remote/<host>/pause` | Pauses a lent Mac, as `factory remote pause`: full runs leave it alone. 404 for a host not in `remote_simulators` |
+| `POST /v1/remote/<host>/resume` | Lends a paused Mac again, as `factory remote resume` |
+| `POST /v1/remote/<host>/check` | Asks a lent Mac for its probe now. 200 with `in_use` when a run is using it, without asking. Otherwise 202, and the answer shows in `/v1/schedule`'s `lent` list once it comes, within about 15 s |
 
 The two commands and the workflow need a checkout: give `serve` one `--repo-dir` per repository.
 
