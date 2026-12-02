@@ -181,11 +181,9 @@ impl Bench {
         run(command, stdin)
     }
 
-    /// A copy of the program, at `<name>/factory` with this mode. On macOS a
-    /// program file that was opened for writing can be killed the next time
-    /// it starts, so the Mac's check, which opens its own file to see whether
-    /// it can, never runs the one cargo built. Each run that finds its file
-    /// writable gets a fresh copy.
+    /// A copy of the program, at `<name>/factory` with this mode, so the
+    /// Mac's check can find its own file writable or not. The one cargo
+    /// built is left alone, since the other tests run it at the same time.
     fn factory_copy(&self, name: &str, mode: u32) -> PathBuf {
         fs::create_dir_all(self.path(name)).unwrap();
         let copy = self.path(&format!("{name}/factory"));
@@ -427,3 +425,23 @@ fn check_on_the_mac_fails_on_a_readable_home() {
     assert_eq!(line(&output, "FAIL: the key file"), Some(format!("FAIL: the key file {} is missing", key.display())), "{}", text(&output));
 }
 
+
+#[test]
+fn checking_a_writable_binary_leaves_it_runnable() {
+    // On macOS a program file opened for writing can be killed the next
+    // time it starts. The check asks whether it could write the file
+    // without opening it, so the same file starts again.
+    let bench = Bench::new("check-runnable");
+    fs::create_dir_all(bench.path("Users/runner")).unwrap();
+    fs::write(bench.path("key"), "k\n").unwrap();
+    let writable = bench.factory_copy("writable", 0o755);
+    for run in 1..=2 {
+        let output = bench.mac_check(&writable);
+        assert_eq!(output.status.code(), Some(1), "run {run}: {:?} {}", output.status, text(&output));
+        assert!(stdout(&output).contains(&format!("FAIL: the binary {} is writable", writable.display())), "run {run}: {}", text(&output));
+    }
+    let mut again = Command::new(&writable);
+    again.arg("--version");
+    let version = run(again, None);
+    assert_eq!(version.status.code(), Some(0), "{:?} {}", version.status, text(&version));
+}

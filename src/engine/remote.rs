@@ -1063,17 +1063,27 @@ fn other_homes(users: &Path, user: &str) -> (bool, String) {
     }
 }
 
-/// Whether this user can't write a file: opening it to append fails.
-/// Nothing is written. A missing file fails the check. With what was
-/// found, in words.
+/// Whether this user can't write a file, as the system answers it, ACLs
+/// included. A missing file fails the check. With what was found, in words.
 ///
-/// On macOS, a program file that opens can be killed the next time it
-/// starts. Only one this user can write opens, and that fails the check.
+/// It asks with `access`, without opening the file: on macOS, a program
+/// file opened for writing can be killed the next time it starts, which
+/// would break the forced command on a Mac set up wrong.
 fn not_writable(what: &str, path: &Path) -> (bool, String) {
-    match fs::OpenOptions::new().append(true).open(path) {
-        Ok(_) => (false, format!("{what} {} is writable", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (false, format!("{what} {} is missing", path.display())),
-        Err(_) => (true, format!("{what} {} is not writable", path.display())),
+    extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const W_OK: std::ffi::c_int = 2;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return (false, format!("{what} {} can't be checked", path.display()));
+    };
+    // SAFETY: `name` is a valid C string that outlives the call, and `access` keeps no pointer to it.
+    if unsafe { access(name.as_ptr(), W_OK) } == 0 {
+        return (false, format!("{what} {} is writable", path.display()));
+    }
+    match io::Error::last_os_error().kind() {
+        io::ErrorKind::NotFound => (false, format!("{what} {} is missing", path.display())),
+        _ => (true, format!("{what} {} is not writable", path.display())),
     }
 }
 
