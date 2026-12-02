@@ -429,6 +429,14 @@ const VERIFY: &str = r#"#!/bin/sh
 # simulator slots it holds as one line of verify.slots.
 echo "$*" >> "$STUB_DIR/verify.args"
 echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
+# Whether the engine offered its flows runner, one line per call.
+echo "${FACTORY_FLOWS_RUNNER:+runner}" >> "$STUB_DIR/verify.runner"
+# With STUB_FULL=runner, every full call hands the flows to that runner,
+# as app-template's verify.sh does.
+if [ $# -eq 0 ] && [ "$STUB_FULL" = "runner" ]; then
+  "$FACTORY_FLOWS_RUNNER" --app build/T.app --devices U1,U2 --report build/verify/report.xml --debug-output build/verify/debug .maestro
+  exit $?
+fi
 # With STUB_RED_REPORT set, red mode leaves the report a real `--red` run
 # leaves: flow a failed, as a new flow must before development.
 if [ "$1" = "--red" ]; then
@@ -1283,6 +1291,57 @@ fn a_full_run_reads_only_the_report_it_wrote() {
     assert!(prompt.contains("at the `full` step"), "{prompt}");
     assert!(!prompt.contains("now run in every round"), "{prompt}");
     assert!(!prompt.contains("Maestro also reported"), "{prompt}");
+}
+
+/// A Maestro that passes every flow file it's given, in one second each.
+const MAESTRO: &str = r#"#!/bin/sh
+out=""; flows=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift 2 ;;
+    --device|--debug-output|--format) shift 2 ;;
+    test) shift ;;
+    *) flows="$flows $1"; shift ;;
+  esac
+done
+{
+  echo '<testsuites><testsuite name="Test Suite">'
+  for f in $flows; do
+    stem=$(basename "$f" .yaml)
+    echo "<testcase id=\"$stem\" name=\"$stem\" file=\"$f\" time=\"1.0\" status=\"SUCCESS\"/>"
+  done
+  echo '</testsuite></testsuites>'
+} > "$out"
+"#;
+
+#[test]
+fn the_scoped_full_run_gets_the_flows_runner() {
+    let trial = flows_trial("flows-runner", &queued_workflow(), ISSUE_BODY, &["a", "b"]);
+    executable(&trial.dir.join("bin/maestro"), MAESTRO);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green"), ("STUB_FULL", "runner")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    // Raw, not through `stub()`: a full call's line is empty.
+    let args = fs::read_to_string(trial.dir.join("stub/verify.args")).unwrap_or_default();
+    let runner = fs::read_to_string(trial.dir.join("stub/verify.runner")).unwrap_or_default();
+    let calls: Vec<(&str, &str)> = args.lines().zip(runner.lines()).collect();
+    assert_eq!(calls.len(), args.lines().count(), "{args}\n{runner}");
+    assert!(calls.iter().any(|(args, _)| args.is_empty()), "no full run: {args}");
+    for (args, offered) in &calls {
+        assert_eq!(*offered, if args.is_empty() { "runner" } else { "" }, "{args:?}: {runner}");
+    }
+    assert!(text.contains("  full: 2 flows, about 30 s each on 2 simulators"), "{text}");
+    assert!(trial.dir.join("home/flow-times/o__r.json").is_file(), "{text}");
+}
+
+#[test]
+fn an_old_workflow_never_gets_the_flows_runner() {
+    let trial = Trial::build("flows-runner-old", &github_workflow(2), ISSUE_BODY);
+    let (output, text) = trial.run_to_github("right-first-time", "green", &[]);
+    assert!(output.status.success(), "{text}");
+    let runner = fs::read_to_string(trial.dir.join("stub/verify.runner")).unwrap_or_default();
+    assert!(runner.lines().count() > 0, "verify never ran: {text}");
+    assert!(!runner.contains("runner"), "{text}");
 }
 
 /// Scoped rounds and a full run, followed on GitHub: the shape the merge

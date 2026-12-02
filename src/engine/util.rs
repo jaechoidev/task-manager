@@ -64,9 +64,22 @@ pub fn run_id() -> String {
     format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
 }
 
+/// A value as one word for `/bin/sh`, whatever it holds.
+pub fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::civil;
+    use super::{civil, sh_quote};
+
+    #[test]
+    fn sh_quote_keeps_a_value_whole_in_sh() {
+        assert_eq!(sh_quote("/a b/c"), "'/a b/c'");
+        let tricky = "it's $HOME `x`";
+        let out = std::process::Command::new("/bin/sh").args(["-c", &format!("printf %s {}", sh_quote(tricky))]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), tricky);
+    }
 
     #[test]
     fn calendar_dates() {

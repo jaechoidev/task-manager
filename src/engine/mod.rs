@@ -1538,6 +1538,25 @@ impl Run<'_> {
         let stem = format!("{:02}-{}{}", index + 1, step.name, self.round_tag());
         let stdout = self.run_dir.join(format!("{stem}.stdout.log"));
         let stderr = self.run_dir.join(format!("{stem}.stderr.log"));
+        // The full run of a scoped workflow hands its flows to `factory flows
+        // run` when verify.sh asks, which splits them across the simulators
+        // by past times. The runner's summary lines come back through a file.
+        let summary = self.run_dir.join(format!("{stem}.flows.log"));
+        if full && self.verify_plan == VerifyPlan::IssueFlowsThenAll {
+            let runner = self.run_dir.join(format!("{stem}.flows-runner"));
+            let exe = std::env::current_exe().context("finding this program, for the flows runner")?;
+            let script = format!(
+                "#!/bin/sh\nexec {} flows run --repo {} --issue {} --step {} --summary {} \"$@\"\n",
+                util::sh_quote(&exe.display().to_string()),
+                util::sh_quote(&self.repo),
+                self.issue.number,
+                util::sh_quote(&step.name),
+                util::sh_quote(&summary.display().to_string()),
+            );
+            std::fs::write(&runner, script).with_context(|| format!("writing {}", runner.display()))?;
+            std::fs::set_permissions(&runner, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+            env.push(("FACTORY_FLOWS_RUNNER".into(), runner.display().to_string()));
+        }
         println!("  {}: running {command}", step.name);
         let outcome = proc::run(&proc::Spec {
             program: "/bin/sh",
@@ -1551,6 +1570,11 @@ impl Run<'_> {
             unset: Vec::new(),
         })?;
         drop(held);
+        if let Ok(lines) = std::fs::read_to_string(&summary) {
+            for line in lines.lines() {
+                println!("  {line}");
+            }
+        }
         let passed = outcome.ok();
         let files = [None, None, Some(stdout.as_path()), Some(stderr.as_path())];
         self.record(step, &step.name, 1, if passed { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
