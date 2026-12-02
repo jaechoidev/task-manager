@@ -1,6 +1,6 @@
 # Lending the MacBook's simulators to full runs
 
-Status: approach A chosen by Jae, 2026-12-01. Not yet approved.
+Status: approved by Jae, 2026-12-01. Not built yet.
 
 ## Why
 
