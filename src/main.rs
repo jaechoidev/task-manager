@@ -329,7 +329,8 @@ enum FlowsCommand {
     /// run one Maestro per simulator, and leave one JUnit report. Exits 1
     /// when any flow failed or left no result
     Run {
-        /// The built app. verify.sh has installed it on every device already
+        /// The built app, relative to the working folder. verify.sh has
+        /// installed it on every device already. A lent Mac gets a copy
         #[arg(long)]
         app: PathBuf,
         /// Simulator UDIDs, comma-separated
@@ -560,9 +561,8 @@ fn run() -> Result<bool> {
             Ok(repo::passed(&checks))
         }
 
-        // The app is for a share on another Mac. Here verify.sh installed it.
-        Top::Flows { command: FlowsCommand::Run { app: _, devices, report, debug_output, repo, issue, step, summary, flows } } => {
-            engine::shards::run_flows(&engine::shards::RunFlows { devices, report, debug_output, repo, issue, step, summary, flows })
+        Top::Flows { command: FlowsCommand::Run { app, devices, report, debug_output, repo, issue, step, summary, flows } } => {
+            engine::shards::run_flows(&engine::shards::RunFlows { app, devices, report, debug_output, repo, issue, step, summary, flows })
         }
         Top::Skills { command: SkillsCommand::Check { repo } } => {
             let (branch, drift) = skills::status(&repo)?;

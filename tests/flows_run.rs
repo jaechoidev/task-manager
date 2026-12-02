@@ -1,13 +1,19 @@
 //! `factory flows run`: one Maestro per simulator, by past flow times, with
 //! one report at the end. Maestro is a stub that writes a JUnit report for
-//! the flows it's given.
+//! the flows it's given. A lent "MacBook" is `factory remote serve` behind a
+//! stub `ssh`, with a home and stub tools of its own.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 const MAESTRO: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 2.12.1
+  exit 0
+fi
 printf '%s\n' "$*" >> "$STUB_LOG/maestro"
 device=""; out=""; flows=""
 while [ $# -gt 0 ]; do
@@ -42,25 +48,151 @@ echo "ran$flows on $device"
 exit $code
 "#;
 
+/// Lists `factory-sim-1` to `-3` on iOS 27.2. Logs every call. Both Macs have it.
+const XCRUN: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_LOG/xcrun"
+if [ "$*" = "simctl list devices available -j" ]; then
+  cat <<'EOF'
+{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[
+  {"name":"factory-sim-1","udid":"UDID-1","state":"Shutdown","isAvailable":true},
+  {"name":"factory-sim-2","udid":"UDID-2","state":"Shutdown","isAvailable":true},
+  {"name":"factory-sim-3","udid":"UDID-3","state":"Shutdown","isAvailable":true}]}}
+EOF
+fi
+exit 0
+"#;
+
+/// The Studio's Xcode.
+const XCODEBUILD: &str = "#!/bin/sh\necho 'Xcode 27.2'\necho 'Build version 27B52'\n";
+
+/// The MacBook's Xcode: the Studio's, unless `STUB_MAC_XCODE` says another.
+const MAC_XCODEBUILD: &str = "#!/bin/sh\necho 'Xcode 27.2'\necho \"Build version ${STUB_MAC_XCODE:-27B52}\"\n";
+
+/// 82% idle, in two samples a second apart, like `top -l 2` but quicker.
+const TOP: &str = "#!/bin/sh\necho 'CPU usage: 10.0% user, 8.0% sys, 82.0% idle'\nsleep 1\necho 'CPU usage: 10.0% user, 8.0% sys, 82.0% idle'\n";
+
+/// Memory pressure level 1, normal.
+const SYSCTL: &str = "#!/bin/sh\necho 1\n";
+
+/// The MacBook's Maestro: says its version, or runs the flows it's given,
+/// which must be in its working folder, the share's payload. It fails
+/// `STUB_MAC_FAIL` with the text `STUB_MAC_FAIL_TEXT`. `STUB_MAC_SLEEP`
+/// makes it wait first.
+const MAC_MAESTRO: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 2.12.1
+  exit 0
+fi
+printf '%s\n' "$*" >> "$STUB_LOG/maestro"
+device=""; out=""; debug=""; flows=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --device) device="$2"; shift 2 ;;
+    --output) out="$2"; shift 2 ;;
+    --debug-output) debug="$2"; shift 2 ;;
+    --format) shift 2 ;;
+    test) shift ;;
+    *) flows="$flows $1"; shift ;;
+  esac
+done
+if [ -n "${STUB_MAC_SLEEP:-}" ]; then
+  sleep "$STUB_MAC_SLEEP"
+fi
+for f in $flows; do
+  [ -f "$f" ] || { echo "no flow $f in $(pwd)" >&2; exit 1; }
+done
+mkdir -p "$debug"
+echo "ran on $device" > "$debug/maestro.log"
+code=0
+{
+  echo "<?xml version='1.0' encoding='UTF-8'?>"
+  echo '<testsuites><testsuite name="Test Suite">'
+  for f in $flows; do
+    stem=$(basename "$f" .yaml)
+    if [ "$f" = "${STUB_MAC_FAIL:-}" ]; then
+      code=1
+      echo "<testcase id=\"$stem\" name=\"$stem\" file=\"$f\" time=\"1.0\" status=\"ERROR\"><failure>$STUB_MAC_FAIL_TEXT</failure></testcase>"
+    else
+      echo "<testcase id=\"$stem\" name=\"$stem\" file=\"$f\" time=\"1.0\" status=\"SUCCESS\"/>"
+    fi
+  done
+  echo '</testsuite></testsuites>'
+} > "$out"
+echo "ran$flows on $device"
+exit $code
+"#;
+
+/// Stands in for `ssh` to the MacBook. It runs `factory remote serve` there
+/// for the command in its last argument, as the forced command would, with
+/// the MacBook's home, its stubs first on a forced command's `PATH`, and its
+/// own log and temporary folder. `STUB_SSH` makes it fail as `ssh` does:
+/// `refused`, `hang`, or `drop-after-start`, where the connection drops once
+/// the share's first Maestro has started. `silent` fails saying nothing, and
+/// `garbled` answers with what isn't a probe.
+const SSH: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_LOG/ssh"
+for last; do :; done
+case "${STUB_SSH:-}" in
+  refused)
+    echo "ssh: connect to host m port 22: Connection refused" >&2
+    exit 255 ;;
+  hang)
+    exec sleep 60 ;;
+  silent)
+    exit 3 ;;
+  garbled)
+    echo "Welcome to m"
+    exit 0 ;;
+esac
+if [ "${STUB_SSH:-}" = "drop-after-start" ] && [ "$last" = run ]; then
+  env SSH_ORIGINAL_COMMAND="$last" FACTORY_HOME="$STUB_MAC_HOME" PATH="$STUB_MAC_PATH" STUB_LOG="$STUB_MAC_LOG" TMPDIR="$STUB_MAC_TMP" \
+    "$STUB_FACTORY" remote serve <&0 > /dev/null &
+  serve=$!
+  i=0
+  while [ ! -s "$STUB_MAC_LOG/maestro" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  kill $serve
+  echo "Connection to m closed by remote host." >&2
+  exit 255
+fi
+exec env SSH_ORIGINAL_COMMAND="$last" FACTORY_HOME="$STUB_MAC_HOME" PATH="$STUB_MAC_PATH" STUB_LOG="$STUB_MAC_LOG" TMPDIR="$STUB_MAC_TMP" \
+  "$STUB_FACTORY" remote serve
+"#;
+
+fn executable(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 struct Bench {
     dir: PathBuf,
 }
 
 impl Bench {
-    /// A repository with flows a to d, a stub maestro and an empty home.
+    /// A repository with flows a to d and a built app, stub tools, an empty
+    /// home, and a MacBook that is not lent until `lend` says so.
     fn new(name: &str) -> Bench {
         let dir = std::env::temp_dir().join(format!("factory-flows-run-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        for sub in ["repo/.maestro", "bin", "log", "home"] {
+        for sub in ["repo/.maestro", "repo/build/T.app", "bin", "log", "home", "mac/bin", "mac/log", "mac/home", "mac/tmp"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         for flow in ["a", "b", "c", "d"] {
             fs::write(dir.join(format!("repo/.maestro/{flow}.yaml")), "appId: t\n---\n- launchApp\n").unwrap();
         }
-        let maestro = dir.join("bin/maestro");
-        fs::write(&maestro, MAESTRO).unwrap();
-        fs::set_permissions(&maestro, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("repo/build/T.app/Info.plist"), "<plist/>").unwrap();
+        for (tool, script) in [("maestro", MAESTRO), ("xcrun", XCRUN), ("xcodebuild", XCODEBUILD), ("top", TOP), ("sysctl", SYSCTL)] {
+            executable(&dir.join("bin").join(tool), script);
+        }
+        for (tool, script) in [("maestro", MAC_MAESTRO), ("xcrun", XCRUN), ("xcodebuild", MAC_XCODEBUILD), ("top", TOP), ("sysctl", SYSCTL)] {
+            executable(&dir.join("mac/bin").join(tool), script);
+        }
+        executable(&dir.join("ssh"), SSH);
         Bench { dir }
+    }
+
+    /// Lends the MacBook, `m`, with three simulators.
+    fn lend(&self) {
+        fs::write(self.dir.join("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
     }
 
     fn history(&self, json: &str) {
@@ -76,6 +208,12 @@ impl Bench {
             .env("PATH", path)
             .env("FACTORY_HOME", self.dir.join("home"))
             .env("STUB_LOG", self.dir.join("log"))
+            .env("FACTORY_SSH", self.dir.join("ssh"))
+            .env("STUB_FACTORY", env!("CARGO_BIN_EXE_factory"))
+            .env("STUB_MAC_HOME", self.dir.join("mac/home"))
+            .env("STUB_MAC_PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.dir.join("mac/bin").display()))
+            .env("STUB_MAC_LOG", self.dir.join("mac/log"))
+            .env("STUB_MAC_TMP", self.dir.join("mac/tmp"))
             .args(["flows", "run", "--app", "build/T.app", "--report", "build/verify/report.xml", "--debug-output", "build/verify/debug"])
             .args(args);
         for (key, value) in env {
@@ -86,8 +224,18 @@ impl Bench {
         (output, text)
     }
 
+    /// The Studio's Maestro calls.
     fn calls(&self) -> Vec<String> {
-        fs::read_to_string(self.dir.join("log/maestro")).unwrap_or_default().lines().map(str::to_string).collect()
+        self.log("log/maestro")
+    }
+
+    /// The MacBook's Maestro calls.
+    fn mac_calls(&self) -> Vec<String> {
+        self.log("mac/log/maestro")
+    }
+
+    fn log(&self, rel: &str) -> Vec<String> {
+        fs::read_to_string(self.dir.join(rel)).unwrap_or_default().lines().map(str::to_string).collect()
     }
 
     fn report(&self) -> String {
@@ -103,6 +251,17 @@ const PAST: &str = r#"{"flows":{".maestro/a.yaml":[60.0],".maestro/b.yaml":[50.0
 
 fn exists(path: &Path) -> bool {
     path.exists()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Whether every flow, a to d, is in these Maestro calls, and no other.
+fn all_flows_in(calls: &[String]) -> bool {
+    let mut ran: Vec<&str> = calls.iter().flat_map(|call| call.split(' ')).filter(|word| word.ends_with(".yaml")).collect();
+    ran.sort();
+    ran == [".maestro/a.yaml", ".maestro/b.yaml", ".maestro/c.yaml", ".maestro/d.yaml"]
 }
 
 #[test]
@@ -181,4 +340,163 @@ fn no_repo_means_no_history() {
     assert!(output.status.success(), "{text}");
     assert!(!exists(&bench.path("home/flow-times")), "{text}");
     assert_eq!(bench.report().matches("<testcase ").count(), 4);
+}
+
+/// What every lending case runs: flows a to d, on two simulators here.
+const FULL: &[&str] = &["--devices", "U1,U2", "--repo", "o/r", "--step", "full", ".maestro"];
+
+/// A bench with the past times and the MacBook lent.
+fn lent_bench(name: &str) -> Bench {
+    let bench = Bench::new(name);
+    bench.history(PAST);
+    bench.lend();
+    bench
+}
+
+#[test]
+fn a_lent_host_runs_its_share_and_one_report_comes_back() {
+    let bench = lent_bench("lent");
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 60 s each on 4 simulators (2 here, 2 lent by m)"), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    assert!(bench.path("repo/build/verify/shards/m-1.xml").is_file(), "{text}");
+    assert!(bench.path("repo/build/verify/debug/m-1/maestro.log").is_file(), "{text}");
+
+    // Ties go to the Studio: a and b ran here, c and d on the MacBook,
+    // each from the payload, each on its own pool simulator.
+    let (here, there) = (bench.calls(), bench.mac_calls());
+    assert_eq!(here.len(), 2, "{here:?}");
+    assert!(here.iter().any(|call| call.ends_with(" .maestro/a.yaml")) && here.iter().any(|call| call.ends_with(" .maestro/b.yaml")), "{here:?}");
+    assert!(there.iter().any(|call| call.starts_with("--device UDID-1 ") && call.ends_with(" .maestro/c.yaml")), "{there:?}");
+    assert!(there.iter().any(|call| call.starts_with("--device UDID-2 ") && call.ends_with(" .maestro/d.yaml")), "{there:?}");
+    // The MacBook's progress reaches this run's output under its name.
+    assert!(stdout(&output).contains("[m] "), "{text}");
+
+    // Every ssh uses the engine's own key and known hosts.
+    let home = bench.path("home").display().to_string();
+    let options = format!("-i {home}/remote/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes -o UserKnownHostsFile={home}/remote/known_hosts -o ServerAliveInterval=10 -o ServerAliveCountMax=3 r@m");
+    assert_eq!(bench.log("log/ssh"), [format!("{options} probe"), format!("{options} run")]);
+
+    // The history says which Mac ran each flow.
+    let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
+    let host = |flow: &str| history["outcomes"][flow][0]["host"].as_str().unwrap_or_default().to_string();
+    assert_eq!([host(".maestro/a.yaml"), host(".maestro/c.yaml")], ["here", "m"], "{history}");
+    assert_eq!(history["outcomes"][".maestro/c.yaml"][0]["passed"], true, "{history}");
+}
+
+#[test]
+fn remote_login_off_runs_here_alone() {
+    let bench = lent_bench("refused");
+    let (output, text) = bench.run(FULL, &[("STUB_SSH", "refused")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not lent: Remote Login off"), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 90 s each on 2 simulators\n"), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
+}
+
+#[test]
+fn a_hung_probe_runs_here_alone_within_the_deadline() {
+    let bench = lent_bench("hang");
+    let started = Instant::now();
+    let (output, text) = bench.run(FULL, &[("STUB_SSH", "hang")]);
+    assert!(started.elapsed() < Duration::from_secs(30), "took {:?}: {text}", started.elapsed());
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not lent: no answer in 5 s"), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert_eq!(bench.report().matches("status=\"SUCCESS\"").count(), 4);
+}
+
+#[test]
+fn a_dropped_share_reruns_here() {
+    let bench = lent_bench("dropped");
+    // The MacBook's Maestros are still running when the connection drops.
+    let (output, text) = bench.run(FULL, &[("STUB_SSH", "drop-after-start"), ("STUB_MAC_SLEEP", "3")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m's share was lost after"), "{text}");
+    assert!(stdout(&output).contains("so its 2 flows run here"), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    // a and b on the first pass, then c and d again, here.
+    let here = bench.calls();
+    assert_eq!(here.len(), 4, "{here:?}");
+    assert!(all_flows_in(&here), "{here:?}");
+    assert!(bench.path("repo/build/verify/shards/rerun-1.xml").is_file(), "{text}");
+}
+
+#[test]
+fn a_tool_mismatch_runs_here_alone() {
+    let bench = lent_bench("mismatch");
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_XCODE", "27B60")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not lent: Xcode 27B60 there, 27B52 here"), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
+}
+
+// The split sends c to the MacBook: a and b, the longest, go to the
+// Studio's two simulators, which win ties.
+
+#[test]
+fn a_real_failure_on_the_host_counts() {
+    let bench = lent_bench("real");
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_FAIL", ".maestro/c.yaml"), ("STUB_MAC_FAIL_TEXT", "Element not found: x")]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"ERROR\"").count(), 1, "{report}");
+    assert!(report.contains("name=\"c\" file=\".maestro/c.yaml\" time=\"1.0\" status=\"ERROR\"><failure>Element not found: x</failure>"), "{report}");
+    assert!(!text.contains("run here") && !text.contains("runs here"), "{text}");
+    assert_eq!(bench.calls().len(), 2, "{:?}", bench.calls());
+}
+
+#[test]
+fn a_driver_failure_on_the_host_reruns_here() {
+    let bench = lent_bench("driver");
+    let failure = "iOS driver not ready in time, consider increasing timeout";
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_FAIL", ".maestro/c.yaml"), ("STUB_MAC_FAIL_TEXT", failure)]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: .maestro/c.yaml failed on m because Maestro couldn't drive its simulator, so it runs here"), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    assert!(!report.contains(failure), "{report}");
+    let here = bench.calls();
+    assert_eq!(here.len(), 3, "{here:?}");
+    assert!(here[2].ends_with(" .maestro/c.yaml"), "{here:?}");
+    // The history has both: the MacBook's failure, then the Studio's pass.
+    let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
+    let outcomes = &history["outcomes"][".maestro/c.yaml"];
+    assert_eq!((outcomes[0]["host"].as_str(), &outcomes[0]["passed"]), (Some("m"), &serde_json::Value::Bool(false)), "{history}");
+    assert_eq!((outcomes[1]["host"].as_str(), &outcomes[1]["passed"]), (Some("here"), &serde_json::Value::Bool(true)), "{history}");
+}
+
+#[test]
+fn a_busy_host_is_not_lent() {
+    let bench = lent_bench("busy");
+    // Held the way `lock::try_acquire` holds it, by another full run.
+    fs::create_dir_all(bench.path("home/locks")).unwrap();
+    let lock = fs::File::create(bench.path("home/locks/remote-m.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not lent: busy with another full run"), "{text}");
+    assert!(bench.log("log/ssh").is_empty(), "{:?}", bench.log("log/ssh"));
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    drop(lock);
+}
+
+#[test]
+fn a_probe_that_fails_quietly_or_garbled_says_so() {
+    let bench = lent_bench("probe-words");
+    for (mode, why) in [("silent", "the probe failed (exit 3)"), ("garbled", "its probe answer couldn't be read")] {
+        let (output, text) = bench.run(FULL, &[("STUB_SSH", mode)]);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(stdout(&output).contains(&format!("full: m not lent: {why}\n")), "{mode}: {text}");
+    }
+    assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
 }

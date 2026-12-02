@@ -1,22 +1,31 @@
 //! Splitting a full run's flows across simulators by how long each took
-//! before, and putting their Maestro reports back together.
+//! before, here and on Macs lent to the run, and putting their Maestro
+//! reports back together.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{flows, state, util};
+use super::config::{Config, RemoteHost};
+use super::remote::{self, Manifest, Probe, SlotFlows};
+use super::{flows, lock, state, util};
 
-/// How many past times of a flow the history keeps.
+/// How many past times and outcomes of a flow the history keeps.
 const KEPT: usize = 5;
 /// The expected time of a flow when nothing at all is known, in seconds.
 const UNKNOWN: f64 = 30.0;
+/// Where a flow ran, in the history, when it ran on this Mac.
+const HERE: &str = "here";
+/// A lent Mac below 50% idle for longer than this during its share, in
+/// seconds, may have been too slow for a flow that failed there.
+const BUSY_SECONDS: u32 = 60;
 
 /// One `<testcase>` of a Maestro JUnit report.
 #[derive(Debug, Clone)]
@@ -29,8 +38,6 @@ pub struct Case {
     /// The whole element, self-closing or with its body.
     pub xml: String,
     /// The text of its first `<failure>` or `<error>`. Empty when it passed.
-    // Only the tests read it until a lent Mac's failures are sorted by it.
-    #[allow(dead_code)]
     pub failure: String,
 }
 
@@ -137,11 +144,31 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-/// The last times of each flow of one repository, in seconds, by the flow's
-/// path relative to the repository.
+/// The last times of each flow of one repository, in seconds, and where it
+/// ran and whether it passed, by the flow's path relative to the repository.
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct History {
     pub flows: BTreeMap<String, Vec<f64>>,
+    /// Files from before lending have none.
+    #[serde(default)]
+    pub outcomes: BTreeMap<String, Vec<Outcome>>,
+}
+
+/// Where a flow ran, `here` or the lent Mac's name, and whether it passed.
+/// Every Mac counts the same in the split. These let a speed factor be
+/// added later, and show a flow that fails on one Mac only.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Outcome {
+    pub host: String,
+    pub passed: bool,
+}
+
+/// Keeps the last five.
+fn keep_last<T>(list: &mut Vec<T>) {
+    if list.len() > KEPT {
+        let extra = list.len() - KEPT;
+        list.drain(..extra);
+    }
 }
 
 impl History {
@@ -170,10 +197,14 @@ impl History {
     pub fn record(&mut self, file: &str, seconds: f64) {
         let times = self.flows.entry(file.to_string()).or_default();
         times.push(seconds);
-        if times.len() > KEPT {
-            let extra = times.len() - KEPT;
-            times.drain(..extra);
-        }
+        keep_last(times);
+    }
+
+    /// Adds where a flow ran and whether it passed, keeping the last five.
+    pub fn record_outcome(&mut self, file: &str, host: &str, passed: bool) {
+        let outcomes = self.outcomes.entry(file.to_string()).or_default();
+        outcomes.push(Outcome { host: host.to_string(), passed });
+        keep_last(outcomes);
     }
 
     /// A flow's expected time: the median of its own times, or for a flow
@@ -208,13 +239,13 @@ pub fn split(flows: &[(String, f64)], shards: usize) -> Vec<Vec<String>> {
     lists
 }
 
-/// One report out of several: every `<testcase>` of each, as it was. A flow
-/// that never ran has no case here: it says nothing about the code, and the
+/// One report out of several reports' cases, each as it was. A flow that
+/// never ran has no case here: it says nothing about the code, and the
 /// engine carries into later rounds the flows this report says failed.
-pub fn merge(reports: &[String]) -> String {
+pub fn merge<'a>(kept: impl IntoIterator<Item = &'a Case>) -> String {
     let (mut tests, mut failures, mut time) = (0usize, 0usize, 0.0f64);
     let mut body = String::new();
-    for case in reports.iter().flat_map(|report| cases(report)) {
+    for case in kept {
         tests += 1;
         if !case.passed {
             failures += 1;
@@ -230,6 +261,8 @@ pub fn merge(reports: &[String]) -> String {
 /// What `factory flows run` is asked to do. `verify.sh` has built the app
 /// and installed it on every device by now.
 pub struct RunFlows {
+    /// The built app, relative to the working folder. A lent Mac gets a copy.
+    pub app: PathBuf,
     /// Simulator UDIDs, one Maestro each.
     pub devices: Vec<String>,
     pub report: PathBuf,
@@ -290,8 +323,169 @@ fn run_whole(opts: &RunFlows, dir: &str) -> Result<bool> {
     Ok(command.status().context("starting maestro")?.success())
 }
 
-/// Runs the flows on the devices, one Maestro each, split by past times,
-/// and leaves one report. True when every flow passed.
+/// `its 3 flows run here`, or `its 1 flow runs here`.
+fn theirs_run_here(count: usize) -> String {
+    format!("its {} here", if count == 1 { "1 flow runs".to_string() } else { format!("{count} flows run") })
+}
+
+/// A Mac lent to this run, held for it by its lock on this Mac.
+struct Lent {
+    host: RemoteHost,
+    /// How many of its simulators to use.
+    slots: u32,
+    /// This Mac's probe, whose versions the share must match.
+    ours: Probe,
+    _lock: lock::Held,
+}
+
+/// The Macs in this machine's config that can take a share of this run,
+/// each checked as "When a host is lent" says. Each that can't says why,
+/// and its lock is let go. Nothing about lending fails the run.
+fn lend(home: &Path, opts: &RunFlows, label: &str) -> Result<Vec<Lent>> {
+    let hosts = match Config::load(home) {
+        Ok(config) => config.remote_simulators,
+        Err(e) => {
+            note(opts, &format!("{label}: no Mac lent: {e:#}"))?;
+            return Ok(Vec::new());
+        }
+    };
+    let mut asked = Vec::new();
+    for host in hosts {
+        match lock::try_acquire(home, &format!("remote-{}", host.host)) {
+            Ok(Some(held)) => asked.push((host, held)),
+            Ok(None) => note(opts, &format!("{label}: {} not lent: busy with another full run", host.host))?,
+            Err(e) => note(opts, &format!("{label}: {} not lent: {e:#}", host.host))?,
+        }
+    }
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    // This Mac's own probe takes seconds too, so it runs alongside theirs.
+    let (ours, theirs) = thread::scope(|scope| {
+        let ours = scope.spawn(|| remote::local_probe(home));
+        let theirs: Vec<_> = asked.iter().map(|(host, _)| scope.spawn(move || remote::probe_host(home, host))).collect();
+        let theirs: Vec<Result<Probe, String>> = theirs.into_iter().map(|probe| probe.join().unwrap_or_else(|_| Err("its probe panicked".to_string()))).collect();
+        (ours.join(), theirs)
+    });
+    let ours = ours.map_err(|_| anyhow!("this Mac's probe panicked"))?;
+    let mut lent = Vec::new();
+    for ((host, lock), theirs) in asked.into_iter().zip(theirs) {
+        match theirs.and_then(|theirs| remote::lendable(&theirs, &ours, host.slots)) {
+            Ok(slots) => lent.push(Lent { host, slots, ours: ours.clone(), _lock: lock }),
+            Err(why) => note(opts, &format!("{label}: {} not lent: {why}", host.host))?,
+        }
+    }
+    Ok(lent)
+}
+
+/// A simulator of the split: one of this Mac's devices, or a slot of the
+/// lent Mac at that place in the list of lent Macs.
+#[derive(Clone, Copy)]
+enum Place {
+    Here,
+    Lent(usize, u32),
+}
+
+/// What one lent Mac is sent.
+struct Share<'a> {
+    lent: &'a Lent,
+    manifest: Manifest,
+    /// Every flow of the share.
+    flows: Vec<String>,
+    /// The folders those flows are in, which go with them.
+    dirs: Vec<PathBuf>,
+    /// Where its results come back.
+    results: PathBuf,
+    deadline: Duration,
+}
+
+/// One Maestro's part of the run: its flows, where it ran, and how it ended.
+struct Shard {
+    /// As the log names it: `simulator 2`, `simulator 2's rerun`, or `m's simulator 1`.
+    name: String,
+    /// `here`, or the lent Mac's name, for the history.
+    host: String,
+    flows: Vec<String>,
+    /// Its JUnit report, when it left one.
+    report: Option<String>,
+    /// Maestro's exit code, `killed`, or why Maestro never ran.
+    exit: String,
+}
+
+/// What a share's payload carries of the repository besides the app: the
+/// whole folder each of its flows is in, for the subflows and files they
+/// use. A folder inside another goes with that one. A flow at the top goes alone.
+fn flow_dirs(flows: &[String]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = flows
+        .iter()
+        .map(|flow| match Path::new(flow).parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => PathBuf::from(flow),
+        })
+        .collect();
+    // A folder sorts before what is in it.
+    dirs.sort();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !kept.iter().any(|outer| dir.starts_with(outer)) {
+            kept.push(dir);
+        }
+    }
+    kept
+}
+
+/// The flow a lent Mac's case failed on for the lent Mac's own reasons:
+/// Maestro couldn't drive its simulator. That flow reruns here.
+fn driver_lost(case: &Case, flows: &[String], cwd: &Path) -> Option<String> {
+    if case.passed || !remote::macbook_own(&case.failure) {
+        return None;
+    }
+    file_of(case, flows, cwd)
+}
+
+/// Runs one Maestro on each of this Mac's devices that has flows in
+/// `lists`, all at once, and waits for them. `again` is the rerun of flows
+/// a lent Mac lost. The children stay in this process group, so a step's
+/// timeout, which kills the group, ends them too.
+fn run_here(opts: &RunFlows, lists: &[Vec<String>], shard_dir: &Path, again: bool) -> Result<Vec<Shard>> {
+    let mut running = Vec::new();
+    for (i, list) in lists.iter().enumerate().filter(|(_, list)| !list.is_empty()) {
+        let n = i + 1;
+        let (output, debug, prefix, name) = if again {
+            (shard_dir.join(format!("rerun-{n}.xml")), format!("rerun-{n}"), format!("[rerun {n}] "), format!("simulator {n}'s rerun"))
+        } else {
+            (shard_dir.join(format!("{n}.xml")), format!("sim-{n}"), format!("[{n}] "), format!("simulator {n}"))
+        };
+        let mut child = Command::new("maestro")
+            .args(["--device", &opts.devices[i], "test", "--format", "junit", "--output"])
+            .arg(&output)
+            .arg("--debug-output")
+            .arg(opts.debug_output.join(debug))
+            .args(list)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("starting maestro")?;
+        let relays = [relay(child.stdout.take(), prefix.clone(), false), relay(child.stderr.take(), prefix.clone(), true)];
+        running.push((child, relays, output, prefix, Shard { name, host: HERE.to_string(), flows: list.clone(), report: None, exit: String::new() }));
+    }
+    let mut shards = Vec::new();
+    for (mut child, relays, output, prefix, mut shard) in running {
+        let status = child.wait().context("waiting for maestro")?;
+        for relay in relays.into_iter().flatten() {
+            let _ = relay.join();
+        }
+        shard.exit = status.code().map_or("killed".to_string(), |code| code.to_string());
+        println!("{prefix}maestro exit: {}", shard.exit);
+        shard.report = std::fs::read_to_string(&output).ok();
+        shards.push(shard);
+    }
+    Ok(shards)
+}
+
+/// Runs the flows on the devices, one Maestro each, and on the simulators
+/// of any Mac lent to the run, split by past times, and leaves one report.
+/// True when every flow passed.
 pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     if opts.devices.is_empty() {
         bail!("no simulator to run on: --devices is empty");
@@ -331,13 +525,28 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let home = util::home()?;
     let mut history = opts.repo.as_deref().map(|repo| History::load(&home, repo)).unwrap_or_default();
     let timed: Vec<(String, f64)> = flows.iter().map(|flow| (flow.clone(), history.expected(flow))).collect();
-    let lists = split(&timed, opts.devices.len());
+    let label = opts.step.as_deref().unwrap_or("flows");
+    // With no more flows than devices here, every flow goes to one of them.
+    let lent = if flows.len() > opts.devices.len() { lend(&home, opts, label)? } else { Vec::new() };
+
+    // This Mac's devices come first, so ties go to them, then each lent Mac's slots.
+    let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
+    let lists = split(&timed, places.len());
     let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
     let longest = lists.iter().map(|list| list.iter().map(|flow| history.expected(flow)).sum::<f64>()).fold(0.0, f64::max);
-    let label = opts.step.as_deref().unwrap_or("flows");
-    note(opts, &format!("{label}: {}, about {} s each on {}", plural(flows.len(), "flow"), longest.round() as u64, plural(used.len(), "simulator")))?;
+    let lent_by: Vec<String> = lent
+        .iter()
+        .enumerate()
+        .filter_map(|(h, lent)| {
+            let given = used.iter().filter(|&&i| matches!(places[i], Place::Lent(of, _) if of == h)).count();
+            (given > 0).then(|| format!("{given} lent by {}", lent.host.host))
+        })
+        .collect();
+    let here = used.iter().filter(|&&i| matches!(places[i], Place::Here)).count();
+    let bracket = if lent_by.is_empty() { String::new() } else { format!(" ({here} here, {})", lent_by.join(", ")) };
+    note(opts, &format!("{label}: {}, about {} s each on {}{bracket}", plural(flows.len(), "flow"), longest.round() as u64, plural(used.len(), "simulator")))?;
     if let (Some(repo), Some(issue), Some(step)) = (&opts.repo, opts.issue, &opts.step) {
-        let detail = format!("running every flow on {}", plural(used.len(), "simulator"));
+        let detail = std::iter::once(format!("running every flow on {}", plural(used.len(), "simulator"))).chain(lent_by.iter().cloned()).collect::<Vec<_>>().join(", ");
         state::Store::open(&home)?.set_stage(repo, issue, step, "running", Some(&detail))?;
     }
 
@@ -345,45 +554,123 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let shard_dir = opts.report.parent().unwrap_or(Path::new(".")).join("shards");
     let _ = std::fs::remove_dir_all(&shard_dir);
     std::fs::create_dir_all(&shard_dir).with_context(|| format!("creating {}", shard_dir.display()))?;
-    let mut running = Vec::new();
-    for &i in &used {
-        let output = shard_dir.join(format!("{}.xml", i + 1));
-        // The children stay in this process group, so a step's timeout,
-        // which kills the group, ends them too.
-        let mut child = Command::new("maestro")
-            .args(["--device", &opts.devices[i], "test", "--format", "junit", "--output"])
-            .arg(&output)
-            .arg("--debug-output")
-            .arg(opts.debug_output.join(format!("sim-{}", i + 1)))
-            .args(&lists[i])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("starting maestro")?;
-        let prefix = format!("[{}] ", i + 1);
-        let relays = [relay(child.stdout.take(), prefix.clone(), false), relay(child.stderr.take(), prefix, true)];
-        running.push((i, child, output, relays));
-    }
-    let mut reports = Vec::new();
-    let mut exits: BTreeMap<usize, String> = BTreeMap::new();
-    for (i, mut child, output, relays) in running {
-        let status = child.wait().context("waiting for maestro")?;
-        for relay in relays.into_iter().flatten() {
-            let _ = relay.join();
-        }
-        let exit = status.code().map_or("killed".to_string(), |code| code.to_string());
-        println!("[{}] maestro exit: {exit}", i + 1);
-        exits.insert(i, exit);
-        if let Ok(text) = std::fs::read_to_string(&output) {
-            reports.push(text);
-        }
-    }
 
-    let all: Vec<Case> = reports.iter().flat_map(|report| cases(report)).collect();
+    // A lent Mac given no flows is sent nothing.
+    let shares: Vec<Share> = lent
+        .iter()
+        .enumerate()
+        .filter_map(|(h, lent)| {
+            let slots: Vec<SlotFlows> = used
+                .iter()
+                .filter_map(|&i| match places[i] {
+                    Place::Lent(of, slot) if of == h => Some(SlotFlows { slot, flows: lists[i].clone() }),
+                    _ => None,
+                })
+                .collect();
+            if slots.is_empty() {
+                return None;
+            }
+            let planned = slots.iter().map(|slot| slot.flows.iter().map(|flow| history.expected(flow)).sum::<f64>()).fold(0.0, f64::max);
+            let flows: Vec<String> = slots.iter().flat_map(|slot| slot.flows.iter().cloned()).collect();
+            let versions = &lent.ours;
+            let manifest = Manifest { protocol: remote::PROTOCOL, xcode: versions.xcode.clone(), runtime: versions.runtime.clone(), maestro: versions.maestro.clone(), app: opts.app.display().to_string(), slots };
+            Some(Share { lent, manifest, dirs: flow_dirs(&flows), flows, results: opts.debug_output.join(format!("{}-share", lent.host.host)), deadline: remote::deadline(planned) })
+        })
+        .collect();
+
+    // The shares start first, then this Mac's Maestros.
+    let (mut shards, sent) = thread::scope(|scope| {
+        let sending: Vec<_> = shares
+            .iter()
+            .map(|share| {
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    let result = remote::send_share(&home, &share.lent.host, &share.manifest, &opts.app, &share.dirs, &share.results, share.deadline);
+                    (result, started.elapsed())
+                })
+            })
+            .collect();
+        let here = run_here(opts, &lists[..opts.devices.len()], &shard_dir, false);
+        let sent: Vec<_> = sending.into_iter().map(|share| share.join().unwrap_or_else(|_| (Err("its thread panicked".to_string()), Duration::ZERO))).collect();
+        here.map(|here| (here, sent))
+    })?;
+
+    // What a lent Mac lost runs here once this Mac's own Maestros are done:
+    // a whole share, a simulator that left no report, and each flow Maestro
+    // couldn't drive its simulator for.
+    let mut rerun: Vec<String> = Vec::new();
+    for (share, (result, took)) in shares.iter().zip(sent) {
+        let host = &share.lent.host.host;
+        let status = match result {
+            Ok(status) => status,
+            Err(why) => {
+                note(opts, &format!("{label}: {host}'s share was lost after {} s ({why}), so {}", took.as_secs_f64().round() as u64, theirs_run_here(share.flows.len())))?;
+                rerun.extend(share.flows.iter().cloned());
+                continue;
+            }
+        };
+        let mut failed_for_real = false;
+        for slot in &share.manifest.slots {
+            let n = slot.slot;
+            let from = share.results.join(format!("slot-{n}"));
+            let Ok(report) = std::fs::read_to_string(from.join("report.xml")) else {
+                note(opts, &format!("{label}: {host}'s simulator {n} left no result, so {}", theirs_run_here(slot.flows.len())))?;
+                rerun.extend(slot.flows.iter().cloned());
+                continue;
+            };
+            // Next to this Mac's own, where the developer looks.
+            std::fs::write(shard_dir.join(format!("{host}-{n}.xml")), &report).with_context(|| format!("writing {host}'s report for simulator {n}"))?;
+            let debug = opts.debug_output.join(format!("{host}-{n}"));
+            let _ = std::fs::remove_dir_all(&debug);
+            let _ = std::fs::rename(from.join("debug"), &debug);
+            for case in cases(&report).iter().filter(|case| !case.passed) {
+                match driver_lost(case, &flows, &cwd) {
+                    Some(flow) => {
+                        note(opts, &format!("{label}: {flow} failed on {host} because Maestro couldn't drive its simulator, so it runs here"))?;
+                        rerun.push(flow);
+                    }
+                    None => failed_for_real = true,
+                }
+            }
+            let exit = status.slots.iter().find(|done| done.slot == n).map_or("unknown".to_string(), |done| done.exit.clone());
+            shards.push(Shard { name: format!("{host}'s simulator {n}"), host: host.clone(), flows: slot.flows.clone(), report: Some(report), exit });
+        }
+        if failed_for_real && status.busy_seconds > BUSY_SECONDS {
+            note(opts, &format!("{label}: {host} was busy during its share (CPU {}% idle)", status.min_idle))?;
+        }
+    }
+    let reruns = if rerun.is_empty() {
+        Vec::new()
+    } else {
+        let timed: Vec<(String, f64)> = rerun.iter().map(|flow| (flow.clone(), history.expected(flow))).collect();
+        run_here(opts, &split(&timed, opts.devices.len()), &shard_dir, true)?
+    };
+
+    // Each flow's latest result stands: the rerun's over a lent Mac's. A
+    // lent Mac's own failure is dropped, but the history keeps it.
+    let mut kept: Vec<(Option<String>, Case)> = Vec::new();
+    for shard in shards.iter().chain(&reruns) {
+        for case in shard.report.as_deref().map(cases).unwrap_or_default() {
+            let file = file_of(&case, &flows, &cwd);
+            let dropped = shard.host != HERE && driver_lost(&case, &flows, &cwd).is_some();
+            if let Some(file) = &file {
+                history.record_outcome(file, &shard.host, case.passed);
+                if let (false, Some(seconds)) = (dropped, case.seconds) {
+                    history.record(file, seconds);
+                }
+                if !dropped {
+                    kept.retain(|(earlier, _)| earlier.as_ref() != Some(file));
+                }
+            }
+            if !dropped {
+                kept.push((file, case));
+            }
+        }
+    }
     let mut missing: Vec<&String> = Vec::new();
     let mut passed = true;
     for flow in &flows {
-        let mine: Vec<&Case> = all.iter().filter(|case| file_of(case, &flows, &cwd).as_deref() == Some(flow.as_str())).collect();
+        let mine: Vec<&Case> = kept.iter().filter(|(file, _)| file.as_deref() == Some(flow.as_str())).map(|(_, case)| case).collect();
         if mine.is_empty() {
             missing.push(flow);
             passed = false;
@@ -391,14 +678,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             passed = false;
         }
     }
-    std::fs::write(&opts.report, merge(&reports)).with_context(|| format!("writing {}", opts.report.display()))?;
+    std::fs::write(&opts.report, merge(kept.iter().map(|(_, case)| case))).with_context(|| format!("writing {}", opts.report.display()))?;
 
     if let Some(repo) = &opts.repo {
-        for case in &all {
-            if let (Some(file), Some(seconds)) = (file_of(case, &flows, &cwd), case.seconds) {
-                history.record(&file, seconds);
-            }
-        }
         // A history that can't be saved only makes the next split less even.
         if let Err(e) = history.save(&home, repo) {
             eprintln!("the flow times were not saved: {e:#}");
@@ -406,11 +688,12 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     }
     // Flows that never ran fail the run but are no failure of the code, so
     // they're named last, where the developer and the engine's log see them.
-    for &i in &used {
-        let none: Vec<&str> = lists[i].iter().filter(|flow| missing.contains(flow)).map(String::as_str).collect();
+    // A flow sent to the rerun is named by the rerun, if at all.
+    let first = shards.iter().map(|shard| (shard, rerun.as_slice()));
+    for (shard, gone_again) in first.chain(reruns.iter().map(|shard| (shard, &[] as &[String]))) {
+        let none: Vec<&str> = shard.flows.iter().filter(|flow| missing.contains(flow) && !gone_again.contains(flow)).map(String::as_str).collect();
         if !none.is_empty() {
-            let exit = exits.get(&i).map_or("unknown", String::as_str);
-            note(opts, &format!("{label}: simulator {} left no result (maestro exit {exit}), so {} didn't run: {}", i + 1, plural(none.len(), "flow"), none.join(", ")))?;
+            note(opts, &format!("{label}: {} left no result (maestro exit {}), so {} didn't run: {}", shard.name, shard.exit, plural(none.len(), "flow"), none.join(", ")))?;
         }
     }
     Ok(passed)
@@ -499,6 +782,34 @@ mod tests {
     }
 
     #[test]
+    fn history_keeps_where_each_flow_ran_and_loads_older_files() {
+        let home = scratch("outcomes");
+        let file = home.join("flow-times/o__r.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // A file from before lending has no outcomes.
+        std::fs::write(&file, r#"{"flows":{".maestro/a.yaml":[12.5]}}"#).unwrap();
+        let mut history = History::load(&home, "o/r");
+        assert_eq!(history.flows[".maestro/a.yaml"], vec![12.5]);
+        assert!(history.outcomes.is_empty());
+        for (host, passed) in [("here", true), ("m", false), ("here", true), ("m", true), ("here", false), ("m", true)] {
+            history.record_outcome(".maestro/a.yaml", host, passed);
+        }
+        let kept: Vec<(&str, bool)> = history.outcomes[".maestro/a.yaml"].iter().map(|o| (o.host.as_str(), o.passed)).collect();
+        assert_eq!(kept, [("m", false), ("here", true), ("m", true), ("here", false), ("m", true)]);
+        history.save(&home, "o/r").unwrap();
+        assert_eq!(History::load(&home, "o/r").outcomes, history.outcomes);
+    }
+
+    #[test]
+    fn a_share_carries_the_folders_its_flows_are_in() {
+        let flows = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let dirs = |list: &[&str]| flow_dirs(&flows(list)).into_iter().map(|d| d.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(dirs(&[".maestro/b.yaml", ".maestro/a.yaml"]), [".maestro"]);
+        // A folder inside another goes with it. A flow at the top goes alone.
+        assert_eq!(dirs(&[".maestro/sub/c.yaml", ".maestro/a.yaml", "other/d.yaml", "top.yaml"]), [".maestro", "other", "top.yaml"]);
+    }
+
+    #[test]
     fn a_corrupt_or_missing_history_is_empty_and_saves_whole() {
         let home = scratch("history");
         assert!(History::load(&home, "o/r").flows.is_empty());
@@ -528,7 +839,7 @@ mod tests {
         let two = r#"<testsuites><testsuite name="Test Suite" tests="1">
     <testcase id="b" name="b" file=".maestro/b.yaml" time="2.0" status="SUCCESS"></testcase>
 </testsuite></testsuites>"#;
-        let merged = merge(&[one.to_string(), two.to_string()]);
+        let merged = merge(&cases(one).into_iter().chain(cases(two)).collect::<Vec<_>>());
         assert_eq!(merged.matches("<testcase ").count(), 2, "{merged}");
         assert_eq!(merged.matches("status=\"SUCCESS\"").count(), 2, "{merged}");
         assert!(merged.starts_with("<?xml") && merged.contains("<testsuites>") && merged.trim_end().ends_with("</testsuites>"), "{merged}");

@@ -432,8 +432,9 @@ echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
 # Whether the engine offered its flows runner, one line per call.
 echo "${FACTORY_FLOWS_RUNNER:+runner}" >> "$STUB_DIR/verify.runner"
 # With STUB_FULL=runner, every full call hands the flows to that runner,
-# as app-template's verify.sh does.
+# as app-template's verify.sh does once it has built the app.
 if [ $# -eq 0 ] && [ "$STUB_FULL" = "runner" ]; then
+  mkdir -p build/T.app
   "$FACTORY_FLOWS_RUNNER" --app build/T.app --devices U1,U2 --report build/verify/report.xml --debug-output build/verify/debug .maestro
   exit $?
 fi
@@ -1294,7 +1295,12 @@ fn a_full_run_reads_only_the_report_it_wrote() {
 }
 
 /// A Maestro that passes every flow file it's given, in one second each.
+/// It is 2.12.1.
 const MAESTRO: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 2.12.1
+  exit 0
+fi
 out=""; flows=""; device=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -1350,6 +1356,58 @@ fn flows_a_lost_simulator_never_ran_are_named_not_carried() {
     // Flow b went to the lost simulator: it is named, never carried.
     assert!(text.contains("  full: simulator 2 left no result (maestro exit 1), so 1 flow didn't run: .maestro/b.yaml"), "{text}");
     assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml"], "{text}");
+}
+
+/// Lists `factory-sim-1` to `-3` on iOS 27.2.
+const XCRUN_POOL: &str = r#"#!/bin/sh
+if [ "$*" = "simctl list devices available -j" ]; then
+  echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"factory-sim-1","udid":"UDID-1"},{"name":"factory-sim-2","udid":"UDID-2"},{"name":"factory-sim-3","udid":"UDID-3"}]}}'
+fi
+exit 0
+"#;
+
+/// Stands in for `ssh` to a MacBook: runs `factory remote serve` for the
+/// command in its last argument, with the MacBook's home and `PATH`.
+const SSH_TO_MAC: &str = r#"#!/bin/sh
+for last; do :; done
+exec env SSH_ORIGINAL_COMMAND="$last" FACTORY_HOME="$STUB_MAC_HOME" PATH="$STUB_MAC_PATH" TMPDIR="$STUB_MAC_TMP" "$STUB_FACTORY" remote serve
+"#;
+
+#[test]
+fn a_lent_mac_shows_in_the_engine_log() {
+    let trial = flows_trial("lent-mac", WORKFLOW_WITH_FULL_RUN, ISSUE_KEEPING_A_FLOW, &["a", "b", "c", "d", "e"]);
+    // Both Macs run these tools: Xcode 27B52, iOS 27.2, Maestro 2.12.1, quiet.
+    let bin = trial.dir.join("bin");
+    executable(&bin.join("maestro"), MAESTRO);
+    executable(&bin.join("xcrun"), XCRUN_POOL);
+    executable(&bin.join("xcodebuild"), "#!/bin/sh\necho 'Build version 27B52'\n");
+    executable(&bin.join("top"), "#!/bin/sh\necho 'CPU usage: 82.0% idle'\nsleep 1\necho 'CPU usage: 82.0% idle'\n");
+    executable(&bin.join("sysctl"), "#!/bin/sh\necho 1\n");
+    executable(&trial.dir.join("ssh"), SSH_TO_MAC);
+    for dir in ["mac-home", "mac-tmp"] {
+        fs::create_dir_all(trial.dir.join(dir)).unwrap();
+    }
+    fs::write(trial.dir.join("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
+    let (ssh, mac_home, mac_tmp) = (trial.dir.join("ssh"), trial.dir.join("mac-home"), trial.dir.join("mac-tmp"));
+    let mac_path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display());
+    let env = [
+        ("STUB_DEV", "right-first-time"),
+        ("STUB_REVIEW", "approve"),
+        ("STUB_FULL", "runner"),
+        ("FACTORY_SSH", ssh.to_str().unwrap()),
+        ("STUB_FACTORY", env!("CARGO_BIN_EXE_factory")),
+        ("STUB_MAC_HOME", mac_home.to_str().unwrap()),
+        ("STUB_MAC_PATH", &mac_path),
+        ("STUB_MAC_TMP", mac_tmp.to_str().unwrap()),
+    ];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("  full: 5 flows, about 30 s each on 5 simulators (2 here, 3 lent by m)"), "{text}");
+    // Each of the MacBook's three simulators sent its report back.
+    let shards = trial.dir.join("home/worktrees/o__r/issue-7/build/verify/shards");
+    for n in 1..=3 {
+        assert!(shards.join(format!("m-{n}.xml")).is_file(), "no m-{n}.xml: {text}");
+    }
 }
 
 #[test]

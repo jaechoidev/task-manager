@@ -310,6 +310,17 @@ fn a_wrong_protocol_or_tool_is_refused() {
 }
 
 #[test]
+fn a_flow_maestro_would_read_options_from_is_refused() {
+    let bench = Bench::new("at-file");
+    let payload = bench.payload(&manifest(1, "27B52").replace(r#"".maestro/b.yaml""#, r#""@.maestro/b.yaml""#));
+    let output = bench.serve("run", Some(&payload));
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stderr(&output), "refused: @.maestro/b.yaml is not in the payload\n");
+    assert!(bench.log("maestro").is_empty(), "{}", bench.log("maestro"));
+    assert!(bench.share_folders().is_empty(), "{:?}", bench.share_folders());
+}
+
+#[test]
 fn a_second_share_is_refused_while_one_runs() {
     let bench = Bench::new("busy");
     // Held the way `lock::try_acquire` holds it, by this other process.

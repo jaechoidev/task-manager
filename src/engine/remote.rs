@@ -3,11 +3,8 @@
 //! The Mac that runs the engine asks the other over SSH what it has, the
 //! probe, and lends it a share of a full run's flows only when both run the
 //! same tools and it is quiet. This holds those checks, the files the two
-//! exchange, and how a lent Mac's failures are told from the app's.
-
-// `factory remote serve` and the full run's share are what call these. Until
-// both are in, the tests are their only users.
-#![allow(dead_code)]
+//! exchange, both ends of the `ssh`, and how a lent Mac's failures are told
+//! from the app's.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -16,15 +13,16 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::config::RemoteHost;
 use super::{capacity, lock};
 
 /// The version of what the two Macs say to each other. Both must have the same.
@@ -48,6 +46,16 @@ const SYSTEM: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// How often a share looks whether the other Mac is still there.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 
+/// How long the probe may take, from the Mac that asks. Then its `ssh` is killed.
+const PROBE_DEADLINE: Duration = Duration::from_secs(15);
+
+/// How long an `ssh`'s output may go on after the `ssh` ended: only as long
+/// as something it started still holds the pipe.
+const AFTER_SSH: Duration = Duration::from_secs(2);
+
+/// How long unpacking a share's results may go on after its `ssh` ended.
+const UNPACKING: Duration = Duration::from_secs(30);
+
 /// The length of each CPU sample a share takes while it runs, in seconds.
 const SAMPLE_SECONDS: u32 = 10;
 
@@ -62,8 +70,9 @@ const DRIVER_FAILURES: &[&str] = &[
     "iOS driver not ready in time",
 ];
 
-/// A Mac's answer to the probe, one JSON line. A tool that is missing
-/// leaves its field empty.
+/// A Mac's answer to the probe, one JSON line. A tool that is missing or
+/// fails leaves its version empty. A failed `top` gives `cpu_idle` 0, and a
+/// failed `sysctl` gives `memory` `unknown`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Probe {
     pub protocol: u32,
@@ -140,12 +149,19 @@ impl Manifest {
 }
 
 /// The first of the versions that differs between the other Mac's, `there`,
-/// and this one's, `here`, in words. `None` when they all match.
+/// and this one's, `here`, in words. `None` when they all match. A tool
+/// that couldn't be read on either Mac matches nothing.
 fn mismatch(there: Versions, here: Versions) -> Option<String> {
     if there.0 != here.0 {
         return Some(format!("protocol {} there, {} here", there.0, here.0));
     }
-    ["Xcode", "iOS", "Maestro"].into_iter().zip(there.1.into_iter().zip(here.1)).find(|(_, (there, here))| there != here).map(|(tool, (there, here))| format!("{tool} {there} there, {here} here"))
+    let said = |version: &str| if version.is_empty() { "unknown".to_string() } else { version.to_string() };
+    for (tool, (theirs, ours)) in ["Xcode", "iOS", "Maestro"].into_iter().zip(there.1.into_iter().zip(here.1)) {
+        if theirs.is_empty() || ours.is_empty() || theirs != ours {
+            return Some(format!("{tool} {} there, {} here", said(theirs), said(ours)));
+        }
+    }
+    None
 }
 
 /// Why `serve` would not do what it was asked. It exits 2 with `refused: <why>`.
@@ -285,6 +301,163 @@ pub fn deadline(planned_seconds: f64) -> Duration {
     Duration::from_secs((2.0 * planned_seconds.max(0.0) + 120.0).ceil() as u64)
 }
 
+/// The `ssh` to a lent Mac that asks it for `what`, `probe` or `run`. It
+/// uses the engine's own key and known hosts, never the account's. The
+/// program is `$FACTORY_SSH` when that is set, as the tests set it.
+fn ssh(home: &Path, host: &RemoteHost, what: &str) -> Command {
+    let program = std::env::var_os("FACTORY_SSH").filter(|value| !value.is_empty()).unwrap_or_else(|| "ssh".into());
+    let dir = home.join("remote");
+    let mut command = Command::new(program);
+    command
+        .arg("-i")
+        .arg(dir.join("id_ed25519"))
+        .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", "-o"])
+        .arg(format!("UserKnownHostsFile={}", dir.join("known_hosts").display()))
+        .args(["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"])
+        .arg(format!("{}@{}", host.user, host.host))
+        .arg(what);
+    command
+}
+
+/// Asks a lent Mac for its probe. Past 15 s its `ssh` is killed. The error
+/// is why the Mac can't be lent, in words.
+pub fn probe_host(home: &Path, host: &RemoteHost) -> Result<Probe, String> {
+    let mut child = ssh(home, host, "probe").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ssh did not start: {e}"))?;
+    // Both are read as they come, so neither can fill up and stall the other.
+    let (answer, said) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
+    let Some(status) = wait_until(&mut child, Instant::now() + PROBE_DEADLINE) else {
+        return Err(unreachable_why("", true));
+    };
+    let (answer, said) = (answer.recv_timeout(AFTER_SSH).unwrap_or_default(), said.recv_timeout(AFTER_SSH).unwrap_or_default());
+    if !status.success() {
+        let why = unreachable_why(&said, false);
+        return Err(if why.is_empty() { format!("the probe failed (exit {})", exit_of(status)) } else { why });
+    }
+    serde_json::from_str(&last_line(&answer)).map_err(|_| "its probe answer couldn't be read".to_string())
+}
+
+/// Sends a share to a lent Mac and brings its results back into
+/// `results_dir`, which is emptied first and keeps the manifest sent.
+///
+/// The payload is the manifest, the app and the folders the flows are in,
+/// at their paths here: `app` and `flow_dirs` are relative to the working
+/// folder. `tar` streams it into the `ssh`, and the results come back
+/// through another. What the lent Mac says on stderr goes to stdout after
+/// `[<host>] `, as it comes. Past `deadline` the `ssh` is killed. It stays
+/// in this process group, so a step's timeout ends it too.
+///
+/// The error is why the share was lost.
+pub fn send_share(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flow_dirs: &[PathBuf], results_dir: &Path, deadline: Duration) -> Result<Status, String> {
+    let ends = Instant::now() + deadline;
+    let _ = fs::remove_dir_all(results_dir);
+    fs::create_dir_all(results_dir).map_err(|e| format!("creating {}: {e}", results_dir.display()))?;
+    let text = serde_json::to_string(manifest).map_err(|e| format!("writing the manifest: {e}"))?;
+    fs::write(results_dir.join("manifest.json"), text).map_err(|e| format!("writing the manifest: {e}"))?;
+
+    let not_started = |what: &str, e: io::Error| format!("{what} did not start: {e}");
+    let mut connection = Ended(ssh(home, host, "run").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| not_started("ssh", e))?);
+    let (to_ssh, from_ssh) = (connection.0.stdin.take(), connection.0.stdout.take());
+    let said = relay_last(connection.0.stderr.take(), format!("[{}] ", host.host));
+    let (Some(to_ssh), Some(from_ssh)) = (to_ssh, from_ssh) else {
+        return Err("ssh gave no pipes".to_string());
+    };
+    let _pack = Ended(
+        Command::new("/usr/bin/tar")
+            .arg("-cf")
+            .arg("-")
+            .arg(app)
+            .args(flow_dirs)
+            .arg("-C")
+            .arg(results_dir)
+            .arg("manifest.json")
+            .stdin(Stdio::null())
+            .stdout(to_ssh)
+            .spawn()
+            .map_err(|e| not_started("tar", e))?,
+    );
+    let mut unpack = Ended(Command::new("/usr/bin/tar").arg("-xf").arg("-").arg("-C").arg(results_dir).stdin(from_ssh).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| not_started("tar", e))?);
+
+    let status = wait_until(&mut connection.0, ends);
+    // Whatever came back before the end is unpacked, so a status that came is read.
+    let _ = wait_until(&mut unpack.0, Instant::now() + UNPACKING);
+    let last = said.recv_timeout(AFTER_SSH).unwrap_or_default();
+    let Some(status) = status else {
+        return Err("no result by its deadline".to_string());
+    };
+    match fs::read_to_string(results_dir.join("status.json")) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| "its status.json couldn't be read".to_string()),
+        // What `ssh` or the lent Mac said last is why it ended early.
+        Err(_) if status.success() || last.is_empty() => Err(format!("ssh exit {}, with no status.json", exit_of(status))),
+        Err(_) => Err(last),
+    }
+}
+
+/// A child that is killed and reaped when dropped, so that no way out of
+/// `send_share` leaves one running.
+struct Ended(Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        // Neither does anything to a child that was waited for already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Waits for a child until `deadline`. Past it, kills the child and gives `None`.
+fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// A child's exit code in words, or `killed`.
+fn exit_of(status: ExitStatus) -> String {
+    status.code().map_or("killed".to_string(), |code| code.to_string())
+}
+
+/// Reads a child's output to its end on a thread. The text comes on the
+/// channel then. Nothing comes when there is no output to read.
+fn read_all<R: Read + Send + 'static>(from: Option<R>) -> mpsc::Receiver<String> {
+    let (send, receive) = mpsc::channel();
+    if let Some(mut from) = from {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = from.read_to_end(&mut bytes);
+            let _ = send.send(String::from_utf8_lossy(&bytes).into_owned());
+        });
+    }
+    receive
+}
+
+/// Prints each line of a child's output to stdout after `prefix`, as it
+/// comes. Its last line with something on it comes on the channel at the end.
+fn relay_last<R: Read + Send + 'static>(from: Option<R>, prefix: String) -> mpsc::Receiver<String> {
+    let (send, receive) = mpsc::channel();
+    if let Some(from) = from {
+        thread::spawn(move || {
+            let mut last = String::new();
+            for line in BufReader::new(from).split(b'\n').map_while(std::result::Result::ok) {
+                let line = String::from_utf8_lossy(&line);
+                println!("{prefix}{line}");
+                if !line.trim().is_empty() {
+                    last = line.trim().to_string();
+                }
+            }
+            let _ = send.send(last);
+        });
+    }
+    receive
+}
+
 /// `factory remote serve`, the forced command of the other Mac's key. It
 /// does what `SSH_ORIGINAL_COMMAND` says: `probe` prints this Mac's probe
 /// as one JSON line, and `run` runs the share on stdin and writes its
@@ -371,9 +544,10 @@ fn run_share(home: &Path) -> Result<bool> {
 }
 
 /// Whether a path the manifest names is in the payload: relative, with no
-/// `..`, and not something Maestro could take for an option.
+/// `..`, and not something Maestro could take for an option, or for a file
+/// of options, which it reads for an argument that starts with `@`.
 fn in_payload(path: &str) -> bool {
-    !path.is_empty() && !path.starts_with('-') && Path::new(path).components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    !path.is_empty() && !path.starts_with(['-', '@']) && Path::new(path).components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 /// The UDID of the simulator of `slot` in `simctl`'s JSON: the one named
@@ -667,6 +841,11 @@ mod tests {
         assert_eq!(why(theirs(&|p| p.cpu_idle = 50)), Ok(3));
         assert_eq!(lendable(&quiet(), &ours, 1), Ok(1));
         assert_eq!(lendable(&quiet(), &ours, 0), Err("no pool simulators".into()));
+        // A tool that couldn't be read matches nothing, not even another unread one.
+        assert_eq!(why(theirs(&|p| p.maestro = String::new())), Err("Maestro unknown there, 2.12.1 here".into()));
+        let unread = theirs(&|p| p.xcode = String::new());
+        assert_eq!(lendable(&quiet(), &unread, 3), Err("Xcode 27B52 there, unknown here".into()));
+        assert_eq!(lendable(&unread, &unread, 3), Err("Xcode unknown there, unknown here".into()));
     }
 
     #[test]
@@ -821,7 +1000,8 @@ mod tests {
         for path in ["T.app", "build/verify/T.app", ".maestro/a.yaml", "./a.yaml", ".maestro/-a.yaml"] {
             assert!(in_payload(path), "{path}");
         }
-        for path in ["", "/etc/hosts", "../a.yaml", ".maestro/../../a.yaml", "--output", "-a.yaml"] {
+        // Maestro reads options from a file named after `@`, too.
+        for path in ["", "/etc/hosts", "../a.yaml", ".maestro/../../a.yaml", "--output", "-a.yaml", "@opts", "@.maestro/a.yaml"] {
             assert!(!in_payload(path), "{path}");
         }
     }
