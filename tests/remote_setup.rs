@@ -249,6 +249,16 @@ fn host(name: &str, user: &str, slots: u32) -> RemoteHost {
 }
 
 #[test]
+fn add_again_keeps_a_pause() {
+    let bench = Bench::new("add-paused");
+    fs::write(bench.path("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3, paused: true }]\n").unwrap();
+    let again = bench.studio(&["remote", "add", "m", "--user", "r", "--slots", "2", "--yes"], None, &[]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+    let config = fs::read_to_string(bench.path("home/config.yaml")).unwrap();
+    assert!(config.contains("paused: true") && config.contains("slots: 2"), "{config}");
+}
+
+#[test]
 fn pause_and_resume_from_the_command_line() {
     let bench = Bench::new("pause");
     fs::write(bench.path("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();

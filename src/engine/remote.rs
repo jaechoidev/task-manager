@@ -951,8 +951,9 @@ pub fn add(home: &Path, host: RemoteHost, trusted: bool) -> Result<bool> {
     }
     let said = format!("{} as {}, at most {} simulator(s)", host.host, host.user, host.slots);
     let new = match config.remote_simulators.iter_mut().find(|known| known.host == host.host) {
+        // Adding it again changes how it's reached, not whether it's paused.
         Some(known) => {
-            *known = host;
+            *known = RemoteHost { paused: known.paused, ..host };
             false
         }
         None => {
@@ -1084,6 +1085,10 @@ pub struct InUse {
     pub number: u64,
     pub since: u64,
     pub pid: u32,
+    /// When that process started, so a pid used again by another process
+    /// isn't taken for the run.
+    #[serde(default)]
+    pub started: Option<String>,
 }
 
 fn record_file(home: &Path, host: &str, suffix: &str) -> PathBuf {
@@ -1121,17 +1126,22 @@ impl Drop for InUseMark {
 
 pub fn mark_in_use(home: &Path, host: &str, repo: &str, number: u64) -> Result<InUseMark> {
     let file = record_file(home, host, ".use.json");
-    let use_ = InUse { repo: repo.to_string(), number, since: super::util::now_secs(), pid: std::process::id() };
+    let pid = std::process::id();
+    let use_ = InUse { repo: repo.to_string(), number, since: super::util::now_secs(), pid, started: super::util::started(pid) };
     write_whole(&file, &serde_json::to_string_pretty(&use_)?)?;
     Ok(InUseMark { file })
 }
 
 /// The run using the Mac, if one is. A file whose process is gone, as when
-/// a run crashed, means nobody.
+/// a run crashed or was stopped, means nobody, and so does one whose pid
+/// another process has taken since.
 pub fn in_use(home: &Path, host: &str) -> Option<InUse> {
     let use_: InUse = serde_json::from_str(&std::fs::read_to_string(record_file(home, host, ".use.json")).ok()?).ok()?;
-    let alive = Command::new("/bin/kill").args(["-0", &use_.pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
-    alive.then_some(use_)
+    let same = match &use_.started {
+        Some(started) => super::util::started(use_.pid).as_deref() == Some(started.as_str()),
+        None => super::util::alive(use_.pid),
+    };
+    same.then_some(use_)
 }
 
 /// Sets or clears a lent Mac's pause in config.yaml. False, writing
@@ -1290,10 +1300,16 @@ mod tests {
         assert!(in_use(&home, "m").is_none());
         assert!(!home.join("remote/m.use.json").exists());
 
+        // A pid used again by another process isn't the run that wrote it.
+        let reused = InUse { repo: "o/r".into(), number: 9, since: 1, pid: std::process::id(), started: Some("Mon Jan  1 00:00:00 1990".into()) };
+        std::fs::create_dir_all(home.join("remote")).unwrap();
+        std::fs::write(home.join("remote/m.use.json"), serde_json::to_string(&reused).unwrap()).unwrap();
+        assert!(in_use(&home, "m").is_none());
+
         // A run that crashed leaves its file, with a pid that is gone.
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         child.wait().unwrap();
-        let dead = InUse { repo: "o/r".into(), number: 8, since: 1, pid: child.id() };
+        let dead = InUse { repo: "o/r".into(), number: 8, since: 1, pid: child.id(), started: None };
         std::fs::create_dir_all(home.join("remote")).unwrap();
         std::fs::write(home.join("remote/m.use.json"), serde_json::to_string(&dead).unwrap()).unwrap();
         assert!(in_use(&home, "m").is_none());

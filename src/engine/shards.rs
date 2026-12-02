@@ -689,6 +689,10 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             note(opts, &line)?;
         }
     }
+    // The lent Macs are done with: let them go before the rerun, so the
+    // Schedule screen and another full run see them free while it runs.
+    drop(shares);
+    drop(lent);
     let reruns = if rerun.is_empty() {
         Vec::new()
     } else {

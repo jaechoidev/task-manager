@@ -25,6 +25,11 @@ while [ $# -gt 0 ]; do
     *) flows="$flows $1"; shift ;;
   esac
 done
+# With STUB_WATCH, each call notes whether that file exists as it starts.
+if [ -n "${STUB_WATCH:-}" ]; then
+  if [ -e "$STUB_WATCH" ]; then seen=present; else seen=absent; fi
+  printf '%s %s\n' "$out" "$seen" >> "$STUB_LOG/watch"
+fi
 if [ -n "${STUB_NO_REPORT:-}" ] && [ "$device" = "$STUB_NO_REPORT" ]; then
   echo "the device went away" >&2
   exit 1
@@ -515,6 +520,20 @@ fn a_lent_slot_missing_a_flow_reruns_it_here() {
     // c from the MacBook's report, and d from the Studio's rerun.
     assert!(report.contains("file=\".maestro/c.yaml\" time=\"1.0\" status=\"SUCCESS\""), "{report}");
     assert!(report.contains("file=\".maestro/d.yaml\" time=\"7.5\" status=\"SUCCESS\""), "{report}");
+}
+
+#[test]
+fn the_use_mark_goes_when_the_share_ends() {
+    // While the Studio reruns what a lost share left, the Mac isn't in use.
+    let bench = lent_bench("use-ends");
+    let watch = bench.path("home/remote/m.use.json").display().to_string();
+    let (output, text) = bench.run(FULL, &[("STUB_SSH", "drop-after-start"), ("STUB_MAC_SLEEP", "3"), ("STUB_WATCH", &watch)]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let watched = bench.log("log/watch");
+    let (reruns, first): (Vec<&String>, Vec<&String>) = watched.iter().partition(|line| line.contains("rerun-"));
+    assert!(!reruns.is_empty() && !first.is_empty(), "{watched:?}");
+    assert!(first.iter().all(|line| line.ends_with(" present")), "{watched:?}");
+    assert!(reruns.iter().all(|line| line.ends_with(" absent")), "{watched:?}");
 }
 
 #[test]
