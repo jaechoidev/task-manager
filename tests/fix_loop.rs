@@ -859,7 +859,7 @@ impl Trial {
     }
 
     /// Starts `factory run 7 --no-pr` without waiting for it.
-    fn spawn_run(&self, env: &[(&str, &str)]) -> std::process::Child {
+    fn spawn_run(&self, env: &[(&str, &str)]) -> Spawned {
         let log = fs::File::create(self.dir.join("stub/run.log")).unwrap();
         self.command(env!("CARGO_BIN_EXE_factory"))
             .args(["run", "7", "--no-pr", "--repo-dir"])
@@ -870,11 +870,12 @@ impl Trial {
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
+            .map(Spawned)
             .unwrap()
     }
 
     /// Starts `factory queue` without waiting for it. Its output goes to `queue.log`.
-    fn spawn_queue(&self, env: &[(&str, &str)]) -> std::process::Child {
+    fn spawn_queue(&self, env: &[(&str, &str)]) -> Spawned {
         let log = fs::File::create(self.dir.join("stub/queue.log")).unwrap();
         self.command(env!("CARGO_BIN_EXE_factory"))
             .args(["queue", "--repo-dir"])
@@ -886,6 +887,7 @@ impl Trial {
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
+            .map(Spawned)
             .unwrap()
     }
 
@@ -938,8 +940,25 @@ impl Trial {
 
 impl Drop for Trial {
     fn drop(&mut self) {
+        // A stand-in agent that was meant to be stopped never outlives its test.
+        for pid in self.stub("hang.pids").split_whitespace() {
+            let _ = Command::new("kill").args(["-KILL", pid]).stderr(std::process::Stdio::null()).status();
+        }
         if !std::thread::panicking() {
             let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// A process a test started and did not wait for. Dropped, it is ended, so a
+/// test that fails half way leaves nothing running.
+struct Spawned(std::process::Child);
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 }
@@ -952,14 +971,13 @@ fn running(pid: &str) -> bool {
 }
 
 /// How a spawned process ended, waiting up to half a minute.
-fn ended(child: &mut std::process::Child) -> std::process::ExitStatus {
+fn ended(spawned: &mut Spawned) -> std::process::ExitStatus {
     for _ in 0..300 {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = spawned.0.try_wait().unwrap() {
             return status;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let _ = child.kill();
     panic!("the process did not end");
 }
 
@@ -2860,6 +2878,8 @@ fn stop_ends_a_running_issue_and_run_picks_it_up_where_it_stopped() {
         assert!(!running(pid), "process {pid} of the agent outlived the stop");
     }
     assert!(trial.issue_lock_is_free());
+    // The run's note is gone with it, so nothing later reads its id.
+    assert!(!trial.dir.join("home/locks/issue-o__r-7.pid").exists());
     // It waits for a person, with everything it made kept.
     let calls = trial.stub("gh.calls");
     assert!(calls.contains("DELETE repos/o/r/issues/7/labels/in-progress"), "{calls}");
@@ -2871,7 +2891,7 @@ fn stop_ends_a_running_issue_and_run_picks_it_up_where_it_stopped() {
     // Stopping it again finds nothing running.
     let (output, text) = trial.cli(&["stop", "7"], &[]);
     assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("issue #7 is not running"), "{text}");
+    assert!(text.contains("issue #7 is not running: it is already stopped at develop"), "{text}");
 
     // Run again, it picks up at develop, from the engine's last commit.
     let (output, text) = trial.run("never-breaks", "approve");
@@ -2909,6 +2929,15 @@ fn stop_marks_a_parked_issue_stopped_and_kills_nothing_it_cannot_name() {
     let (output, text) = trial.cli(&["stop", "7"], &[]);
     assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(text.contains("left no note"), "{text}");
+    // So is the process an old note names, once its id belongs to another.
+    let mut other = Spawned(Command::new("sleep").arg("30").spawn().unwrap());
+    let pid = other.0.id().to_string();
+    fs::write(locks.join("issue-o__r-7.pid"), format!("{pid} Mon Jan  1 00:00:00 2001")).unwrap();
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("left no note"), "{text}");
+    assert!(running(&pid), "stop killed a process its note did not name");
+    let _ = other.0.kill();
     drop(held);
 
     // Parked, nothing runs it. It is marked stopped, so it doesn't resume by itself.
@@ -2936,14 +2965,14 @@ fn the_queue_says_a_stopped_issue_stopped_and_does_not_count_it_blocked() {
 #[test]
 fn a_parked_issue_that_is_stopped_is_not_resumed_by_the_queue() {
     let trial = Trial::build("q-stop-parked", &github_workflow(2), ISSUE_BODY).with_issues(&[(7, "a", "Sources/I7/", &["today"], &[])]);
-    let env = [("STUB_DEV", "limit-once"), ("FACTORY_RATE_WAIT_SECONDS", "8"), ("FACTORY_PARK_AFTER_SECONDS", "1")];
+    // The issue wakes 15 s after it parks. The stop comes well before that.
+    let env = [("STUB_DEV", "limit-once"), ("FACTORY_RATE_WAIT_SECONDS", "15"), ("FACTORY_PARK_AFTER_SECONDS", "1")];
     let mut queue = trial.spawn_queue(&env);
-    for _ in 0..300 {
-        if trial.stub("queue.log").contains("parked after") {
-            break;
-        }
+    let parked = (0..300).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+        trial.stub("queue.log").contains("parked after")
+    });
+    assert!(parked, "the issue never parked: {}", trial.stub("queue.log"));
     let (output, text) = trial.cli(&["stop", "7"], &[]);
     assert!(output.status.success() && text.contains("nothing was running it"), "{text}\n{}", trial.stub("queue.log"));
     assert!(ended(&mut queue).success(), "{}", trial.stub("queue.log"));

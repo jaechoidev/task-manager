@@ -550,12 +550,20 @@ pub fn run(opts: &Options) -> Result<bool> {
             let mut still = Vec::new();
             for (candidate, wake) in std::mem::take(&mut state.parked) {
                 let status = store.issue(&state.repo, candidate.number)?.map(|row| row.status);
-                if status.as_deref() != Some("waiting") {
-                    println!("  {} {} was stopped while parked", names.tag(project, candidate.number), candidate.key);
-                    if opts.watch {
-                        state.stopped.insert(candidate.number, false);
+                match status.as_deref() {
+                    Some("waiting") => {}
+                    Some("stopped") => {
+                        println!("  {} {} was stopped while parked", names.tag(project, candidate.number), candidate.key);
+                        if opts.watch {
+                            state.stopped.insert(candidate.number, false);
+                        }
+                        continue;
                     }
-                    continue;
+                    // Someone ran or dropped it meanwhile. It is theirs now.
+                    other => {
+                        println!("  {} {} left the parked list: it is {} now", names.tag(project, candidate.number), candidate.key, other.unwrap_or("gone from the database"));
+                        continue;
+                    }
                 }
                 if wake <= now && running.len() + starts.len() < opts.parallel {
                     starts.push((project, candidate));

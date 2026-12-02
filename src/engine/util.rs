@@ -20,6 +20,15 @@ pub fn alive(pid: u32) -> bool {
     Command::new("kill").args(["-0", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
 }
 
+/// When a process started, as `ps` says it, or `None` when there is no such
+/// process. With its id, it names one process: an id can be used again.
+pub fn started(pid: u32) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let output = Command::new("/bin/ps").args(["-o", "lstart=", "-p", &pid.to_string()]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
 /// `owner/name` as one path segment.
 pub fn repo_dir_name(repo: &str) -> String {
     repo.replace('/', "__")

@@ -2213,7 +2213,9 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     };
     // Says which process this is, so `factory stop` can find it. A marker
     // an earlier stop left behind is not about this run.
-    lock::note_pid(&home, &lock_name, &mut held_issue)?;
+    if let Err(e) = lock::note_pid(&home, &lock_name, &mut held_issue) {
+        eprintln!("warning: `factory stop` won't find this run: {e:#}");
+    }
     let _ = std::fs::remove_file(lock::note_path(&home, &lock_name, "stopping"));
     // Other runs share this checkout's refs and worktree list.
     let git_lock = lock::acquire(&home, &format!("git-{name}"), &|| {})?;
@@ -2583,7 +2585,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
 pub(crate) fn reconciled(stage: &str, status: &str, pr: &str) -> Option<(&'static str, &'static str)> {
     // Only rows that ended with a pull request waiting. A run in progress is
     // left to the process that is running it.
-    let waiting = matches!(status, "open" | "green" | "failed");
+    let waiting = matches!(status, "open" | "green" | "failed" | "stopped");
     match (waiting, pr) {
         (true, "merged") if stage != "merged" => Some(("merged", "done")),
         (true, "closed") if matches!(status, "open" | "green") => Some(("pr", "dropped")),
@@ -2599,7 +2601,7 @@ pub fn reconcile() -> Result<usize> {
     let mut changed = 0;
     for row in store.issues()? {
         let Some(number) = row.pr_url.as_deref().and_then(|url| url.rsplit('/').next()).and_then(|n| n.parse::<u64>().ok()) else { continue };
-        if !matches!(row.status.as_str(), "open" | "green" | "failed") {
+        if !matches!(row.status.as_str(), "open" | "green" | "failed" | "stopped") {
             continue;
         }
         let state = match github::pr_state(&row.repo, number) {
@@ -2825,6 +2827,9 @@ mod tests {
         // Closed without merging: off the list of open pull requests, but a stuck issue stays stuck.
         assert_eq!(reconciled("pr", "open", "closed"), Some(("pr", "dropped")));
         assert_eq!(reconciled("verify", "failed", "closed"), None);
+        // Stopped while it waited on GitHub, then merged by a person.
+        assert_eq!(reconciled("github", "stopped", "merged"), Some(("merged", "done")));
+        assert_eq!(reconciled("github", "stopped", "closed"), None);
         // Nothing to change, and a run in progress is never touched.
         assert_eq!(reconciled("pr", "open", "open"), None);
         assert_eq!(reconciled("merged", "done", "merged"), None);

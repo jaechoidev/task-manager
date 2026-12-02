@@ -8,9 +8,9 @@
 //! no scheduler picks it up, and `factory run` picks it up where it stopped.
 
 use super::state::{IssueRow, Store};
-use super::{api, git, label, lock, repo_name, util};
+use super::{git, label, lock, repo_name, util};
 use crate::gh;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -34,20 +34,31 @@ pub fn targets(table: &[Proc], root: u32) -> (Vec<u32>, Vec<u32>) {
     let Some(own) = table.iter().find(|p| p.pid == root).map(|p| p.pgid) else {
         return (Vec::new(), Vec::new());
     };
-    let mut under: Vec<&Proc> = Vec::new();
+    let under = under(table, root);
+    let groups: BTreeSet<u32> = under.iter().map(|p| p.pgid).filter(|group| *group != own).collect();
+    let loose: BTreeSet<u32> = under.iter().filter(|p| p.pgid == own && !p.zombie).map(|p| p.pid).collect();
+    (groups.into_iter().collect(), loose.into_iter().collect())
+}
+
+/// Every process under `root`, at any depth.
+fn under(table: &[Proc], root: u32) -> Vec<&Proc> {
+    let mut found: Vec<&Proc> = Vec::new();
     let mut seen = BTreeSet::from([root]);
     let mut parents = vec![root];
     while let Some(parent) = parents.pop() {
         for child in table.iter().filter(|p| p.ppid == parent) {
             if seen.insert(child.pid) {
-                under.push(child);
+                found.push(child);
                 parents.push(child.pid);
             }
         }
     }
-    let groups: BTreeSet<u32> = under.iter().map(|p| p.pgid).filter(|group| *group != own).collect();
-    let loose: BTreeSet<u32> = under.iter().filter(|p| p.pgid == own && !p.zombie).map(|p| p.pid).collect();
-    (groups.into_iter().collect(), loose.into_iter().collect())
+    found
+}
+
+/// Whether `pid` is under the process `root`.
+pub fn is_under(table: &[Proc], root: u32, pid: u32) -> bool {
+    under(table, root).iter().any(|p| p.pid == pid)
 }
 
 /// Every process on the machine, with its parent and group.
@@ -70,9 +81,9 @@ fn table() -> Result<Vec<Proc>> {
 }
 
 /// Sends a signal to a process, or to a process group when `target` is
-/// `-<group>`. One that is already gone is not an error.
-fn signal(signal: &str, target: &str) {
-    let _ = Command::new("/bin/kill").args([signal, "--", target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+/// `-<group>`. False when it could not be sent, as to one already gone.
+fn signal(signal: &str, target: &str) -> bool {
+    Command::new("/bin/kill").args([signal, "--", target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
 }
 
 /// Whether nothing of these groups and processes is still at work.
@@ -96,9 +107,13 @@ fn wait_until(limit: Duration, done: &dyn Fn() -> bool) -> bool {
 /// Asks the groups and processes to end, and makes them after 5 s.
 fn end(groups: &[u32], loose: &[u32]) {
     let targets: Vec<String> = groups.iter().map(|group| format!("-{group}")).chain(loose.iter().map(u32::to_string)).collect();
-    targets.iter().for_each(|target| signal("-TERM", target));
+    targets.iter().for_each(|target| {
+        signal("-TERM", target);
+    });
     if !wait_until(Duration::from_secs(5), &|| gone(groups, loose)) {
-        targets.iter().for_each(|target| signal("-KILL", target));
+        targets.iter().for_each(|target| {
+            signal("-KILL", target);
+        });
         wait_until(Duration::from_secs(2), &|| gone(groups, loose));
     }
 }
@@ -120,11 +135,14 @@ pub fn stop(repo_dir: &Path, number: u64) -> Result<bool> {
         bail!("issue #{number} of {repo} has never been run, so there is nothing to stop");
     };
     let name = super::issue_lock(&repo, number);
+    let note = lock::note_path(&home, &name, "pid");
     if let Some(_held) = lock::try_acquire(&home, &name)? {
-        // Nothing runs it. One that was cut off or parked would still pick
-        // up by itself, so it is stopped all the same.
-        if !matches!(row.status.as_str(), "running" | "waiting") {
-            println!("issue #{number} is not running: it is {}", api::describe(&row).0);
+        // Nothing runs it, so any note is a killed run's.
+        let _ = std::fs::remove_file(&note);
+        // One that was cut off or parked would still pick up by itself, so
+        // it is stopped all the same.
+        if !stoppable(&row) {
+            println!("issue #{number} is not running: it is {}", standing(&row));
             return Ok(false);
         }
         keep(&home, &store, &repo, &row)?;
@@ -132,23 +150,47 @@ pub fn stop(repo_dir: &Path, number: u64) -> Result<bool> {
         next(number, &row.stage);
         return Ok(true);
     }
-    // The run notes its id a moment after it takes the lock.
-    wait_until(Duration::from_secs(2), &|| lock::noted_pid(&home, &name).is_some_and(util::alive));
-    let pid = match lock::noted_pid(&home, &name) {
-        Some(pid) if util::alive(pid) => pid,
-        Some(pid) => bail!("issue #{number} is held by a process, and the run its note names, {pid}, is gone. Nothing was stopped"),
-        None => bail!("issue #{number} is held by a process that left no note, such as `factory drop` or a run of an older factory. Nothing was stopped"),
+    let marker = lock::note_path(&home, &name, "stopping");
+    let me = std::process::id();
+    let other = std::fs::read_to_string(&marker).ok().and_then(|text| text.trim().parse::<u32>().ok());
+    if other.is_some_and(|stopper| stopper != me && util::alive(stopper)) {
+        println!("issue #{number} is not running: another `factory stop` is ending its run");
+        return Ok(false);
+    }
+    // The run notes who it is a moment after it takes the lock.
+    wait_until(Duration::from_secs(2), &|| lock::noted_pid(&home, &name).is_some());
+    let Some(pid) = lock::noted_pid(&home, &name) else {
+        bail!("issue #{number} is held by a process that left no note naming it, such as `factory drop` or a run of an older factory. Nothing was stopped");
     };
 
     // Written first, so a scheduler that sees the run end knows why.
-    let marker = lock::note_path(&home, &name, "stopping");
-    std::fs::write(&marker, pid.to_string()).with_context(|| format!("writing {}", marker.display()))?;
+    std::fs::write(&marker, me.to_string()).with_context(|| format!("writing {}", marker.display()))?;
+    let undo = |why: String| -> Result<bool> {
+        signal("-CONT", &pid.to_string());
+        let _ = std::fs::remove_file(&marker);
+        bail!("{why}. Nothing was stopped")
+    };
     // Frozen, it starts nothing new while what is under it is listed.
-    signal("-STOP", &pid.to_string());
+    if !signal("-STOP", &pid.to_string()) {
+        return undo(format!("could not pause the run of issue #{number}, process {pid}"));
+    }
     let listed = table();
-    signal("-KILL", &pid.to_string());
-    let (groups, loose) = targets(&listed?, pid);
-    // The system lets go of its lock once it has ended.
+    if listed.as_ref().is_ok_and(|all| is_under(all, pid, me)) {
+        return undo(format!("this `factory stop` was started by the run of issue #{number} it would end"));
+    }
+    if !signal("-KILL", &pid.to_string()) && util::alive(pid) {
+        return undo(format!("could not kill the run of issue #{number}, process {pid}"));
+    }
+    // What it started ends now, whatever happens next.
+    let (groups, loose) = match &listed {
+        Ok(all) => targets(all, pid),
+        Err(e) => {
+            eprintln!("warning: could not list what the run started, so its agent or check may still be running: {e:#}");
+            (Vec::new(), Vec::new())
+        }
+    };
+    end(&groups, &loose);
+    // The system lets go of the run's lock once it has ended.
     let mut held = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     while held.is_none() && Instant::now() < deadline {
@@ -157,16 +199,47 @@ pub fn stop(repo_dir: &Path, number: u64) -> Result<bool> {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let _held = held.ok_or_else(|| anyhow!("the run of issue #{number}, process {pid}, was killed but its lock is still held"))?;
-    end(&groups, &loose);
-    // What the run last wrote, now that it can write nothing more.
+    let Some(_held) = held else {
+        let _ = std::fs::remove_file(&marker);
+        bail!("ended the run of issue #{number}, process {pid}, but another process took the issue before it was marked stopped");
+    };
+    let _ = std::fs::remove_file(&note);
+    // What the run last wrote, now that it can write nothing more. A run
+    // that had already ended keeps how it ended.
     let row = store.issue(&repo, number)?.unwrap_or(row);
+    if !stoppable(&row) {
+        let _ = std::fs::remove_file(&marker);
+        println!("issue #{number} is not running: it is {}. Its run, process {pid}, was ending and is gone now", standing(&row));
+        return Ok(false);
+    }
     keep(&home, &store, &repo, &row)?;
     let _ = std::fs::remove_file(&marker);
-    let count = if groups.len() == 1 { "1 process group".to_string() } else { format!("{} process groups", groups.len()) };
-    println!("stopped issue #{number} at {}: ended its run, process {pid}, and the {count} it started", row.stage);
+    let started = match groups.len() {
+        0 => String::new(),
+        1 => ", and the process group it started".to_string(),
+        n => format!(", and the {n} process groups it started"),
+    };
+    println!("stopped issue #{number} at {}: ended its run, process {pid}{started}", row.stage);
     next(number, &row.stage);
     Ok(true)
+}
+
+/// A row that says its run is under way, or was cut off, or is parked.
+fn stoppable(row: &IssueRow) -> bool {
+    matches!(row.status.as_str(), "running" | "waiting")
+}
+
+/// Where an issue stands, after "it is".
+fn standing(row: &IssueRow) -> String {
+    match (row.stage.as_str(), row.status.as_str()) {
+        ("merged", _) => "merged".to_string(),
+        (stage, "stopped") => format!("already stopped at {stage}"),
+        (stage, "failed") => format!("blocked at {stage}, waiting for a person"),
+        (_, "dropped") => "off the queue".to_string(),
+        (_, "open" | "green") => "done, with its pull request open".to_string(),
+        (_, "passed") => "done".to_string(),
+        (stage, status) => format!("{status} at {stage}"),
+    }
 }
 
 /// Marks the issue stopped where it is, and says so on GitHub.
@@ -221,6 +294,9 @@ mod tests {
             proc(201, 200, 200),
         ];
         assert_eq!(targets(&table, 100), (vec![101, 104], vec![102]));
+        // What is under the run, at any depth. Not the run, not its parent.
+        assert!(is_under(&table, 100, 104) && is_under(&table, 100, 102));
+        assert!(!is_under(&table, 100, 100) && !is_under(&table, 100, 49) && !is_under(&table, 100, 201));
         // A run that is not in the table has nothing under it.
         assert_eq!(targets(&table, 999), (vec![], vec![]));
     }

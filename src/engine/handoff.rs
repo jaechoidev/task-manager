@@ -28,6 +28,7 @@ fn result_of(row: &IssueRow) -> &'static str {
     match (row.stage.as_str(), row.status.as_str()) {
         ("merged", _) => "Merged",
         (_, "failed") => "Needs a person",
+        (_, "stopped") => "Stopped by hand",
         (_, "dropped") => "Dropped",
         (_, "open") | (_, "green") => "Pull request open",
         (_, "passed") => "Passed, no pull request",
@@ -56,11 +57,17 @@ pub fn render(repo: &str, date: &str, entries: &[Entry]) -> String {
     }
 
     out.push_str("\n## Needs a person\n\n");
-    let stuck: Vec<&Entry> = entries.iter().filter(|e| e.row.status == "failed").collect();
+    let stuck: Vec<&Entry> = entries.iter().filter(|e| matches!(e.row.status.as_str(), "failed" | "stopped")).collect();
     if stuck.is_empty() {
         out.push_str("Nothing.\n");
     }
     for entry in stuck {
+        let number = entry.row.number;
+        if entry.row.status == "stopped" {
+            out.push_str(&format!("- **#{number} {}** stopped by hand at `{}`.\n", entry.row.title, entry.row.stage));
+            out.push_str(&format!("  - `factory run {number}` picks it up there. `factory retry {number}` starts it over. `factory drop {number}` takes it off the queue.\n"));
+            continue;
+        }
         let failure = entry.row.failure.clone().unwrap_or_default();
         let (what, judgment) = match failure.split_once("\n\nJudgment: ") {
             Some((what, judgment)) => (what.to_string(), Some(judgment.trim().to_string())),
@@ -263,6 +270,14 @@ mod tests {
         // The order of the sections is what a person needs first.
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(at("## At a glance") < at("## Needs a person") && at("## Needs a person") < at("## To look at") && at("## To look at") < at("## Each issue"));
+    }
+
+    #[test]
+    fn a_stopped_issue_needs_a_person_in_the_handoff() {
+        let text = render("o/r", "2026-11-24", &[Entry { row: row(9, "develop", "stopped", Some("stopped by hand")), steps: Vec::new(), summary: None }]);
+        assert!(text.contains("| #9 Issue 9 | Stopped by hand |"), "{text}");
+        assert!(text.contains("- **#9 Issue 9** stopped by hand at `develop`."), "{text}");
+        assert!(text.contains("`factory run 9` picks it up there. `factory retry 9` starts it over. `factory drop 9` takes it off the queue."), "{text}");
     }
 
     #[test]

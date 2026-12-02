@@ -6,7 +6,7 @@
 //! exits, however it exits, so a crash never leaves a lock behind.
 
 use super::util;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -76,19 +76,26 @@ pub fn note_path(home: &Path, name: &str, extension: &str) -> PathBuf {
     path(home, name).with_extension(extension)
 }
 
-/// Leaves this process's id next to a held lock, for as long as it is held,
-/// so another process can tell who holds it.
+/// Leaves this process's id and start time next to a held lock, for as long
+/// as it is held, so another process can tell who holds it.
 pub fn note_pid(home: &Path, name: &str, held: &mut Held) -> Result<()> {
+    let pid = std::process::id();
+    let started = util::started(pid).ok_or_else(|| anyhow!("could not read when process {pid} started"))?;
     let note = note_path(home, name, "pid");
-    std::fs::write(&note, std::process::id().to_string()).with_context(|| format!("writing {}", note.display()))?;
+    std::fs::write(&note, format!("{pid} {started}")).with_context(|| format!("writing {}", note.display()))?;
     held.note = Some(note);
     Ok(())
 }
 
-/// The process id left next to the lock `name`, if there is one. A process
-/// that was killed leaves its note behind, so the id may be of one that is gone.
+/// The process the note next to the lock `name` names, while that process
+/// is still the one that wrote it. A killed process leaves its note behind,
+/// and its id may belong to another process by now.
 pub fn noted_pid(home: &Path, name: &str) -> Option<u32> {
-    std::fs::read_to_string(note_path(home, name, "pid")).ok()?.trim().parse().ok()
+    let text = std::fs::read_to_string(note_path(home, name, "pid")).ok()?;
+    let (pid, started) = text.trim().split_once(' ')?;
+    let pid: u32 = pid.parse().ok()?;
+    let started = started.split_whitespace().collect::<Vec<_>>().join(" ");
+    (util::started(pid)? == started).then_some(pid)
 }
 
 fn open(home: &Path, name: &str) -> Result<File> {
@@ -239,6 +246,26 @@ mod tests {
         assert!(holders(&home).is_empty());
         drop(held);
         assert_eq!(noted_pid(&home, "issue o/r#7"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_pid_note_names_a_process_only_while_it_is_the_one_that_wrote_it() {
+        let home = std::env::temp_dir().join(format!("factory-lock-who-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mut held = try_acquire(&home, "issue o/r#8").unwrap().unwrap();
+        note_pid(&home, "issue o/r#8", &mut held).unwrap();
+        assert_eq!(noted_pid(&home, "issue o/r#8"), Some(std::process::id()));
+        let note = note_path(&home, "issue o/r#8", "pid");
+        // A process that has ended names nobody.
+        std::fs::write(&note, format!("{} Mon Jan  1 00:00:00 2001", ended_pid())).unwrap();
+        assert_eq!(noted_pid(&home, "issue o/r#8"), None);
+        // Nor does an id another process has now.
+        std::fs::write(&note, format!("{} Mon Jan  1 00:00:00 2001", std::process::id())).unwrap();
+        assert_eq!(noted_pid(&home, "issue o/r#8"), None);
+        std::fs::write(&note, std::process::id().to_string()).unwrap();
+        assert_eq!(noted_pid(&home, "issue o/r#8"), None);
+        drop(held);
         let _ = std::fs::remove_dir_all(&home);
     }
 
