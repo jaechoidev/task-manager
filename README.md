@@ -720,7 +720,10 @@ Its owner does these, with `sudo` where shown.
    sudo install -m 755 -o root target/release/factory /usr/local/bin/factory
    ```
 
-   Then log in as `factory-runner` (fast user switching works) and, in Terminal there, make its 3 pool simulators:
+   Then log in as `factory-runner` at the screen, with fast user switching, and, in Terminal there, make its 3 pool simulators:
+
+   - **The screen login is required, once.** Until `factory-runner` has logged in at the screen, its simulators can't use the graphics hardware and draw everything on the CPU. Each one's SpringBoard then takes most of a core, flows run 4 to 6 times slower, and three at once swamp the Mac so a share never finishes. Running commands as `factory-runner` with `sudo` or over SSH doesn't count. One login is enough: it can log out afterwards, and lending still works.
+   - **On its first login,** skip every setup screen, and don't sign it in to an Apple Account. That would give it the password-free access to your other Macs that this setup keeps out.
 
    ```bash
    mkdir -p ~/.factory && printf 'pools:\n  simulator: 3\n' > ~/.factory/config.yaml

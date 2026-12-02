@@ -62,3 +62,12 @@ Carried from the ledger, unchanged: StrictModes with `AuthorizedKeysFile` under 
 - `busy_seconds` and `min_idle` on an ordinary share (new Minor 2), and the cold probe's duration against the 15 s deadline (new Minor 6).
 - Both pools' runtime and device type, by hand, until Important 1 is fixed.
 
+
+## Found on the first lent run, 2026-12-02
+
+my-favorite-thing#175 was the first full run with the MacBook lent. Its share never finished:
+
+- **Cause:** `factory-runner` had never logged in at the screen, so its simulators drew everything on the CPU. Each SpringBoard took 60% to 210% of a core, the load average reached 723, and in 13 minutes the MacBook finished 3 of its 30 flows.
+- **The fallback worked:** at the deadline (787 s) the Studio killed the share and reran its 30 flows. The run passed, 50 of 50, in 1327 s. On the MacBook, serve, the Maestros and the simulators were gone about a minute later.
+- **The fix:** after one screen login, with `factory-runner` logged out again, the same two todo-trial flows on one simulator took 15 s and 33 s, with SpringBoard at 0% to 6%. Before the login they took 58 s and 93 s. In Jae's own account they took 9 s and 16 s. The README's setup step 4 now says the screen login is required.
+- **Not explained yet:** about 10 minutes after the share was killed, one `factory remote check` from the Studio got "the key was refused". Five minutes later it worked again. It fails safe, since a run that starts then just stays on the Studio. The MacBook's sshd log needs admin to read, so if it happens again, check it with `sudo log show` for sshd around that time.
