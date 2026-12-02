@@ -28,7 +28,7 @@ pub fn path(file: &str) -> String {
 
 /// The value of one attribute in the inside of an XML start tag, with the
 /// usual entities read back.
-fn attribute(tag: &str, key: &str) -> Option<String> {
+pub(crate) fn attribute(tag: &str, key: &str) -> Option<String> {
     let mut rest = tag;
     loop {
         let equals = rest.find('=')?;
@@ -96,7 +96,7 @@ pub fn failed_in_report(xml: &str) -> Vec<String> {
 }
 
 /// The `name:` in a flow's first document, which Maestro reports it by.
-fn flow_name(text: &str) -> Option<String> {
+pub(crate) fn flow_name(text: &str) -> Option<String> {
     let documents = crate::yaml::documents(text).ok()?;
     documents.first()?.get("name")?.as_str().map(|name| name.trim().to_string())
 }

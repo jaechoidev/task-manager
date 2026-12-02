@@ -27,6 +27,7 @@ pub mod providers_edit;
 pub mod qualify;
 pub mod queue;
 pub mod rounds;
+pub mod shards;
 pub mod service;
 pub mod state;
 pub mod util;
