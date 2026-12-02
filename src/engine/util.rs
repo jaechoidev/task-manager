@@ -54,7 +54,13 @@ pub fn clock(secs: u64) -> String {
 
 /// `2026-11-24T09:15:02Z`
 pub fn now() -> String {
-    let (y, mo, d, h, mi, s) = civil(now_secs());
+    stamp(now_secs())
+}
+
+/// A time in seconds since 1970 as `2026-11-24T09:15:02Z`, the way the
+/// state database writes it.
+pub fn stamp(secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil(secs);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 

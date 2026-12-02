@@ -17,7 +17,7 @@ use crate::plan::create::parse_marker;
 use crate::plan::validate::scopes_overlap;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -174,6 +174,33 @@ pub fn ready(candidates: &[Candidate], tried: &BTreeSet<u64>) -> Vec<Candidate> 
     found
 }
 
+/// Which stopped issues a person has let go again. A stopped issue carries
+/// the `blocked` label, and GitHub's list may not show it at once, so one
+/// comes back only after a list showed it with the label and a later one
+/// without. `stopped` says for each whether it was seen with the label.
+pub fn readmit(stopped: &mut BTreeMap<u64, bool>, listed: &[Candidate]) -> Vec<u64> {
+    let mut back = Vec::new();
+    stopped.retain(|number, seen| match listed.iter().find(|candidate| candidate.number == *number) {
+        Some(candidate) if candidate.held => {
+            *seen = true;
+            true
+        }
+        Some(_) if *seen => {
+            back.push(*number);
+            false
+        }
+        _ => true,
+    });
+    back
+}
+
+/// Whether a run that ended without success was stopped by a person: a stop
+/// is under way, or the issue says it was stopped since the run began. A row
+/// stopped earlier, by a run that failed before it wrote anything, is not.
+pub fn stopped_by_hand(stopping: bool, row: Option<&super::state::IssueRow>, started_at: u64) -> bool {
+    stopping || row.is_some_and(|row| row.status == "stopped" && row.updated_at >= util::stamp(started_at))
+}
+
 /// Which ready issues to start, given what is running and how many more may
 /// run. Two issues whose scopes overlap never run together, whatever the
 /// plan said: their developers would edit the same files.
@@ -305,6 +332,8 @@ struct State {
     merged: Vec<u64>,
     opened: Vec<u64>,
     failed: Vec<u64>,
+    /// Issues a person stopped, kept out until they lift the label. See `readmit`.
+    stopped: BTreeMap<u64, bool>,
     /// No longer registered. What runs finishes, and nothing new starts.
     aside: bool,
 }
@@ -326,6 +355,7 @@ fn state_of(home: &Path, project: &Project) -> Result<State> {
         merged: Vec::new(),
         opened: Vec::new(),
         failed: Vec::new(),
+        stopped: BTreeMap::new(),
         aside: false,
     })
 }
@@ -506,6 +536,12 @@ pub fn run(opts: &Options) -> Result<bool> {
                 Err(e) => return Err(e),
             }
         }
+        // Watching, a stopped issue is picked up again once a person lifts its label.
+        for state in states.iter_mut() {
+            for number in readmit(&mut state.stopped, &state.all) {
+                state.tried.remove(&number);
+            }
+        }
         // A parked issue whose time has come goes first: it is half done.
         // One a person stopped meanwhile stays where it is.
         let now = util::now_secs();
@@ -516,9 +552,8 @@ pub fn run(opts: &Options) -> Result<bool> {
                 let status = store.issue(&state.repo, candidate.number)?.map(|row| row.status);
                 if status.as_deref() != Some("waiting") {
                     println!("  {} {} was stopped while parked", names.tag(project, candidate.number), candidate.key);
-                    // Watching, it is picked up again once its label is lifted.
                     if opts.watch {
-                        state.tried.remove(&candidate.number);
+                        state.stopped.insert(candidate.number, false);
                     }
                     continue;
                 }
@@ -647,6 +682,18 @@ pub fn run(opts: &Options) -> Result<bool> {
             publish(&states, &running, held_back.as_deref());
             continue;
         }
+        // Stopped by a person, not failed. It carries the `blocked` label now.
+        // A run that found the stop still holding the issue counts the same.
+        let row = store.issue(&state.repo, number)?;
+        if !status.success() && stopped_by_hand(super::stop::stopping(&home, &state.repo, number), row.as_ref(), done.started_at) {
+            let stage = row.map(|row| row.stage).unwrap_or_default();
+            println!("  {name} {} stopped by hand at {stage} after {:.0} s", done.candidate.key, done.started.elapsed().as_secs_f64());
+            if opts.watch {
+                state.stopped.insert(number, false);
+            }
+            publish(&states, &running, held_back.as_deref());
+            continue;
+        }
         if !status.success() && result.contains(super::ALREADY_RUNNING) {
             // Someone started it by hand, or another scheduler has it. That
             // is not a failure of the issue, and nobody needs to look.
@@ -658,18 +705,6 @@ pub fn run(opts: &Options) -> Result<bool> {
             if opts.watch {
                 state.tried.remove(&number);
             }
-            continue;
-        }
-        // Stopped by a person, not failed. It carries the `blocked` label now.
-        let row = store.issue(&state.repo, number)?;
-        if !status.success() && (super::stop::stopping(&home, &state.repo, number) || row.as_ref().is_some_and(|row| row.status == "stopped")) {
-            let stage = row.map(|row| row.stage).unwrap_or_default();
-            println!("  {name} {} stopped by hand at {stage} after {:.0} s", done.candidate.key, done.started.elapsed().as_secs_f64());
-            // Watching, it is picked up again once its label is lifted.
-            if opts.watch {
-                state.tried.remove(&number);
-            }
-            publish(&states, &running, held_back.as_deref());
             continue;
         }
         println!("  {name} {} ended after {:.0} s: {result}", done.candidate.key, done.started.elapsed().as_secs_f64());
@@ -811,6 +846,48 @@ mod tests {
         assert_eq!(waits_on(&blocked, &running, None, None, false), "#3, #4 to be closed");
         blocked.held = true;
         assert_eq!(waits_on(&blocked, &running, None, None, false), "a person: it carries the 'blocked' label");
+    }
+
+    #[test]
+    fn a_stopped_issue_comes_back_only_once_its_label_was_seen_and_then_lifted() {
+        let mut held = candidate(7, &["a/"], 1);
+        held.held = true;
+        let free = candidate(7, &["a/"], 1);
+        let mut stopped = std::collections::BTreeMap::from([(7, false)]);
+        // GitHub's list may not show the label yet. It stays out.
+        assert!(readmit(&mut stopped, std::slice::from_ref(&free)).is_empty());
+        assert!(readmit(&mut stopped, &[]).is_empty());
+        // Seen with it, then without it: a person lifted it.
+        assert!(readmit(&mut stopped, std::slice::from_ref(&held)).is_empty());
+        assert!(readmit(&mut stopped, std::slice::from_ref(&held)).is_empty());
+        assert_eq!(readmit(&mut stopped, &[free]), vec![7]);
+        assert!(stopped.is_empty());
+    }
+
+    #[test]
+    fn a_run_was_stopped_by_hand_only_if_the_stop_came_after_it_started() {
+        let row = |status: &str, updated_at: &str| super::super::state::IssueRow {
+            repo: "o/r".into(),
+            number: 7,
+            key: "a".into(),
+            title: String::new(),
+            run_id: "r".into(),
+            stage: "develop".into(),
+            status: status.into(),
+            head_sha: None,
+            pr_url: None,
+            failure: None,
+            updated_at: updated_at.into(),
+            wake_at: None,
+        };
+        // 2026-12-02T08:00:00Z
+        let started = 1_796_198_400;
+        assert!(stopped_by_hand(true, None, started));
+        assert!(stopped_by_hand(false, Some(&row("stopped", "2026-12-02T08:00:05Z")), started));
+        // Stopped before this run began, and the run ended before it said otherwise.
+        assert!(!stopped_by_hand(false, Some(&row("stopped", "2026-12-02T07:59:00Z")), started));
+        assert!(!stopped_by_hand(false, Some(&row("failed", "2026-12-02T08:00:05Z")), started));
+        assert!(!stopped_by_hand(false, None, started));
     }
 
     #[test]
