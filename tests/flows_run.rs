@@ -518,6 +518,39 @@ fn a_lent_slot_missing_a_flow_reruns_it_here() {
 }
 
 #[test]
+fn a_paused_host_is_not_contacted() {
+    let bench = Bench::new("paused");
+    bench.history(PAST);
+    fs::write(bench.path("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3, paused: true }]\n").unwrap();
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not lent: paused"), "{text}");
+    assert!(bench.log("log/ssh").is_empty(), "{:?}", bench.log("log/ssh"));
+    assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+}
+
+#[test]
+fn a_lent_run_leaves_its_answer_and_no_use() {
+    let bench = lent_bench("answer");
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let answer: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/remote/m.json")).unwrap()).unwrap();
+    assert_eq!(answer["lendable"], true, "{answer}");
+    assert!(!bench.path("home/remote/m.use.json").exists(), "{text}");
+}
+
+#[test]
+fn a_host_not_lent_leaves_why() {
+    let bench = lent_bench("why");
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_XCODE", "27B60")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let answer: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/remote/m.json")).unwrap()).unwrap();
+    assert_eq!(answer["lendable"], false, "{answer}");
+    assert_eq!(answer["why"], "Xcode 27B60 there, 27B52 here", "{answer}");
+}
+
+#[test]
 fn a_tool_mismatch_runs_here_alone() {
     let bench = lent_bench("mismatch");
     let (output, text) = bench.run(FULL, &[("STUB_MAC_XCODE", "27B60")]);

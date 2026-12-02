@@ -255,6 +255,18 @@ enum RemoteCommand {
         /// A Mac in this machine's config.yaml
         host: Option<String>,
     },
+    /// Stop lending a Mac's simulators to full runs, without contacting
+    /// it, until `resume`. Remote Login on the Mac still decides whether it
+    /// can be reached at all
+    Pause {
+        /// A Mac in this machine's config.yaml
+        host: String,
+    },
+    /// Lend a paused Mac's simulators to full runs again
+    Resume {
+        /// A Mac in this machine's config.yaml
+        host: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -902,10 +914,24 @@ fn run() -> Result<bool> {
                     if slots == 0 {
                         bail!("--slots must be at least 1");
                     }
-                    engine::remote::add(&home, engine::config::RemoteHost { host, user, slots }, yes)
+                    engine::remote::add(&home, engine::config::RemoteHost { host, user, slots, paused: false }, yes)
                 }
                 RemoteCommand::Check { host: Some(host) } => engine::remote::check_host(&home, &host),
                 RemoteCommand::Check { host: None } => engine::remote::check_here(&home),
+                RemoteCommand::Pause { host } => {
+                    if !engine::remote::set_paused(&home, &host, true)? {
+                        bail!("{host} is not in remote_simulators");
+                    }
+                    println!("{host} is paused: full runs leave it alone. To close it, turn off Remote Login on it");
+                    Ok(true)
+                }
+                RemoteCommand::Resume { host } => {
+                    if !engine::remote::set_paused(&home, &host, false)? {
+                        bail!("{host} is not in remote_simulators");
+                    }
+                    println!("{host} is lent again: full runs use it when it's free and quiet");
+                    Ok(true)
+                }
             }
         }
     }

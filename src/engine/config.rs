@@ -45,6 +45,10 @@ pub struct RemoteHost {
     pub user: String,
     /// At most this many of its simulators at once.
     pub slots: u32,
+    /// Full runs leave it alone, without contacting it, while this is set.
+    /// Remote Login on the Mac still decides whether it can be reached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// One project on this machine: a checkout of its repository.
@@ -175,7 +179,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("config.yaml"), "remote_simulators:\n  - { host: jae-macbook.local, user: factory-runner, slots: 3 }\n").unwrap();
         let config = Config::load(&home).unwrap();
-        assert_eq!(config.remote_simulators, [RemoteHost { host: "jae-macbook.local".into(), user: "factory-runner".into(), slots: 3 }]);
+        assert_eq!(config.remote_simulators, [RemoteHost { host: "jae-macbook.local".into(), user: "factory-runner".into(), slots: 3, paused: false }]);
         config.save(&home).unwrap();
         assert_eq!(Config::load(&home).unwrap(), config);
 

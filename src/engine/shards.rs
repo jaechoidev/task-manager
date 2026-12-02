@@ -354,6 +354,8 @@ struct Lent {
     /// This Mac's probe, whose versions the share must match.
     ours: Probe,
     _lock: lock::Held,
+    /// Says which run is using the Mac, for as long as this run holds it.
+    _use: Option<remote::InUseMark>,
 }
 
 /// The Macs in this machine's config that can take a share of this run,
@@ -369,6 +371,10 @@ fn lend(home: &Path, opts: &RunFlows, label: &str) -> Result<Vec<Lent>> {
     };
     let mut asked = Vec::new();
     for host in hosts {
+        if host.paused {
+            note(opts, &format!("{label}: {} not lent: paused", host.host))?;
+            continue;
+        }
         match lock::try_acquire(home, &format!("remote-{}", host.host)) {
             Ok(Some(held)) => asked.push((host, held)),
             Ok(None) => note(opts, &format!("{label}: {} not lent: busy with another full run", host.host))?,
@@ -390,8 +396,23 @@ fn lend(home: &Path, opts: &RunFlows, label: &str) -> Result<Vec<Lent>> {
     let ours = ours.map_err(|_| anyhow!("this Mac's probe panicked"))?;
     let mut lent = Vec::new();
     for ((host, lock), theirs) in asked.into_iter().zip(theirs) {
-        match theirs.and_then(|theirs| remote::lendable(&theirs, &ours, host.slots)) {
-            Ok(slots) => lent.push(Lent { host, slots, ours: ours.clone(), _lock: lock }),
+        let (decision, probe) = match theirs {
+            Ok(theirs) => (remote::lendable(&theirs, &ours, host.slots), Some(theirs)),
+            Err(why) => (Err(why), None),
+        };
+        // Kept for the Schedule screen. Losing it only leaves that older.
+        let answer = remote::LastAnswer { at: util::now_secs(), lendable: decision.is_ok(), why: decision.as_ref().err().cloned(), probe };
+        if let Err(e) = remote::record_answer(home, &host.host, &answer) {
+            eprintln!("{} answer was not kept: {e:#}", host.host);
+        }
+        match decision {
+            Ok(slots) => {
+                let mark = remote::mark_in_use(home, &host.host, opts.repo.as_deref().unwrap_or(""), opts.issue.unwrap_or(0));
+                if let Err(e) = &mark {
+                    eprintln!("{} use was not noted: {e:#}", host.host);
+                }
+                lent.push(Lent { host, slots, ours: ours.clone(), _lock: lock, _use: mark.ok() });
+            }
             Err(why) => note(opts, &format!("{label}: {} not lent: {why}", host.host))?,
         }
     }

@@ -249,6 +249,21 @@ fn host(name: &str, user: &str, slots: u32) -> RemoteHost {
 }
 
 #[test]
+fn pause_and_resume_from_the_command_line() {
+    let bench = Bench::new("pause");
+    fs::write(bench.path("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
+    let paused = bench.studio(&["remote", "pause", "m"], None, &[]);
+    assert_eq!(paused.status.code(), Some(0), "{}", text(&paused));
+    assert!(fs::read_to_string(bench.path("home/config.yaml")).unwrap().contains("paused: true"));
+    let resumed = bench.studio(&["remote", "resume", "m"], None, &[]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", text(&resumed));
+    assert!(!fs::read_to_string(bench.path("home/config.yaml")).unwrap().contains("paused"));
+    let unknown = bench.studio(&["remote", "pause", "nope"], None, &[]);
+    assert_eq!(unknown.status.code(), Some(2), "{}", text(&unknown));
+    assert!(text(&unknown).contains("nope is not in remote_simulators"), "{}", text(&unknown));
+}
+
+#[test]
 fn key_makes_one_key_and_prints_the_line() {
     let bench = Bench::new("key");
     let name = String::from_utf8(Command::new("hostname").arg("-s").output().unwrap().stdout).unwrap().trim().to_string();

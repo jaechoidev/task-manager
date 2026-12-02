@@ -1046,28 +1046,126 @@ pub fn check_host(home: &Path, name: &str) -> Result<bool> {
     let Some(host) = Config::load(home)?.remote_simulators.into_iter().find(|known| known.host == name) else {
         bail!("{name} is not in {}. `factory remote add` adds it", home.join("config.yaml").display());
     };
+    // A run using it now holds it: asking would only disturb the share.
+    if let Some(use_) = in_use(home, &host.host) {
+        println!("in use by {} #{}", use_.repo, use_.number);
+        return Ok(true);
+    }
+    let answer = check_now(home, &host);
+    let Some(theirs) = &answer.probe else {
+        println!("the probe failed: {}", answer.why.unwrap_or_default());
+        return Ok(false);
+    };
+    print!("{}", probe_lines(theirs));
+    match &answer.why {
+        None => match theirs.simulators.min(host.slots) {
+            1 => println!("lendable: 1 simulator"),
+            slots => println!("lendable: {slots} simulators"),
+        },
+        Some(why) => println!("not lendable: {why}"),
+    }
+    Ok(true)
+}
+
+/// What a lent Mac last answered, kept so the Schedule screen can show it
+/// without asking the Mac on every refresh.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LastAnswer {
+    pub at: u64,
+    pub lendable: bool,
+    pub why: Option<String>,
+    pub probe: Option<Probe>,
+}
+
+/// The run using a lent Mac, while it does.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InUse {
+    pub repo: String,
+    pub number: u64,
+    pub since: u64,
+    pub pid: u32,
+}
+
+fn record_file(home: &Path, host: &str, suffix: &str) -> PathBuf {
+    home.join("remote").join(format!("{host}{suffix}"))
+}
+
+/// Writes a file whole, through a temporary file and a rename, so a reader
+/// never sees half of it.
+fn write_whole(file: &Path, text: &str) -> Result<()> {
+    let dir = file.parent().expect("a record file is in a folder");
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let partial = file.with_extension(format!("{}.partial", std::process::id()));
+    std::fs::write(&partial, text).with_context(|| format!("writing {}", partial.display()))?;
+    std::fs::rename(&partial, file).with_context(|| format!("renaming {}", partial.display()))
+}
+
+pub fn record_answer(home: &Path, host: &str, answer: &LastAnswer) -> Result<()> {
+    write_whole(&record_file(home, host, ".json"), &serde_json::to_string_pretty(answer)?)
+}
+
+pub fn last_answer(home: &Path, host: &str) -> Option<LastAnswer> {
+    std::fs::read_to_string(record_file(home, host, ".json")).ok().and_then(|text| serde_json::from_str(&text).ok())
+}
+
+/// While this lives, the run that made it is using the lent Mac.
+pub struct InUseMark {
+    file: PathBuf,
+}
+
+impl Drop for InUseMark {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+pub fn mark_in_use(home: &Path, host: &str, repo: &str, number: u64) -> Result<InUseMark> {
+    let file = record_file(home, host, ".use.json");
+    let use_ = InUse { repo: repo.to_string(), number, since: super::util::now_secs(), pid: std::process::id() };
+    write_whole(&file, &serde_json::to_string_pretty(&use_)?)?;
+    Ok(InUseMark { file })
+}
+
+/// The run using the Mac, if one is. A file whose process is gone, as when
+/// a run crashed, means nobody.
+pub fn in_use(home: &Path, host: &str) -> Option<InUse> {
+    let use_: InUse = serde_json::from_str(&std::fs::read_to_string(record_file(home, host, ".use.json")).ok()?).ok()?;
+    let alive = Command::new("/bin/kill").args(["-0", &use_.pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+    alive.then_some(use_)
+}
+
+/// Sets or clears a lent Mac's pause in config.yaml. False, writing
+/// nothing, for a Mac that isn't there.
+pub fn set_paused(home: &Path, host: &str, paused: bool) -> Result<bool> {
+    let mut config = Config::load(home)?;
+    let Some(entry) = config.remote_simulators.iter_mut().find(|known| known.host == host) else {
+        return Ok(false);
+    };
+    entry.paused = paused;
+    config.save(home)?;
+    Ok(true)
+}
+
+/// Asks a lent Mac for its probe now, compares it with this Mac's, and
+/// records the answer.
+pub fn check_now(home: &Path, host: &RemoteHost) -> LastAnswer {
     // This Mac's own probe takes seconds too, so it runs alongside theirs.
     // With no run here, its iOS is its pool's, which its full runs are given.
     let (ours, theirs) = thread::scope(|scope| {
         let ours = scope.spawn(|| local_probe(home, None));
-        let theirs = probe_host(home, &host);
+        let theirs = probe_host(home, host);
         (ours.join(), theirs)
     });
-    let theirs = match theirs {
-        Ok(probe) => probe,
-        Err(why) => {
-            println!("the probe failed: {why}");
-            return Ok(false);
-        }
+    let (decision, probe) = match (theirs, ours) {
+        (Ok(theirs), Ok(ours)) => (lendable(&theirs, &ours, host.slots).map(|_| ()), Some(theirs)),
+        (Ok(theirs), Err(_)) => (Err("this Mac's probe panicked".to_string()), Some(theirs)),
+        (Err(why), _) => (Err(why), None),
     };
-    let ours = ours.map_err(|_| anyhow!("this Mac's probe panicked"))?;
-    print!("{}", probe_lines(&theirs));
-    match lendable(&theirs, &ours, host.slots) {
-        Ok(1) => println!("lendable: 1 simulator"),
-        Ok(slots) => println!("lendable: {slots} simulators"),
-        Err(why) => println!("not lendable: {why}"),
+    let answer = LastAnswer { at: super::util::now_secs(), lendable: decision.is_ok(), why: decision.err(), probe };
+    if let Err(e) = record_answer(home, &host.host, &answer) {
+        eprintln!("the answer was not kept: {e:#}");
     }
-    Ok(true)
+    answer
 }
 
 /// `factory remote check`, on the Mac that lends, as the user the other
@@ -1165,6 +1263,54 @@ fn not_writable(what: &str, path: &Path) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_home(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("factory-remote-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_last_answer_round_trips() {
+        let home = scratch_home("answer");
+        assert_eq!(last_answer(&home, "m"), None);
+        let answer = LastAnswer { at: 5, lendable: false, why: Some("not quiet: CPU 41% idle".into()), probe: None };
+        record_answer(&home, "m", &answer).unwrap();
+        assert_eq!(last_answer(&home, "m"), Some(answer));
+    }
+
+    #[test]
+    fn in_use_counts_only_while_its_pid_lives() {
+        let home = scratch_home("use");
+        let mark = mark_in_use(&home, "m", "o/r", 7).unwrap();
+        let found = in_use(&home, "m").expect("in use while the mark lives");
+        assert_eq!((found.repo.as_str(), found.number, found.pid), ("o/r", 7, std::process::id()));
+        drop(mark);
+        assert!(in_use(&home, "m").is_none());
+        assert!(!home.join("remote/m.use.json").exists());
+
+        // A run that crashed leaves its file, with a pid that is gone.
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        let dead = InUse { repo: "o/r".into(), number: 8, since: 1, pid: child.id() };
+        std::fs::create_dir_all(home.join("remote")).unwrap();
+        std::fs::write(home.join("remote/m.use.json"), serde_json::to_string(&dead).unwrap()).unwrap();
+        assert!(in_use(&home, "m").is_none());
+    }
+
+    #[test]
+    fn pause_and_resume_change_the_config() {
+        let home = scratch_home("pause");
+        std::fs::write(home.join("config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
+        assert!(set_paused(&home, "m", true).unwrap());
+        assert!(Config::load(&home).unwrap().remote_simulators[0].paused);
+        assert!(set_paused(&home, "m", false).unwrap());
+        assert!(!std::fs::read_to_string(home.join("config.yaml")).unwrap().contains("paused"));
+        let before = std::fs::read_to_string(home.join("config.yaml")).unwrap();
+        assert!(!set_paused(&home, "nope", true).unwrap());
+        assert_eq!(std::fs::read_to_string(home.join("config.yaml")).unwrap(), before);
+    }
 
     /// The probe's answer in the plan, from a Mac that can be lent.
     fn quiet() -> Probe {
