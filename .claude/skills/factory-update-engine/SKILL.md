@@ -79,6 +79,16 @@ factory skills update <owner>/<name>
 
 It commits the skills of the new version to the project's default branch through GitHub, as this machine's `gh` account, or says they already match. Report what each one did.
 
-## 5. What this skill leaves to others
+## 5. Check each lent Mac
+
+Skip this when `~/.factory/config.yaml` has no `remote_simulators`. Otherwise, for each `host` there:
+
+```bash
+factory remote check <host>
+```
+
+`not lendable: protocol <n> there, <m> here` means this release changed `remote::PROTOCOL`. That Mac isn't lent again until its owner rebuilds its `/usr/local/bin/factory` from this commit and installs it with sudo, as the README's "Lending a Mac's simulators" says. Tell the person, with the commit. A Mac that doesn't answer may be asleep or away. Say so, and that the check can be run again once it's back.
+
+## 6. What this skill leaves to others
 
 Project settings, labels and the files that came from the app template are not updated here. The account that owns the projects runs the `factory-update-project` skill for them, on the MacBook. Tell each project's sessions to pull their default branch and start a fresh session, so they load the new skills.

@@ -34,6 +34,9 @@ factory providers
 factory providers check <name> [--tier <tier>]
 factory serve --repo-dir <checkout>
 factory status
+factory remote key
+factory remote add <host> --user <user> --slots <n> [--yes]
+factory remote check [<host>]
 ```
 
 | Command | Does | Exit code |
@@ -60,6 +63,7 @@ factory status
 | `providers` | Lists this machine's agent subscriptions, what each one's check found, quota where it can be read, and who fills each role. `providers check <name>` tries one for real | 1 when the file has a problem, or a check failed |
 | `serve` | Serves the local API that the app and other clients use | |
 | `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand | |
+| `remote` | Lends one Mac's simulators to the other's full runs: see [Lending a Mac's simulators](#lending-a-macs-simulators). `key`, `add` and `check <host>` run on the Mac that borrows, `check` with no host on the Mac that lends. `serve` is the lent Mac's forced command | `add`: 1 when the host key isn't trusted. `check`: 1 when the probe or a check fails. `serve`: 2 when it refuses |
 
 Exit code 2 means the command itself could not run.
 
@@ -661,6 +665,151 @@ export PATH="/opt/homebrew/opt/openjdk/bin:/opt/homebrew/opt/rustup/bin:$HOME/.c
 
 The service takes its `PATH` from the shell that installs it, so this line is also what lets it find them.
 
+## Lending a Mac's simulators
+
+The full run can also use another Mac's simulators, such as a MacBook's while the Mac Studio runs the engine. The Studio logs in to it over SSH as a user that exists only for this, sends it a share of the flows with the app the Studio built, and merges what comes back into one report. Only the full run of a scoped workflow lends (`check/verify-full`, through `FACTORY_FLOWS_RUNNER`). The rounds stay on the Studio.
+
+- **The switch is Remote Login** on the lent Mac, in System Settings > General > Sharing. On, each full run that finds the Mac free and quiet uses it. Off, nothing can log in, and full runs use the Studio's own simulators. Turn it off whenever you want the Mac back. A share running at that moment may finish or be lost, and a lost share's flows run on the Studio.
+- **Home network only.** The host is a `.local` name. Away from home the probe gets no answer, and full runs stay on the Studio.
+- **Nothing about lending fails an issue.** Before each full run the Studio asks the Mac for its probe. It lends the Mac only when both have the same lending protocol, Xcode build, newest iOS runtime and Maestro version, no other full run has it, and it is quiet: its CPU at least 50% idle and its memory pressure normal. Otherwise the step's log says why, as in `full: jae-macbook.local not lent: Xcode 27B52 there, 27B60 here`, and the run goes on without it.
+- **What a lent Mac can't finish runs here.** A share that is lost (the lid closed, Wi-Fi gone, Remote Login turned off) or a simulator that leaves no result has its flows run on the Studio afterwards. So does a flow that failed there because Maestro couldn't drive the simulator. Any other failure counts, exactly as on the Studio.
+
+The order of the setup: steps 1 to 4 on the lent Mac, `factory remote key` on the Studio, step 5 on the lent Mac, `factory remote add` on the Studio, then `factory remote check` on both. The examples call the lent Mac `jae-macbook.local` and its user `factory-runner`.
+
+### On the lent Mac, once
+
+Its owner does these, with `sudo` where shown.
+
+1. **A user for the flows.** In System Settings > Users & Groups, add a standard user, not an administrator: `factory-runner`. The app the agents built runs as this user, so it must have nothing of yours.
+2. **Your home, closed to it.** New users join the `staff` group, which can read a home by default. As yourself:
+
+   ```bash
+   chmod 700 ~
+   ```
+
+   Do the same for any other home step 6 finds readable.
+3. **Remote Login for that user alone, by key only.** In System Settings > General > Sharing, turn on Remote Login and allow only `factory-runner`. Then write sshd's settings:
+
+   ```bash
+   sudo tee /etc/ssh/sshd_config.d/100-factory.conf > /dev/null <<'EOF'
+   PasswordAuthentication no
+   KbdInteractiveAuthentication no
+   AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+   Match User factory-runner
+       ClientAliveInterval 10
+       ClientAliveCountMax 3
+   EOF
+   ```
+
+   - **`AuthorizedKeysFile`** makes sshd read the keys from a file of root's, so `factory-runner` can't change which keys get in.
+   - **The `ClientAlive` lines** make sshd check the connection every 10 seconds, and end the session after 3 checks go unanswered. Without them the Mac doesn't notice that the Studio is gone, and a lost share's simulators keep running.
+   - **The `Match` block goes last.** It runs to the end of the file, so a line after it would apply to `factory-runner` alone.
+
+   `sudo sshd -t` checks the file and prints nothing when it's fine. Delete `/Users/factory-runner/.ssh/authorized_keys` if an earlier test left one. sshd doesn't read it any more, but a key there would work again if this setting were ever lost.
+4. **The program and the simulators.** In a checkout of this repository, at the commit the Studio runs (`factory --version` names it), build the program and install it where the Studio's key runs it, owned by root:
+
+   ```bash
+   cargo build --release
+   ```
+
+   ```bash
+   sudo install -m 755 -o root target/release/factory /usr/local/bin/factory
+   ```
+
+   Then log in as `factory-runner` (fast user switching works) and, in Terminal there, make its 3 pool simulators:
+
+   ```bash
+   mkdir -p ~/.factory && printf 'pools:\n  simulator: 3\n' > ~/.factory/config.yaml
+   ```
+
+   ```bash
+   factory capacity --prepare
+   ```
+
+   It also warns about tools a lent Mac doesn't need, such as `gh`, `codex` and `claude`, and exits 1 for them. Check that Homebrew's Maestro and its Java run for this user:
+
+   ```bash
+   /opt/homebrew/bin/maestro --version
+   ```
+
+5. **The Studio's key.** Put the line `factory remote key` prints on the Studio in a key file of root's:
+
+   ```bash
+   sudo mkdir -p /etc/ssh/authorized_keys
+   ```
+
+   ```bash
+   printf '%s\n' '<the line>' | sudo tee /etc/ssh/authorized_keys/factory-runner > /dev/null
+   ```
+
+   ```bash
+   sudo chown root:wheel /etc/ssh/authorized_keys/factory-runner && sudo chmod 644 /etc/ssh/authorized_keys/factory-runner
+   ```
+
+   The line starts `restrict,command="/usr/local/bin/factory remote serve"`. The key can run `factory remote serve` and nothing else: no shell, no terminal, no forwarding. `serve` answers the probe and runs a share, and refuses anything else. Since root owns both the program and the key file, code run in one share can't change them for later shares.
+6. **The check.** As `factory-runner`:
+
+   ```bash
+   /usr/local/bin/factory remote check
+   ```
+
+   It prints the probe the Studio will get: the lending protocol, the Xcode build, the newest iOS runtime, the Maestro version and how many pool simulators there are. `maestro: unknown` means Maestro didn't run for this user. Then come three checks, each a `pass` or `FAIL` line, and it exits 1 when one fails:
+   - no home in `/Users` but `Shared` and its own can be read
+   - the program it runs as can't be written, which is why it is run by its full path
+   - `/etc/ssh/authorized_keys/factory-runner` is there and can't be written
+
+### On the Studio
+
+```bash
+factory remote key
+```
+
+```bash
+factory remote add jae-macbook.local --user factory-runner --slots 3
+```
+
+```bash
+factory remote check jae-macbook.local
+```
+
+- **`remote key`** makes the Studio's key the first time, at `~/.factory/remote/id_ed25519`, with no passphrase, since the service uses it unattended. It prints the line for the lent Mac's key file, and the same line each time after. It never prints the private key. Every `ssh` the engine runs uses this key and `~/.factory/remote/known_hosts`, and reads no SSH config, so nothing in the account's own `~/.ssh` counts.
+- **`remote add`** asks the Mac for its host key and shows the fingerprint. Compare it with what this gives on the lent Mac:
+
+  ```bash
+  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+  ```
+
+  Only after `y` does it keep the host key, in `~/.factory/remote/known_hosts`. Then it asks for the probe, prints it, and writes the Mac to `~/.factory/config.yaml`:
+
+  ```yaml
+  remote_simulators:
+    - { host: jae-macbook.local, user: factory-runner, slots: 3 }
+  ```
+
+  - **`--slots`** caps how many of its simulators one full run uses.
+  - **`add` again** replaces the entry, to change the slots or the user.
+  - **`--yes`** trusts the host key without asking, and still prints its fingerprint.
+  - **A Mac asleep** while you add it is added all the same: `add` says why the probe failed, and exits 0.
+  - **After `n`** nothing is written, and it exits 1.
+- **`remote check <host>`** asks the Mac for its probe, prints it, and says whether a full run would lend it now: `lendable: 3 simulators`, or `not lendable:` and why, measured against the Studio. It runs nothing there and takes no lock. It exits 1 only when the probe fails, and says why: `Remote Login off`, `no answer in 5 s`, `the key was refused`, or `its host key changed`. A changed host key comes with a reinstalled macOS: compare the new fingerprint as above, and run `remote add` again.
+
+### Keeping it working
+
+- **The lent Mac's program has to speak the Studio's lending protocol** (`remote::PROTOCOL`). When an engine update changes it, the Studio says `protocol 1 there, 2 here` and lends nothing until that program is rebuilt from the Studio's commit and installed again, on the lent Mac:
+
+  ```bash
+  cargo build --release
+  ```
+
+  ```bash
+  sudo install -m 755 -o root target/release/factory /usr/local/bin/factory
+  ```
+
+  The `factory-update-engine` skill checks for it. Xcode, the iOS runtime and Maestro work the same way: lending stops until both Macs have the same.
+- **Before going back to an older engine on the Studio,** remove `remote_simulators` from `~/.factory/config.yaml`. The config refuses fields it doesn't know, so an engine from before lending can't read a file that has it, and stops.
+- **A flow's files.** A share carries the app and the whole folder each flow is in (for these projects, `.maestro/`). A flow that refers to a file outside its own folder, such as a `runFlow` of a flow elsewhere in the repository, finds nothing there on the lent Mac, since that file isn't carried. No project does this today. Keep what a flow uses in its own folder.
+- **To stop lending for a while,** turn off Remote Login. To stop for good, also remove the entry from the Studio's `config.yaml`.
+
 ## Skills
 
 A project run by factory carries skills for the Claude Code sessions people work in there, in `.claude/skills/factory-*`. They are the steps that need judgment or a person's word, written down so every session follows them the same way. The rest is commands.
@@ -713,7 +862,8 @@ cargo install --path .
 | `src/engine/lock.rs` | Locks that hold across processes |
 | `src/engine/capacity.rs` | What the machine has, and how much to run at once |
 | `src/engine/checkout.rs` | What `project add` checks in a checkout |
-| `src/engine/config.rs` | This machine's settings: pools, the handoff folder |
+| `src/engine/config.rs` | This machine's settings: pools, the handoff folder, the Macs that lend it simulators |
+| `src/engine/remote.rs` | Lending a Mac's simulators: the probe and the lending check, both ends of the `ssh`, and the setup commands |
 | `src/engine/providers.rs` | This machine's subscriptions, and who may fill which role |
 | `src/engine/qualify.rs` | The check a provider must pass before the engine uses it |
 | `src/engine/ledger.rs` | Who is out of quota, and until when |

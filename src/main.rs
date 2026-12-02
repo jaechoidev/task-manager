@@ -204,7 +204,7 @@ enum Top {
         #[arg(long)]
         refresh: bool,
     },
-    /// Lend this Mac's simulators to another Mac's full runs, over SSH
+    /// Lend one Mac's simulators to another Mac's full runs, over SSH
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
@@ -217,6 +217,34 @@ enum RemoteCommand {
     /// a share for `run`, as SSH_ORIGINAL_COMMAND says. Refuses anything
     /// else, and exits 2 when it refuses
     Serve,
+    /// Make this Mac's key for lent Macs the first time, and print the line
+    /// for a lent Mac's key file. The private key is never printed
+    Key,
+    /// Show a Mac's host key and trust it once you say so, ask the Mac for
+    /// its probe, and lend its simulators to this Mac's full runs from now
+    /// on. Exits 1, writing nothing, when the key isn't trusted
+    Add {
+        /// Its name on the network, as jae-macbook.local
+        host: String,
+        /// The account on it that runs the flows
+        #[arg(long)]
+        user: String,
+        /// At most this many of its simulators at once
+        #[arg(long)]
+        slots: u32,
+        /// Trust the host key without asking. Its fingerprint is still printed
+        #[arg(long)]
+        yes: bool,
+    },
+    /// With a host: ask that Mac for its probe and say whether a full run
+    /// would lend it now, running nothing there. Exits 1 when the probe
+    /// fails. Without one, on the Mac that lends, as the user that runs
+    /// the flows: print its probe and check what that user can read and
+    /// write. Exits 1 when a check fails
+    Check {
+        /// A Mac in this machine's config.yaml
+        host: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -850,7 +878,24 @@ fn run() -> Result<bool> {
             Ok(repo::passed(&checks))
         }
 
-        Top::Remote { command: RemoteCommand::Serve } => engine::remote::serve(&engine::util::home()?),
+        Top::Remote { command } => {
+            let home = engine::util::home()?;
+            match command {
+                RemoteCommand::Serve => engine::remote::serve(&home),
+                RemoteCommand::Key => {
+                    println!("{}", engine::remote::key(&home)?);
+                    Ok(true)
+                }
+                RemoteCommand::Add { host, user, slots, yes } => {
+                    if slots == 0 {
+                        bail!("--slots must be at least 1");
+                    }
+                    engine::remote::add(&home, engine::config::RemoteHost { host, user, slots }, yes)
+                }
+                RemoteCommand::Check { host: Some(host) } => engine::remote::check_host(&home, &host),
+                RemoteCommand::Check { host: None } => engine::remote::check_here(&home),
+            }
+        }
     }
 }
 

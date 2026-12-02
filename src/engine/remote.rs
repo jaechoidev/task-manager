@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -22,11 +22,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::config::RemoteHost;
+use super::config::{Config, RemoteHost};
 use super::{capacity, lock};
 
 /// The version of what the two Macs say to each other. Both must have the same.
 pub const PROTOCOL: u32 = 1;
+
+/// The key this Mac logs in to lent Macs with, in `<home>/remote/`.
+const KEY: &str = "id_ed25519";
+
+/// The host keys of the lent Macs, in `<home>/remote/`.
+const KNOWN_HOSTS: &str = "known_hosts";
+
+/// What a lent Mac's key file puts before this Mac's key: the key can run
+/// `serve` and nothing else, with no forwarding and no terminal.
+const FORCED: &str = r#"restrict,command="/usr/local/bin/factory remote serve""#;
 
 /// The lock a lent Mac holds while it runs a share.
 const SHARE_LOCK: &str = "remote-share";
@@ -155,13 +165,21 @@ fn mismatch(there: Versions, here: Versions) -> Option<String> {
     if there.0 != here.0 {
         return Some(format!("protocol {} there, {} here", there.0, here.0));
     }
-    let said = |version: &str| if version.is_empty() { "unknown".to_string() } else { version.to_string() };
     for (tool, (theirs, ours)) in ["Xcode", "iOS", "Maestro"].into_iter().zip(there.1.into_iter().zip(here.1)) {
         if theirs.is_empty() || ours.is_empty() || theirs != ours {
-            return Some(format!("{tool} {} there, {} here", said(theirs), said(ours)));
+            return Some(format!("{tool} {} there, {} here", or_unknown(theirs), or_unknown(ours)));
         }
     }
     None
+}
+
+/// A version in words: `unknown` when it couldn't be read.
+fn or_unknown(version: &str) -> &str {
+    if version.is_empty() {
+        "unknown"
+    } else {
+        version
+    }
 }
 
 /// Why `serve` would not do what it was asked. It exits 2 with `refused: <why>`.
@@ -311,9 +329,9 @@ fn ssh(home: &Path, host: &RemoteHost, what: &str) -> Command {
     let mut command = Command::new(program);
     command
         .args(["-F", "none", "-i"])
-        .arg(dir.join("id_ed25519"))
+        .arg(dir.join(KEY))
         .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", "-o"])
-        .arg(format!("UserKnownHostsFile={}", dir.join("known_hosts").display()))
+        .arg(format!("UserKnownHostsFile={}", dir.join(KNOWN_HOSTS).display()))
         .args(["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"])
         .arg(format!("{}@{}", host.user, host.host))
         .arg(what);
@@ -793,6 +811,270 @@ fn watch_parent(leftovers: Arc<Mutex<Leftovers>>) {
 /// A mutex's value, even when a thread panicked holding it.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The first line with something on it.
+fn first_line(text: &str) -> String {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").to_string()
+}
+
+/// `<home>/remote/`, made if it isn't there, and readable by this user alone.
+fn remote_folder(home: &Path) -> Result<PathBuf> {
+    let dir = home.join("remote");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).with_context(|| format!("making {} private", dir.display()))?;
+    Ok(dir)
+}
+
+/// `factory remote key`: the line that lets this Mac in on a lent Mac,
+/// forced to `serve`. The key is made the first time, with no passphrase,
+/// since the service uses it unattended. Only its public half is read.
+pub fn key(home: &Path) -> Result<String> {
+    let dir = remote_folder(home)?;
+    let key = dir.join(KEY);
+    if !key.exists() {
+        let name = first_line(&stdout("hostname", &["-s"]));
+        if name.is_empty() {
+            bail!("`hostname -s` gave no name for the key's comment");
+        }
+        // What ssh-keygen says is kept off this command's one line.
+        let out = Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .args(["-C", &format!("factory-{name}")])
+            .stdin(Stdio::null())
+            .output()
+            .context("starting ssh-keygen")?;
+        if !out.status.success() {
+            bail!("ssh-keygen failed: {}", first_line(&String::from_utf8_lossy(&out.stderr)));
+        }
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).with_context(|| format!("making {} private", key.display()))?;
+    }
+    let public = dir.join(format!("{KEY}.pub"));
+    let text = fs::read_to_string(&public).with_context(|| format!("reading {}", public.display()))?;
+    Ok(format!("{FORCED} {}", text.trim()))
+}
+
+/// `factory remote add`: shows a Mac's host key and trusts it once the
+/// person says so, or at once when `trusted`. Then it asks the Mac for its
+/// probe and lends it to this Mac's full runs from now on, replacing what
+/// the config said of it before. False, with nothing written, when the key
+/// isn't trusted. A Mac that doesn't answer the probe is added all the
+/// same: one asleep during setup is normal.
+pub fn add(home: &Path, host: RemoteHost, trusted: bool) -> Result<bool> {
+    // Read first, so a config that can't be read stops it before anything is written.
+    let mut config = Config::load(home)?;
+    let line = host_key(&host.host)?;
+    println!("{}'s host key: {}", host.host, fingerprint(&line)?);
+    if !trusted && !confirmed("Trust this host key? [y/N] ")? {
+        println!("not trusted, so nothing was written");
+        return Ok(false);
+    }
+    trust(home, &line)?;
+    match probe_host(home, &host) {
+        Ok(probe) => print!("{}", probe_lines(&probe)),
+        Err(why) => println!("the probe failed: {why}. `factory remote check {}` asks again", host.host),
+    }
+    let said = format!("{} as {}, at most {} simulator(s)", host.host, host.user, host.slots);
+    let new = match config.remote_simulators.iter_mut().find(|known| known.host == host.host) {
+        Some(known) => {
+            *known = host;
+            false
+        }
+        None => {
+            config.remote_simulators.push(host);
+            true
+        }
+    };
+    config.save(home)?;
+    println!("{} {said}, in {}", if new { "added" } else { "updated" }, home.join("config.yaml").display());
+    Ok(true)
+}
+
+/// A Mac's ed25519 host key as `ssh-keyscan` gives it: one known_hosts line.
+fn host_key(host: &str) -> Result<String> {
+    let out = Command::new("ssh-keyscan").args(["-t", "ed25519", host]).stdin(Stdio::null()).output().context("starting ssh-keyscan")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')) {
+        return Ok(line.to_string());
+    }
+    let said = first_line(&String::from_utf8_lossy(&out.stderr));
+    let said = if said.is_empty() { String::new() } else { format!(" ({said})") };
+    bail!("{host} gave no ed25519 host key{said}. Is it awake, with Remote Login on?")
+}
+
+/// The fingerprint of a known_hosts line, as `ssh-keygen` gives it.
+fn fingerprint(line: &str) -> Result<String> {
+    let mut child = Command::new("ssh-keygen").args(["-lf", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting ssh-keygen")?;
+    // Dropped at the end of the block, which ends its input.
+    if let Some(mut input) = child.stdin.take() {
+        writeln!(input, "{line}").context("writing to ssh-keygen")?;
+    }
+    let out = child.wait_with_output().context("waiting for ssh-keygen")?;
+    let print = last_line(&String::from_utf8_lossy(&out.stdout));
+    if !out.status.success() || print.is_empty() {
+        bail!("ssh-keygen could not read the host key: {}", first_line(&String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(print)
+}
+
+/// Asks on stdout and reads one line of answer from stdin. Only `y` or `yes` is yes.
+fn confirmed(question: &str) -> Result<bool> {
+    print!("{question}");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    let stdin = io::stdin();
+    stdin.lock().read_line(&mut answer)?;
+    // A terminal shows the answer already. One from a pipe is shown here,
+    // so what follows starts on a line of its own.
+    if !stdin.is_terminal() {
+        println!("{}", answer.trim());
+    }
+    Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Adds a known_hosts line to the engine's own, unless it is there already.
+fn trust(home: &Path, line: &str) -> Result<()> {
+    let file = remote_folder(home)?.join(KNOWN_HOSTS);
+    let known = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+    };
+    if known.lines().any(|known| known.trim() == line) {
+        return Ok(());
+    }
+    let start = if known.is_empty() || known.ends_with('\n') { "" } else { "\n" };
+    let mut out = fs::OpenOptions::new().create(true).append(true).open(&file).with_context(|| format!("opening {}", file.display()))?;
+    writeln!(out, "{start}{line}").with_context(|| format!("writing {}", file.display()))
+}
+
+/// A probe as `<field>: <value>` lines.
+fn probe_lines(probe: &Probe) -> String {
+    format!(
+        "protocol: {}\nxcode: {}\nruntime: {}\nmaestro: {}\nsimulators: {}\nbusy: {}\ncpu_idle: {}\nmemory: {}\n",
+        probe.protocol,
+        or_unknown(&probe.xcode),
+        or_unknown(&probe.runtime),
+        or_unknown(&probe.maestro),
+        probe.simulators,
+        probe.busy,
+        probe.cpu_idle,
+        probe.memory
+    )
+}
+
+/// `factory remote check <host>`, on the Mac that borrows: asks a Mac of
+/// the config for its probe, and says whether a full run would lend it
+/// now, measured against this Mac. It runs nothing there and takes no
+/// lock. False when the probe failed.
+pub fn check_host(home: &Path, name: &str) -> Result<bool> {
+    let Some(host) = Config::load(home)?.remote_simulators.into_iter().find(|known| known.host == name) else {
+        bail!("{name} is not in {}. `factory remote add` adds it", home.join("config.yaml").display());
+    };
+    // This Mac's own probe takes seconds too, so it runs alongside theirs.
+    let (ours, theirs) = thread::scope(|scope| {
+        let ours = scope.spawn(|| local_probe(home));
+        let theirs = probe_host(home, &host);
+        (ours.join(), theirs)
+    });
+    let theirs = match theirs {
+        Ok(probe) => probe,
+        Err(why) => {
+            println!("the probe failed: {why}");
+            return Ok(false);
+        }
+    };
+    let ours = ours.map_err(|_| anyhow!("this Mac's probe panicked"))?;
+    print!("{}", probe_lines(&theirs));
+    match lendable(&theirs, &ours, host.slots) {
+        Ok(1) => println!("lendable: 1 simulator"),
+        Ok(slots) => println!("lendable: {slots} simulators"),
+        Err(why) => println!("not lendable: {why}"),
+    }
+    Ok(true)
+}
+
+/// `factory remote check`, on the Mac that lends, as the user the other
+/// Mac's key logs in as. It prints the probe `serve` would answer, then
+/// checks that this user can read no other user's home, and can't write
+/// this program or the key file. False when a check fails.
+pub fn check_here(home: &Path) -> Result<bool> {
+    // The tools as `serve` finds them. Set before anything runs a program,
+    // and before any thread starts.
+    std::env::set_var("PATH", with_homebrew(&std::env::var_os("PATH").unwrap_or_default().to_string_lossy()));
+    print!("{}", probe_lines(&local_probe(home)));
+    let user = user_name()?;
+    let binary = std::env::current_exe().context("finding this program's file")?;
+    let checks = [other_homes(&users_folder(), &user), not_writable("the binary", &binary), not_writable("the key file", &key_file(&user))];
+    for (passed, said) in &checks {
+        println!("{}: {said}", if *passed { "pass" } else { "FAIL" });
+    }
+    Ok(checks.iter().all(|(passed, _)| *passed))
+}
+
+/// This user's name: `USER`, or what `id -un` says when that isn't set.
+fn user_name() -> Result<String> {
+    let name = std::env::var("USER").ok().filter(|name| !name.is_empty()).unwrap_or_else(|| first_line(&stdout("id", &["-un"])));
+    if name.is_empty() {
+        bail!("neither USER nor `id -un` names this user");
+    }
+    Ok(name)
+}
+
+/// Where the users' homes are. A debug build takes `FACTORY_TEST_USERS_DIR`
+/// instead when that is set, so a test can make some. Not in release builds.
+fn users_folder() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("FACTORY_TEST_USERS_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from("/Users")
+}
+
+/// The key file sshd reads for `user`, as `AuthorizedKeysFile` names it. A
+/// debug build takes `FACTORY_TEST_KEY_FILE` instead when that is set. Not
+/// in release builds.
+fn key_file(user: &str) -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("FACTORY_TEST_KEY_FILE").filter(|value| !value.is_empty()) {
+        return PathBuf::from(file);
+    }
+    Path::new("/etc/ssh/authorized_keys").join(user)
+}
+
+/// Whether this user can read no home in `users` but its own and
+/// `Shared`: listing each fails. With what was found, in words.
+fn other_homes(users: &Path, user: &str) -> (bool, String) {
+    let entries = match fs::read_dir(users) {
+        Ok(entries) => entries,
+        Err(e) => return (false, format!("{} can't be listed: {e}", users.display())),
+    };
+    let mut readable: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "Shared" && name != user && fs::read_dir(users.join(name)).is_ok())
+        .collect();
+    readable.sort();
+    if readable.is_empty() {
+        (true, format!("no other home in {} is readable", users.display()))
+    } else {
+        (false, format!("these homes in {} are readable: {}", users.display(), readable.join(", ")))
+    }
+}
+
+/// Whether this user can't write a file: opening it to append fails.
+/// Nothing is written. A missing file fails the check. With what was
+/// found, in words.
+///
+/// On macOS, a program file that opens can be killed the next time it
+/// starts. Only one this user can write opens, and that fails the check.
+fn not_writable(what: &str, path: &Path) -> (bool, String) {
+    match fs::OpenOptions::new().append(true).open(path) {
+        Ok(_) => (false, format!("{what} {} is writable", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (false, format!("{what} {} is missing", path.display())),
+        Err(_) => (true, format!("{what} {} is not writable", path.display())),
+    }
 }
 
 #[cfg(test)]
