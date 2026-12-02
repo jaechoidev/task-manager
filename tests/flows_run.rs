@@ -137,17 +137,21 @@ fn a_failing_flow_fails_the_run() {
 }
 
 #[test]
-fn a_device_with_no_report_fails_only_its_flows() {
+fn a_device_with_no_report_names_its_flows_and_fails_the_run() {
+    // Flows that never ran say nothing about the code: they stay out of the
+    // report, which the engine carries failures from, and are named instead.
     let bench = Bench::new("lost");
     bench.history(PAST);
-    let (output, text) = bench.run(&["--devices", "U1,U2", "--repo", "o/r", ".maestro"], &[("STUB_NO_REPORT", "U2")]);
+    let summary = bench.path("summary.log");
+    let summary_arg = summary.display().to_string();
+    let (output, text) = bench.run(&["--devices", "U1,U2", "--repo", "o/r", "--step", "full", "--summary", &summary_arg, ".maestro"], &[("STUB_NO_REPORT", "U2")]);
     assert_eq!(output.status.code(), Some(1), "{text}");
     let report = bench.report();
-    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
-    for flow in ["b", "c"] {
-        assert!(report.contains(&format!("name=\"{flow}\" classname=\"{flow}\" file=\".maestro/{flow}.yaml\" status=\"ERROR\"")), "{flow}: {report}");
-    }
+    assert_eq!(report.matches("<testcase ").count(), 2, "{report}");
     assert_eq!(report.matches("status=\"SUCCESS\"").count(), 2, "{report}");
+    let line = "full: simulator 2 left no result (maestro exit 1), so 2 flows didn't run: .maestro/b.yaml, .maestro/c.yaml";
+    assert!(String::from_utf8_lossy(&output.stdout).trim_end().ends_with(line), "{text}");
+    assert!(fs::read_to_string(&summary).unwrap().contains(line));
 }
 
 #[test]

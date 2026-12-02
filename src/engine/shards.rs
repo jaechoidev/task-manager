@@ -186,13 +186,10 @@ pub fn split(flows: &[(String, f64)], shards: usize) -> Vec<Vec<String>> {
     lists
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// One report out of several: every `<testcase>` of each, as it was, and an
-/// error case for each of `missing`, the flows no report has a result for.
-pub fn merge(reports: &[String], missing: &[String]) -> String {
+/// One report out of several: every `<testcase>` of each, as it was. A flow
+/// that never ran has no case here: it says nothing about the code, and the
+/// engine carries into later rounds the flows this report says failed.
+pub fn merge(reports: &[String]) -> String {
     let (mut tests, mut failures, mut time) = (0usize, 0usize, 0.0f64);
     let mut body = String::new();
     for case in reports.iter().flat_map(|report| cases(report)) {
@@ -202,15 +199,6 @@ pub fn merge(reports: &[String], missing: &[String]) -> String {
         }
         time += case.seconds.unwrap_or(0.0);
         body.push_str(&format!("    {}\n", case.xml));
-    }
-    for file in missing {
-        let stem = escape(Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file));
-        let file = escape(file);
-        tests += 1;
-        failures += 1;
-        body.push_str(&format!(
-            "    <testcase id=\"{stem}\" name=\"{stem}\" classname=\"{stem}\" file=\"{file}\" status=\"ERROR\"><error>Maestro left no result for this flow</error></testcase>\n"
-        ));
     }
     format!(
         "<?xml version='1.0' encoding='UTF-8'?>\n<testsuites>\n  <testsuite name=\"Test Suite\" tests=\"{tests}\" failures=\"{failures}\" time=\"{time:.3}\">\n{body}  </testsuite>\n</testsuites>\n"
@@ -232,6 +220,18 @@ pub struct RunFlows {
     pub summary: Option<PathBuf>,
     /// Flow files, or directories of them.
     pub flows: Vec<String>,
+}
+
+/// Prints a line of the runner's summary, and adds it to the summary file
+/// the engine copies into its own log.
+fn note(opts: &RunFlows, line: &str) -> Result<()> {
+    println!("{line}");
+    if let Some(file) = &opts.summary {
+        use std::io::Write;
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(file).with_context(|| format!("opening {}", file.display()))?;
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
 }
 
 fn plural(count: usize, word: &str) -> String {
@@ -312,19 +312,8 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let lists = split(&timed, opts.devices.len());
     let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
     let longest = lists.iter().map(|list| list.iter().map(|flow| history.expected(flow)).sum::<f64>()).fold(0.0, f64::max);
-    let line = format!(
-        "{}: {}, about {} s each on {}",
-        opts.step.as_deref().unwrap_or("flows"),
-        plural(flows.len(), "flow"),
-        longest.round() as u64,
-        plural(used.len(), "simulator")
-    );
-    println!("{line}");
-    if let Some(file) = &opts.summary {
-        use std::io::Write;
-        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(file).with_context(|| format!("opening {}", file.display()))?;
-        writeln!(out, "{line}")?;
-    }
+    let label = opts.step.as_deref().unwrap_or("flows");
+    note(opts, &format!("{label}: {}, about {} s each on {}", plural(flows.len(), "flow"), longest.round() as u64, plural(used.len(), "simulator")))?;
     if let (Some(repo), Some(issue), Some(step)) = (&opts.repo, opts.issue, &opts.step) {
         let detail = format!("running every flow on {}", plural(used.len(), "simulator"));
         state::Store::open(&home)?.set_stage(repo, issue, step, "running", Some(&detail))?;
@@ -354,30 +343,33 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
         running.push((i, child, output, relays));
     }
     let mut reports = Vec::new();
+    let mut exits: BTreeMap<usize, String> = BTreeMap::new();
     for (i, mut child, output, relays) in running {
         let status = child.wait().context("waiting for maestro")?;
         for relay in relays.into_iter().flatten() {
             let _ = relay.join();
         }
-        println!("[{}] maestro exit: {}", i + 1, status.code().map_or("killed".to_string(), |code| code.to_string()));
+        let exit = status.code().map_or("killed".to_string(), |code| code.to_string());
+        println!("[{}] maestro exit: {exit}", i + 1);
+        exits.insert(i, exit);
         if let Ok(text) = std::fs::read_to_string(&output) {
             reports.push(text);
         }
     }
 
     let all: Vec<Case> = reports.iter().flat_map(|report| cases(report)).collect();
-    let mut missing = Vec::new();
+    let mut missing: Vec<&String> = Vec::new();
     let mut passed = true;
     for flow in &flows {
         let mine: Vec<&Case> = all.iter().filter(|case| file_of(case, &flows, &cwd).as_deref() == Some(flow.as_str())).collect();
         if mine.is_empty() {
-            missing.push(flow.clone());
+            missing.push(flow);
             passed = false;
         } else if mine.iter().any(|case| !case.passed) {
             passed = false;
         }
     }
-    std::fs::write(&opts.report, merge(&reports, &missing)).with_context(|| format!("writing {}", opts.report.display()))?;
+    std::fs::write(&opts.report, merge(&reports)).with_context(|| format!("writing {}", opts.report.display()))?;
 
     if let Some(repo) = &opts.repo {
         for case in &all {
@@ -388,6 +380,15 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
         // A history that can't be saved only makes the next split less even.
         if let Err(e) = history.save(&home, repo) {
             eprintln!("the flow times were not saved: {e:#}");
+        }
+    }
+    // Flows that never ran fail the run but are no failure of the code, so
+    // they're named last, where the developer and the engine's log see them.
+    for &i in &used {
+        let none: Vec<&str> = lists[i].iter().filter(|flow| missing.contains(flow)).map(String::as_str).collect();
+        if !none.is_empty() {
+            let exit = exits.get(&i).map_or("unknown", String::as_str);
+            note(opts, &format!("{label}: simulator {} left no result (maestro exit {exit}), so {} didn't run: {}", i + 1, plural(none.len(), "flow"), none.join(", ")))?;
         }
     }
     Ok(passed)
@@ -484,15 +485,15 @@ mod tests {
     }
 
     #[test]
-    fn merge_keeps_every_case_and_adds_the_missing() {
+    fn merge_keeps_every_case() {
         let one = r#"<testsuites><testsuite name="Test Suite" tests="1"><testcase id="a" name="a" file=".maestro/a.yaml" time="1.0" status="SUCCESS"/></testsuite></testsuites>"#;
         let two = r#"<testsuites><testsuite name="Test Suite" tests="1">
     <testcase id="b" name="b" file=".maestro/b.yaml" time="2.0" status="SUCCESS"></testcase>
 </testsuite></testsuites>"#;
-        let merged = merge(&[one.to_string(), two.to_string()], &[".maestro/c.yaml".to_string()]);
-        assert_eq!(merged.matches("<testcase ").count(), 3, "{merged}");
+        let merged = merge(&[one.to_string(), two.to_string()]);
+        assert_eq!(merged.matches("<testcase ").count(), 2, "{merged}");
         assert_eq!(merged.matches("status=\"SUCCESS\"").count(), 2, "{merged}");
         assert!(merged.starts_with("<?xml") && merged.contains("<testsuites>") && merged.trim_end().ends_with("</testsuites>"), "{merged}");
-        assert_eq!(crate::engine::flows::failed_in_report(&merged), vec!["c"]);
+        assert!(crate::engine::flows::failed_in_report(&merged).is_empty());
     }
 }

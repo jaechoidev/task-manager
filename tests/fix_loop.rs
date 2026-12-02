@@ -1295,15 +1295,21 @@ fn a_full_run_reads_only_the_report_it_wrote() {
 
 /// A Maestro that passes every flow file it's given, in one second each.
 const MAESTRO: &str = r#"#!/bin/sh
-out=""; flows=""
+out=""; flows=""; device=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --output) out="$2"; shift 2 ;;
-    --device|--debug-output|--format) shift 2 ;;
+    --device) device="$2"; shift 2 ;;
+    --debug-output|--format) shift 2 ;;
     test) shift ;;
     *) flows="$flows $1"; shift ;;
   esac
 done
+# With STUB_NO_REPORT naming a device, its first run dies with no report.
+if [ -n "$STUB_NO_REPORT" ] && [ "$device" = "$STUB_NO_REPORT" ] && [ ! -f "$STUB_DIR/maestro.lost" ]; then
+  touch "$STUB_DIR/maestro.lost"
+  exit 1
+fi
 {
   echo '<testsuites><testsuite name="Test Suite">'
   for f in $flows; do
@@ -1332,6 +1338,18 @@ fn the_scoped_full_run_gets_the_flows_runner() {
     }
     assert!(text.contains("  full: 2 flows, about 30 s each on 2 simulators"), "{text}");
     assert!(trial.dir.join("home/flow-times/o__r.json").is_file(), "{text}");
+}
+
+#[test]
+fn flows_a_lost_simulator_never_ran_are_named_not_carried() {
+    let trial = full_run_trial("flows-runner-lost");
+    executable(&trial.dir.join("bin/maestro"), MAESTRO);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_FULL", "runner"), ("STUB_NO_REPORT", "U2")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // Flow b went to the lost simulator: it is named, never carried.
+    assert!(text.contains("  full: simulator 2 left no result (maestro exit 1), so 1 flow didn't run: .maestro/b.yaml"), "{text}");
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml"], "{text}");
 }
 
 #[test]
