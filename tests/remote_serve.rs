@@ -10,23 +10,31 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-/// Lists `factory-sim-1` to `-3` on iOS 27.2, and an older `factory-sim-1`
-/// on 26.5. Logs every call.
+/// Lists the devices in the file `STUB_DEVICES`. Logs every call.
 const XCRUN: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$STUB_LOG/xcrun"
 if [ "$*" = "simctl list devices available -j" ]; then
-  cat <<'EOF'
-{"devices":{
-  "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"name":"factory-sim-1","udid":"OLD-1","state":"Shutdown","isAvailable":true}],
+  cat "$STUB_DEVICES"
+fi
+exit 0
+"#;
+
+/// The devices unless a test says otherwise: `factory-sim-1` to `-3` on
+/// iOS 27.2, with a newer iOS 27.3 installed that the pool isn't on.
+const DEVICES: &str = r#"{"devices":{
   "com.apple.CoreSimulator.SimRuntime.iOS-27-2":[
     {"name":"factory-sim-1","udid":"UDID-1","state":"Shutdown","isAvailable":true},
     {"name":"factory-sim-2","udid":"UDID-2","state":"Shutdown","isAvailable":true},
     {"name":"factory-sim-3","udid":"UDID-3","state":"Shutdown","isAvailable":true},
-    {"name":"iPhone 17","udid":"PHONE","state":"Shutdown","isAvailable":true}]}}
-EOF
-fi
-exit 0
-"#;
+    {"name":"iPhone 17","udid":"PHONE","state":"Shutdown","isAvailable":true}],
+  "com.apple.CoreSimulator.SimRuntime.iOS-27-3":[{"name":"iPhone 18","udid":"NEWER","state":"Shutdown","isAvailable":true}]}}"#;
+
+/// `factory-sim-1` only on iOS 26.5, and `-2` and `-3` on 27.2.
+const ONE_OLDER: &str = r#"{"devices":{
+  "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"name":"factory-sim-1","udid":"OLD-1","state":"Shutdown","isAvailable":true}],
+  "com.apple.CoreSimulator.SimRuntime.iOS-27-2":[
+    {"name":"factory-sim-2","udid":"UDID-2","state":"Shutdown","isAvailable":true},
+    {"name":"factory-sim-3","udid":"UDID-3","state":"Shutdown","isAvailable":true}]}}"#;
 
 /// Says its version, or writes a JUnit report for the flows it's given,
 /// which must be there in its working folder. Its pid and its parent's go
@@ -122,7 +130,8 @@ struct Bench {
 }
 
 impl Bench {
-    /// Stub tools, an empty home, a log folder and a temporary folder.
+    /// Stub tools, the devices in `DEVICES`, an empty home, a log folder
+    /// and a temporary folder.
     fn new(name: &str) -> Bench {
         let dir = std::env::temp_dir().join(format!("factory-remote-serve-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -134,11 +143,18 @@ impl Bench {
             fs::write(&file, script).unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        Bench { dir }
+        let bench = Bench { dir };
+        bench.devices(DEVICES);
+        bench
     }
 
     fn path(&self, rel: &str) -> PathBuf {
         self.dir.join(rel)
+    }
+
+    /// What `simctl` lists from now on.
+    fn devices(&self, json: &str) {
+        fs::write(self.path("devices.json"), json).unwrap();
     }
 
     /// A payload tar: the manifest, `T.app` and the flows `a` to `c`.
@@ -165,6 +181,7 @@ impl Bench {
             .env("FACTORY_HOME", self.path("home"))
             .env("TMPDIR", self.path("tmp"))
             .env("STUB_LOG", self.path("log"))
+            .env("STUB_DEVICES", self.path("devices.json"))
             .env("SSH_ORIGINAL_COMMAND", ssh_command)
             .env_remove("STUB_SLEEP");
     }
@@ -237,7 +254,15 @@ fn probe_prints_one_json_line() {
     assert_eq!(lines.len(), 1, "{stdout}");
     let probe: Probe = serde_json::from_str(lines[0]).unwrap();
     assert_eq!((probe.xcode.as_str(), probe.simulators, probe.busy), ("27B52", 3, false));
+    // Its iOS is the one its pool is on, not the newest installed.
     assert_eq!(lines[0], PROBE);
+
+    // A pool on two iOS versions answers `mixed`.
+    bench.devices(ONE_OLDER);
+    let output = bench.serve("probe", None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let probe: Probe = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!((probe.runtime.as_str(), probe.simulators), ("mixed", 3));
 }
 
 #[test]
@@ -269,7 +294,7 @@ fn run_returns_each_slots_report() {
     // Only the results come back, not the payload.
     assert!(!results.join("T.app").exists() && !results.join("manifest.json").exists());
 
-    // Each slot ran on its simulator of the newest runtime.
+    // Each slot ran on its simulator of the share's iOS.
     let maestro = bench.log("maestro");
     assert!(maestro.lines().any(|call| call.starts_with("--device UDID-1 test ") && call.ends_with(" .maestro/a.yaml .maestro/c.yaml")), "{maestro}");
     assert!(maestro.lines().any(|call| call.starts_with("--device UDID-2 test ") && call.ends_with(" .maestro/b.yaml")), "{maestro}");
@@ -278,7 +303,7 @@ fn run_returns_each_slots_report() {
         assert!(xcrun.lines().any(|call| call.starts_with(&format!("simctl install {udid} ")) && call.ends_with("/T.app")), "{xcrun}");
         assert!(xcrun.lines().any(|call| call == format!("simctl shutdown {udid}")), "{xcrun}");
     }
-    assert!(!xcrun.contains("UDID-3") && !xcrun.contains("OLD-1"), "{xcrun}");
+    assert!(!xcrun.contains("UDID-3") && !xcrun.contains("NEWER"), "{xcrun}");
     assert!(bench.share_folders().is_empty(), "{:?}", bench.share_folders());
 
     // A slot with no simulator of its own gets no report. The others still run.
@@ -289,6 +314,24 @@ fn run_returns_each_slots_report() {
     let status: Status = serde_json::from_str(&fs::read_to_string(results.join("status.json")).unwrap()).unwrap();
     assert_eq!(status.slots, vec![SlotStatus { slot: 4, exit: "no simulator".into(), report: false }, SlotStatus { slot: 2, exit: "0".into(), report: true }]);
     assert!(stderr(&output).contains("slot 4: there is no factory-sim-4"), "{}", stderr(&output));
+    assert!(bench.share_folders().is_empty(), "{:?}", bench.share_folders());
+}
+
+#[test]
+fn a_slot_whose_simulator_is_on_another_ios_has_none() {
+    let bench = Bench::new("older");
+    // The share is for iOS 27.2, and factory-sim-1 is only on 26.5 here.
+    bench.devices(ONE_OLDER);
+    let payload = bench.payload(&manifest(1, "27B52"));
+    let output = bench.serve("run", Some(&payload));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let results = bench.unpack(&output.stdout, "results");
+    let status: Status = serde_json::from_str(&fs::read_to_string(results.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status.slots, vec![SlotStatus { slot: 1, exit: "no simulator".into(), report: false }, SlotStatus { slot: 2, exit: "0".into(), report: true }]);
+    assert!(stderr(&output).contains("slot 1: there is no factory-sim-1 on iOS 27.2"), "{}", stderr(&output));
+    // Nothing touched the older simulator.
+    assert!(!bench.log("xcrun").contains("OLD-1"), "{}", bench.log("xcrun"));
+    assert!(!bench.log("maestro").contains("OLD-1"), "{}", bench.log("maestro"));
     assert!(bench.share_folders().is_empty(), "{:?}", bench.share_folders());
 }
 

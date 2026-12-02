@@ -1358,10 +1358,11 @@ fn flows_a_lost_simulator_never_ran_are_named_not_carried() {
     assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml"], "{text}");
 }
 
-/// Lists `factory-sim-1` to `-3` on iOS 27.2.
+/// Lists `factory-sim-1` to `-3` on iOS 27.2, and the Studio's `--devices`,
+/// `U1` and `U2`, on it too. Both Macs have it.
 const XCRUN_POOL: &str = r#"#!/bin/sh
 if [ "$*" = "simctl list devices available -j" ]; then
-  echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"factory-sim-1","udid":"UDID-1"},{"name":"factory-sim-2","udid":"UDID-2"},{"name":"factory-sim-3","udid":"UDID-3"}]}}'
+  echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"factory-sim-1","udid":"UDID-1"},{"name":"factory-sim-2","udid":"UDID-2"},{"name":"factory-sim-3","udid":"UDID-3"},{"name":"iPhone 17","udid":"U1"},{"name":"iPhone 17 Pro","udid":"U2"}]}}'
 fi
 exit 0
 "#;

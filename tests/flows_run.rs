@@ -48,16 +48,37 @@ echo "ran$flows on $device"
 exit $code
 "#;
 
-/// Lists `factory-sim-1` to `-3` on iOS 27.2. Logs every call. Both Macs have it.
+/// The Studio's simulators: its pool, the `--devices` `U1` and `U2`, on
+/// iOS 27.2, and `U-OLD` on 26.5. Logs every call.
 const XCRUN: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$STUB_LOG/xcrun"
 if [ "$*" = "simctl list devices available -j" ]; then
   cat <<'EOF'
+{"devices":{
+  "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"name":"iPhone 16","udid":"U-OLD","state":"Shutdown","isAvailable":true}],
+  "com.apple.CoreSimulator.SimRuntime.iOS-27-2":[
+  {"name":"factory-sim-1","udid":"U1","state":"Shutdown","isAvailable":true},
+  {"name":"factory-sim-2","udid":"U2","state":"Shutdown","isAvailable":true}]}}
+EOF
+fi
+exit 0
+"#;
+
+/// The MacBook's simulators: `factory-sim-1` to `-3` on iOS 27.2, or what
+/// `STUB_MAC_DEVICES` lists. Logs every call.
+const MAC_XCRUN: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_LOG/xcrun"
+if [ "$*" = "simctl list devices available -j" ]; then
+  if [ -n "${STUB_MAC_DEVICES:-}" ]; then
+    printf '%s\n' "$STUB_MAC_DEVICES"
+  else
+    cat <<'EOF'
 {"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[
   {"name":"factory-sim-1","udid":"UDID-1","state":"Shutdown","isAvailable":true},
   {"name":"factory-sim-2","udid":"UDID-2","state":"Shutdown","isAvailable":true},
   {"name":"factory-sim-3","udid":"UDID-3","state":"Shutdown","isAvailable":true}]}}
 EOF
+  fi
 fi
 exit 0
 "#;
@@ -191,7 +212,7 @@ impl Bench {
         for (tool, script) in [("maestro", MAESTRO), ("xcrun", XCRUN), ("xcodebuild", XCODEBUILD), ("top", TOP), ("sysctl", SYSCTL)] {
             executable(&dir.join("bin").join(tool), script);
         }
-        for (tool, script) in [("maestro", MAC_MAESTRO), ("xcrun", XCRUN), ("xcodebuild", MAC_XCODEBUILD), ("top", TOP), ("sysctl", SYSCTL)] {
+        for (tool, script) in [("maestro", MAC_MAESTRO), ("xcrun", MAC_XCRUN), ("xcodebuild", MAC_XCODEBUILD), ("top", TOP), ("sysctl", SYSCTL)] {
             executable(&dir.join("mac/bin").join(tool), script);
         }
         executable(&dir.join("ssh"), SSH);
@@ -502,6 +523,35 @@ fn a_tool_mismatch_runs_here_alone() {
     let (output, text) = bench.run(FULL, &[("STUB_MAC_XCODE", "27B60")]);
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(stdout(&output).contains("full: m not lent: Xcode 27B60 there, 27B52 here"), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
+}
+
+#[test]
+fn a_pool_on_another_ios_runs_here_alone() {
+    let bench = lent_bench("pool-ios");
+    // The MacBook has the Studio's iOS 27.2 installed, but its pool is on 26.5.
+    let older = r#"{"devices":{
+      "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[
+        {"name":"factory-sim-1","udid":"UDID-1","state":"Shutdown","isAvailable":true},
+        {"name":"factory-sim-2","udid":"UDID-2","state":"Shutdown","isAvailable":true},
+        {"name":"factory-sim-3","udid":"UDID-3","state":"Shutdown","isAvailable":true}],
+      "com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"iPhone 17","udid":"PHONE","state":"Shutdown","isAvailable":true}]}}"#;
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_DEVICES", older)]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not lent: iOS 26.5 there, 27.2 here\n"), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 90 s each on 2 simulators\n"), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
+}
+
+#[test]
+fn devices_here_on_more_than_one_ios_lend_nothing() {
+    let bench = lent_bench("devices-mixed");
+    // The run is given one simulator on iOS 27.2 and one on 26.5.
+    let (output, text) = bench.run(&["--devices", "U1,U-OLD", "--repo", "o/r", "--step", "full", ".maestro"], &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not lent: iOS 27.2 there, mixed here\n"), "{text}");
     assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
     assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
 }

@@ -44,6 +44,9 @@ const SHARE_LOCK: &str = "remote-share";
 /// The lowest idle share of the CPU, in percent, at which a Mac is quiet.
 const QUIET_IDLE: u32 = 50;
 
+/// What the iOS of some simulators reads as when they are on more than one.
+const MIXED: &str = "mixed";
+
 /// Why, when the lent Mac didn't answer in time or its name didn't resolve.
 const NO_ANSWER: &str = "no answer in 5 s";
 
@@ -88,7 +91,9 @@ pub struct Probe {
     pub protocol: u32,
     /// Xcode's build, as `27B52`.
     pub xcode: String,
-    /// The newest iOS simulator runtime, as `27.2`.
+    /// The iOS its pool simulators are on, as `27.2`: `mixed` when they are
+    /// on more than one, and empty when it has none. The Mac that borrows
+    /// reads it from the simulators its run was given instead.
     pub runtime: String,
     /// Maestro's version, as `2.12.1`.
     pub maestro: String,
@@ -137,40 +142,48 @@ pub struct Status {
 pub struct SlotStatus {
     pub slot: u32,
     /// Maestro's exit code, or `killed`. When Maestro never ran, why:
-    /// `no simulator`, `did not boot`, `install failed` or `did not start`.
+    /// `no simulator` (no `factory-sim-<n>` on the share's iOS), `did not
+    /// boot`, `install failed` or `did not start`.
     pub exit: String,
     /// Whether it left `slot-<n>/report.xml`.
     pub report: bool,
 }
 
-/// The versions two Macs must share: the protocol, then Xcode, iOS and Maestro.
-type Versions<'a> = (u32, [&'a str; 3]);
-
 impl Probe {
-    fn versions(&self) -> Versions<'_> {
-        (self.protocol, [&self.xcode, &self.runtime, &self.maestro])
+    /// What differs between the Mac that answered this probe, there, and
+    /// this Mac, which answered `here`: the protocol, Xcode, iOS or Maestro.
+    fn differs(&self, here: &Probe) -> Option<String> {
+        mismatch((self.protocol, here.protocol), &[("Xcode", &self.xcode, &here.xcode), ("iOS", &self.runtime, &here.runtime), ("Maestro", &self.maestro, &here.maestro)])
     }
 }
 
 impl Manifest {
-    fn versions(&self) -> Versions<'_> {
-        (self.protocol, [&self.xcode, &self.runtime, &self.maestro])
+    /// What differs between the Mac this share was made on, there, and
+    /// this Mac, which answered `here`: the protocol, Xcode or Maestro. Not
+    /// iOS: each slot runs on a simulator of the share's iOS, or on none.
+    fn differs(&self, here: &Probe) -> Option<String> {
+        mismatch((self.protocol, here.protocol), &[("Xcode", &self.xcode, &here.xcode), ("Maestro", &self.maestro, &here.maestro)])
     }
 }
 
-/// The first of the versions that differs between the other Mac's, `there`,
-/// and this one's, `here`, in words. `None` when they all match. A tool
-/// that couldn't be read on either Mac matches nothing.
-fn mismatch(there: Versions, here: Versions) -> Option<String> {
-    if there.0 != here.0 {
-        return Some(format!("protocol {} there, {} here", there.0, here.0));
+/// The first version that differs between the other Mac, there, and this
+/// one, here, in words: the `protocol` of each, then each of the `tools`, as
+/// its name and both its versions. `None` when they all match. A version
+/// that couldn't be read, or simulators on more than one iOS, match nothing.
+fn mismatch(protocol: (u32, u32), tools: &[(&str, &str, &str)]) -> Option<String> {
+    let (there, here) = protocol;
+    if there != here {
+        return Some(format!("protocol {there} there, {here} here"));
     }
-    for (tool, (theirs, ours)) in ["Xcode", "iOS", "Maestro"].into_iter().zip(there.1.into_iter().zip(here.1)) {
-        if theirs.is_empty() || ours.is_empty() || theirs != ours {
-            return Some(format!("{tool} {} there, {} here", or_unknown(theirs), or_unknown(ours)));
-        }
-    }
-    None
+    tools
+        .iter()
+        .find(|(_, theirs, ours)| !one_version(theirs) || !one_version(ours) || theirs != ours)
+        .map(|(tool, theirs, ours)| format!("{tool} {} there, {} here", or_unknown(theirs), or_unknown(ours)))
+}
+
+/// Whether a version was read, and is one version, not `mixed`.
+fn one_version(version: &str) -> bool {
+    !version.is_empty() && version != MIXED
 }
 
 /// A version in words: `unknown` when it couldn't be read.
@@ -216,11 +229,20 @@ fn last_line(text: &str) -> String {
     text.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").to_string()
 }
 
+/// Whether a simulator's name is a pool's: `factory-sim-<digits>`.
+fn is_pool(name: &str) -> bool {
+    name.strip_prefix("factory-sim-").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The name a simulator in `simctl`'s JSON has.
+fn name_of(device: &serde_json::Value) -> Option<&str> {
+    device.get("name")?.as_str()
+}
+
 /// How many pool simulators `simctl`'s JSON lists: devices named
 /// `factory-sim-<digits>`, each name once, whatever runtime it is on.
 fn pool_simulators(json: &str) -> u32 {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else { return 0 };
-    let is_pool = |name: &&str| name.strip_prefix("factory-sim-").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
     let names: BTreeSet<&str> = value
         .get("devices")
         .and_then(|devices| devices.as_object())
@@ -228,10 +250,61 @@ fn pool_simulators(json: &str) -> u32 {
         .flat_map(|lists| lists.values())
         .filter_map(|list| list.as_array())
         .flatten()
-        .filter_map(|device| device.get("name")?.as_str())
-        .filter(is_pool)
+        .filter_map(name_of)
+        .filter(|name| is_pool(name))
         .collect();
     names.len() as u32
+}
+
+/// Each simulator `simctl`'s JSON lists on an iOS runtime, with its iOS
+/// version. Two runtimes of one version, as a device-specific one and
+/// the plain one, give the same.
+fn ios_devices(value: &serde_json::Value) -> Vec<(Vec<u64>, &serde_json::Value)> {
+    value
+        .get("devices")
+        .and_then(|devices| devices.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, list)| Some((capacity::runtime_version(key)?, list.as_array()?)))
+        .flat_map(|(version, list)| list.iter().map(move |device| (version.clone(), device)))
+        .collect()
+}
+
+/// An iOS version as `27.2`.
+fn dotted(version: &[u64]) -> String {
+    version.iter().map(u64::to_string).collect::<Vec<_>>().join(".")
+}
+
+/// The one iOS of these versions, as `27.2`. `mixed` when there is more
+/// than one, and empty when there is none.
+fn one_ios<'a>(versions: impl IntoIterator<Item = &'a Vec<u64>>) -> String {
+    let mut versions = versions.into_iter().collect::<BTreeSet<_>>().into_iter();
+    match (versions.next(), versions.next()) {
+        (Some(only), None) => dotted(only),
+        (Some(_), Some(_)) => MIXED.to_string(),
+        (None, _) => String::new(),
+    }
+}
+
+/// The iOS `simctl`'s JSON lists this Mac's pool simulators on, as `27.2`.
+/// `mixed` when they are on more than one, and empty when there are none.
+fn pool_runtime(json: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else { return String::new() };
+    let devices = ios_devices(&value);
+    one_ios(devices.iter().filter(|(_, device)| name_of(device).is_some_and(is_pool)).map(|(version, _)| version))
+}
+
+/// The iOS `simctl`'s JSON lists the simulators `udids` on, as `27.2`.
+/// `mixed` when they are on more than one, and empty when one of them
+/// isn't listed on an iOS runtime.
+fn devices_runtime(json: &str, udids: &[String]) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else { return String::new() };
+    let devices = ios_devices(&value);
+    let version_of = |udid: &String| devices.iter().find(|(_, device)| device.get("udid").and_then(|u| u.as_str()) == Some(udid.as_str())).map(|(version, _)| version);
+    match udids.iter().map(version_of).collect::<Option<Vec<_>>>() {
+        Some(versions) => one_ios(versions),
+        None => String::new(),
+    }
 }
 
 /// `kern.memorystatus_vm_pressure_level` in words.
@@ -251,14 +324,19 @@ fn share_running(home: &Path) -> bool {
     matches!(lock::try_acquire(home, SHARE_LOCK), Ok(None))
 }
 
-/// This Mac's own answer to the probe. Takes a few seconds: the CPU is
-/// sampled for two, and Maestro starts a JVM to say its version.
-pub fn local_probe(home: &Path) -> Probe {
+/// This Mac's own answer to the probe. Its iOS is that of the simulators
+/// `devices` names, the ones a run here was given, or of its pool when
+/// there are none. Takes a few seconds: the CPU is sampled for two, and
+/// Maestro starts a JVM to say its version.
+pub fn local_probe(home: &Path, devices: Option<&[String]>) -> Probe {
     let simctl = stdout("xcrun", &["simctl", "list", "devices", "available", "-j"]);
     Probe {
         protocol: PROTOCOL,
         xcode: xcode_build(&stdout("xcodebuild", &["-version"])),
-        runtime: capacity::count_simulators(&simctl).map(|found| found.runtime).unwrap_or_default(),
+        runtime: match devices {
+            Some(udids) => devices_runtime(&simctl, udids),
+            None => pool_runtime(&simctl),
+        },
         maestro: last_line(&stdout("maestro", &["--version"])),
         simulators: pool_simulators(&simctl),
         busy: share_running(home),
@@ -271,7 +349,7 @@ pub fn local_probe(home: &Path) -> Probe {
 /// this Mac's `ours`: how many of its simulators to use, at most `slots`, or
 /// why not. The first check that fails gives the reason.
 pub fn lendable(theirs: &Probe, ours: &Probe, slots: u32) -> Result<u32, String> {
-    if let Some(why) = mismatch(theirs.versions(), ours.versions()) {
+    if let Some(why) = theirs.differs(ours) {
         return Err(why);
     }
     if theirs.busy {
@@ -488,7 +566,7 @@ pub fn serve(home: &Path) -> Result<bool> {
     let command = std::env::var_os("SSH_ORIGINAL_COMMAND").unwrap_or_default();
     match command.to_string_lossy().as_ref() {
         "probe" => {
-            let line = serde_json::to_string(&local_probe(home))?;
+            let line = serde_json::to_string(&local_probe(home, None))?;
             let mut out = io::stdout().lock();
             Ok(writeln!(out, "{line}").and_then(|()| out.flush()).is_ok())
         }
@@ -535,8 +613,8 @@ fn run_share(home: &Path) -> Result<bool> {
     }
     let text = fs::read_to_string(payload.join("manifest.json")).context("the payload has no manifest.json")?;
     let manifest: Manifest = serde_json::from_str(&text).context("reading manifest.json")?;
-    let here = local_probe(home);
-    if let Some(why) = mismatch(manifest.versions(), here.versions()) {
+    let here = local_probe(home, None);
+    if let Some(why) = manifest.differs(&here) {
         return Err(refuse(why));
     }
     if let Some(path) = std::iter::once(&manifest.app).chain(manifest.slots.iter().flat_map(|slot| &slot.flows)).find(|path| !in_payload(path)) {
@@ -549,7 +627,7 @@ fn run_share(home: &Path) -> Result<bool> {
     sample_cpu(Arc::clone(&load), Arc::clone(&stop));
     let app = payload.join(&manifest.app);
     let slots = thread::scope(|scope| {
-        let running: Vec<_> = manifest.slots.iter().map(|slot| scope.spawn(|| run_slot(slot, pool_device(&simctl, slot.slot), &app, &payload, &results, &leftovers))).collect();
+        let running: Vec<_> = manifest.slots.iter().map(|slot| scope.spawn(|| run_slot(slot, &simctl, &manifest.runtime, &app, &payload, &results, &leftovers))).collect();
         running.into_iter().map(|slot| slot.join().map_err(|_| anyhow!("a slot's thread panicked"))).collect::<Result<Vec<SlotStatus>>>()
     })?;
     // A sample still being taken is left out.
@@ -570,31 +648,27 @@ fn in_payload(path: &str) -> bool {
 }
 
 /// The UDID of the simulator of `slot` in `simctl`'s JSON: the one named
-/// `factory-sim-<slot>`, on the newest iOS runtime that has one.
-fn pool_device(json: &str, slot: u32) -> Option<String> {
+/// `factory-sim-<slot>` on the iOS `runtime`, as `27.2`. None when there
+/// is none on that iOS, though there may be on another.
+fn pool_device(json: &str, slot: u32, runtime: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let name = capacity::simulator_name(slot);
-    value
-        .get("devices")?
-        .as_object()?
-        .iter()
-        .filter_map(|(key, list)| Some((capacity::runtime_version(key)?, list.as_array()?)))
-        .flat_map(|(version, list)| list.iter().map(move |device| (version.clone(), device)))
-        .filter(|(_, device)| device.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
-        .filter_map(|(version, device)| Some((version, device.get("udid")?.as_str()?.to_string())))
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, udid)| udid)
+    ios_devices(&value)
+        .into_iter()
+        .filter(|(version, device)| dotted(version) == runtime && name_of(device) == Some(name.as_str()))
+        .find_map(|(_, device)| Some(device.get("udid")?.as_str()?.to_string()))
 }
 
-/// Runs one slot's flows on its simulator, `udid`, and says how it ended.
-/// Its report and debug output go to `slot-<n>/` in `results`.
-fn run_slot(slot: &SlotFlows, udid: Option<String>, app: &Path, payload: &Path, results: &Path, leftovers: &Mutex<Leftovers>) -> SlotStatus {
+/// Runs one slot's flows on its simulator in `simctl`'s JSON, the one on
+/// the share's iOS, `runtime`, and says how it ended. Its report and debug
+/// output go to `slot-<n>/` in `results`.
+fn run_slot(slot: &SlotFlows, simctl: &str, runtime: &str, app: &Path, payload: &Path, results: &Path, leftovers: &Mutex<Leftovers>) -> SlotStatus {
     let n = slot.slot;
     let name = capacity::simulator_name(n);
     let out = results.join(format!("slot-{n}"));
-    let exit = match udid {
+    let exit = match pool_device(simctl, n, runtime) {
         None => {
-            say(&format!("slot {n}: there is no {name}"));
+            say(&format!("slot {n}: there is no {name} on iOS {}", or_unknown(runtime)));
             "no simulator".to_string()
         }
         Some(udid) => match start_simulator(&udid, app, leftovers) {
@@ -973,8 +1047,9 @@ pub fn check_host(home: &Path, name: &str) -> Result<bool> {
         bail!("{name} is not in {}. `factory remote add` adds it", home.join("config.yaml").display());
     };
     // This Mac's own probe takes seconds too, so it runs alongside theirs.
+    // With no run here, its iOS is its pool's, which its full runs are given.
     let (ours, theirs) = thread::scope(|scope| {
-        let ours = scope.spawn(|| local_probe(home));
+        let ours = scope.spawn(|| local_probe(home, None));
         let theirs = probe_host(home, &host);
         (ours.join(), theirs)
     });
@@ -1003,7 +1078,7 @@ pub fn check_here(home: &Path) -> Result<bool> {
     // The tools as `serve` finds them. Set before anything runs a program,
     // and before any thread starts.
     std::env::set_var("PATH", with_homebrew(&std::env::var_os("PATH").unwrap_or_default().to_string_lossy()));
-    print!("{}", probe_lines(&local_probe(home)));
+    print!("{}", probe_lines(&local_probe(home, None)));
     let user = user_name()?;
     let binary = std::env::current_exe().context("finding this program's file")?;
     let checks = [other_homes(&users_folder(), &user), not_writable("the binary", &binary), not_writable("the key file", &key_file(&user))];
@@ -1139,6 +1214,38 @@ mod tests {
         let unread = theirs(&|p| p.xcode = String::new());
         assert_eq!(lendable(&quiet(), &unread, 3), Err("Xcode 27B52 there, unknown here".into()));
         assert_eq!(lendable(&unread, &unread, 3), Err("Xcode unknown there, unknown here".into()));
+        // Nor does a pool on more than one iOS, not even another such pool.
+        let mixed = theirs(&|p| p.runtime = "mixed".into());
+        assert_eq!(why(mixed.clone()), Err("iOS mixed there, 27.2 here".into()));
+        assert_eq!(lendable(&quiet(), &mixed, 3), Err("iOS 27.2 there, mixed here".into()));
+        assert_eq!(lendable(&mixed, &mixed, 3), Err("iOS mixed there, mixed here".into()));
+    }
+
+    #[test]
+    fn the_ios_is_that_of_the_simulators_that_run_the_flows() {
+        // The pool is on iOS 27.2, two runtimes of it, with a newer iOS beside it.
+        let json = r#"{"devices":{
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"factory-sim-1","udid":"S1"},{"name":"factory-sim-x","udid":"X"},{"name":"iPhone 17","udid":"P"}],
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4":[{"name":"factory-sim-2","udid":"S2"}],
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-3":[{"name":"iPhone 18","udid":"N"},{"name":"my factory-sim-3","udid":"M"}],
+            "com.apple.CoreSimulator.SimRuntime.watchOS-12-0":[{"name":"factory-sim-4","udid":"W"}]}}"#;
+        assert_eq!(pool_runtime(json), "27.2");
+        // One pool simulator on another iOS makes the pool mixed.
+        assert_eq!(pool_runtime(&json.replace(r#""iPhone 18""#, r#""factory-sim-3""#)), "mixed");
+        // No pool simulator, or no list, reads as nothing.
+        assert_eq!(pool_runtime(r#"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-3":[{"name":"iPhone 18","udid":"N"}]}}"#), "");
+        assert_eq!(pool_runtime("not json"), "");
+
+        // The simulators a run was given, by UDID.
+        let given = |udids: &[&str]| devices_runtime(json, &udids.iter().map(|udid| udid.to_string()).collect::<Vec<_>>());
+        assert_eq!(given(&["S1", "P"]), "27.2");
+        assert_eq!(given(&["S1", "S2"]), "27.2");
+        assert_eq!(given(&["N"]), "27.3");
+        assert_eq!(given(&["S1", "N"]), "mixed");
+        // One that isn't listed on an iOS runtime leaves it unread.
+        assert_eq!(given(&["S1", "GONE"]), "");
+        assert_eq!(given(&["W"]), "");
+        assert_eq!(devices_runtime("not json", &["S1".to_string()]), "");
     }
 
     #[test]
@@ -1252,14 +1359,16 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_is_checked_as_a_probe_is() {
+    fn a_manifest_is_checked_as_a_probe_is_but_for_ios() {
         let mut manifest = Manifest { protocol: PROTOCOL, xcode: "27B52".into(), runtime: "27.2".into(), maestro: "2.12.1".into(), app: "T.app".into(), slots: vec![] };
-        assert_eq!(mismatch(manifest.versions(), quiet().versions()), None);
-        manifest.maestro = "2.13.0".into();
+        assert_eq!(manifest.differs(&quiet()), None);
+        // Its iOS is matched by each slot's simulator, not by the pool's.
         manifest.runtime = "27.3".into();
-        assert_eq!(mismatch(manifest.versions(), quiet().versions()).as_deref(), Some("iOS 27.3 there, 27.2 here"));
+        assert_eq!(manifest.differs(&quiet()), None);
+        manifest.maestro = "2.13.0".into();
+        assert_eq!(manifest.differs(&quiet()).as_deref(), Some("Maestro 2.13.0 there, 2.12.1 here"));
         manifest.protocol = 99;
-        assert_eq!(mismatch(manifest.versions(), quiet().versions()).as_deref(), Some("protocol 99 there, 1 here"));
+        assert_eq!(manifest.differs(&quiet()).as_deref(), Some("protocol 99 there, 1 here"));
     }
 
     #[test]
@@ -1273,19 +1382,24 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_runs_on_its_simulator_of_the_newest_runtime() {
+    fn a_slot_runs_on_its_simulator_of_the_shares_ios() {
         let json = r#"{"devices":{
             "com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"name":"factory-sim-1","udid":"OLD-1"},{"name":"factory-sim-2","udid":"OLD-2"}],
             "com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"factory-sim-1","udid":"NEW-1"},{"name":"factory-sim-10","udid":"NEW-10"},{"name":"iPhone 17","udid":"PHONE"}],
             "com.apple.CoreSimulator.SimRuntime.watchOS-12-0":[{"name":"factory-sim-3","udid":"WATCH-3"}]}}"#;
-        assert_eq!(pool_device(json, 1).as_deref(), Some("NEW-1"));
-        // Only on an older runtime, it is that one.
-        assert_eq!(pool_device(json, 2).as_deref(), Some("OLD-2"));
-        assert_eq!(pool_device(json, 10).as_deref(), Some("NEW-10"));
+        assert_eq!(pool_device(json, 1, "27.2").as_deref(), Some("NEW-1"));
+        assert_eq!(pool_device(json, 1, "26.5").as_deref(), Some("OLD-1"));
+        assert_eq!(pool_device(json, 10, "27.2").as_deref(), Some("NEW-10"));
+        // Only on another iOS, it has none.
+        assert_eq!(pool_device(json, 2, "27.2"), None);
+        assert_eq!(pool_device(json, 2, "26.5").as_deref(), Some("OLD-2"));
         // Not on an iOS runtime, or not there at all.
-        assert_eq!(pool_device(json, 3), None);
-        assert_eq!(pool_device(json, 4), None);
-        assert_eq!(pool_device("not json", 1), None);
+        assert_eq!(pool_device(json, 3, "12.0"), None);
+        assert_eq!(pool_device(json, 4, "27.2"), None);
+        // A share made for no one iOS runs nowhere.
+        assert_eq!(pool_device(json, 1, "mixed"), None);
+        assert_eq!(pool_device(json, 1, ""), None);
+        assert_eq!(pool_device("not json", 1, "27.2"), None);
     }
 
     #[test]

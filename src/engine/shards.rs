@@ -379,8 +379,10 @@ fn lend(home: &Path, opts: &RunFlows, label: &str) -> Result<Vec<Lent>> {
         return Ok(Vec::new());
     }
     // This Mac's own probe takes seconds too, so it runs alongside theirs.
+    // Its iOS is that of the simulators this run was given, where the flows
+    // kept here run.
     let (ours, theirs) = thread::scope(|scope| {
-        let ours = scope.spawn(|| remote::local_probe(home));
+        let ours = scope.spawn(|| remote::local_probe(home, Some(&opts.devices)));
         let theirs: Vec<_> = asked.iter().map(|(host, _)| scope.spawn(move || remote::probe_host(home, host))).collect();
         let theirs: Vec<Result<Probe, String>> = theirs.into_iter().map(|probe| probe.join().unwrap_or_else(|_| Err("its probe panicked".to_string()))).collect();
         (ours.join(), theirs)
