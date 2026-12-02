@@ -233,6 +233,16 @@ if [ "$STUB_DEV" = "by-issue" ]; then
   printf 'let issue = %s\n// FIXED\n' "$issue" > "Sources/I$issue/File.swift"
   echo "dev-end $issue" >> "$STUB_DIR/events"
 fi
+if [ "$STUB_DEV" = "hang" ] && [ "$n" = 1 ]; then
+  # Works until it is stopped, with a child of its own in its process group,
+  # as Maestro is under verify.sh. What it wrote is never committed.
+  echo "// half done" > Sources/Half.swift
+  sleep 300 &
+  echo "$$ $!" > "$STUB_DIR/hang.pids"
+  touch "$STUB_DIR/hang.ready"
+  wait
+  exit 1
+fi
 if [ "$STUB_DEV" = "limit-once" ] && [ "$n" = 1 ]; then
   # What Codex does when the account's usage limit is reached.
   echo '{"type":"error","message":"You have hit your usage limit. Try again at 3:10 PM."}'
@@ -848,6 +858,39 @@ impl Trial {
         (output, text)
     }
 
+    /// Starts `factory run 7 --no-pr` without waiting for it.
+    fn spawn_run(&self, env: &[(&str, &str)]) -> std::process::Child {
+        let log = fs::File::create(self.dir.join("stub/run.log")).unwrap();
+        self.command(env!("CARGO_BIN_EXE_factory"))
+            .args(["run", "7", "--no-pr", "--repo-dir"])
+            .arg(self.dir.join("repo"))
+            .envs(env.iter().copied())
+            .env("FACTORY_POLL_SECONDS", "0")
+            .env("FACTORY_SETTLE_SECONDS", "0")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap()
+    }
+
+    /// Waits for a stand-in to leave this file, for up to a minute.
+    fn wait_for(&self, file: &str) {
+        let path = self.dir.join("stub").join(file);
+        for _ in 0..600 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("no {file} after a minute. The run said:\n{}", self.stub("run.log"));
+    }
+
+    /// Whether the lock a run holds on issue 7 is free.
+    fn issue_lock_is_free(&self) -> bool {
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("home/locks/issue-o__r-7.lock")).unwrap();
+        file.try_lock().is_ok()
+    }
+
     fn stub(&self, file: &str) -> String {
         fs::read_to_string(self.dir.join("stub").join(file)).unwrap_or_default().trim().to_string()
     }
@@ -883,6 +926,25 @@ impl Drop for Trial {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// Whether a process is still at work: it exists and has not ended.
+fn running(pid: &str) -> bool {
+    let output = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// How a spawned process ended, waiting up to half a minute.
+fn ended(child: &mut std::process::Child) -> std::process::ExitStatus {
+    for _ in 0..300 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    panic!("the process did not end");
 }
 
 fn executable(path: &Path, text: &str) {
@@ -2765,4 +2827,79 @@ fn an_issue_another_process_is_running_is_left_alone_not_counted_as_blocked() {
     assert!(text.contains("queue done. Merged: #8. Pull request open: none. Blocked: none"), "{text}");
     let (_, blocked) = trial.cli(&["blocked"], &[]);
     assert!(blocked.contains("no issue is waiting for a person"), "{blocked}");
+}
+
+#[test]
+fn stop_ends_a_running_issue_and_run_picks_it_up_where_it_stopped() {
+    let trial = Trial::new("stop", 3);
+    let mut run = trial.spawn_run(&[("STUB_DEV", "hang"), ("STUB_REVIEW", "approve")]);
+    trial.wait_for("hang.ready");
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("stopped issue #7 at develop"), "{text}");
+    // The run is gone, and so is everything it started.
+    assert!(!ended(&mut run).success());
+    let pids = trial.stub("hang.pids");
+    for pid in pids.split_whitespace() {
+        assert!(!running(pid), "process {pid} of the agent outlived the stop");
+    }
+    assert!(trial.issue_lock_is_free());
+    // It waits for a person, with everything it made kept.
+    let calls = trial.stub("gh.calls");
+    assert!(calls.contains("DELETE repos/o/r/issues/7/labels/in-progress"), "{calls}");
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]));
+    assert!(calls.contains("POST repos/o/r/issues/7/comments"), "{calls}");
+    assert!(trial.dir.join("home/worktrees/o__r/issue-7").exists());
+    let (_, blocked) = trial.cli(&["blocked"], &[]);
+    assert!(blocked.contains("stopped by hand at develop") && blocked.contains("`factory run 7` picks it up at develop"), "{blocked}");
+    // Stopping it again finds nothing running.
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("issue #7 is not running"), "{text}");
+
+    // Run again, it picks up at develop, from the engine's last commit.
+    let (output, text) = trial.run("never-breaks", "approve");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'develop'"), "{text}");
+    assert_eq!(trial.commits(), vec!["feat(a): attempt 2"]);
+    assert!(!trial.dir.join("home/worktrees/o__r/issue-7/Sources/Half.swift").exists());
+}
+
+#[test]
+fn retry_after_a_stop_starts_over() {
+    let trial = Trial::new("stop-retry", 3);
+    let mut run = trial.spawn_run(&[("STUB_DEV", "hang"), ("STUB_REVIEW", "approve")]);
+    trial.wait_for("hang.ready");
+    assert!(trial.cli(&["stop", "7"], &[]).0.status.success());
+    ended(&mut run);
+    let (output, text) = trial.cli(&["retry", "7"], &[("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "approve")]);
+    assert!(output.status.success(), "{text}");
+    assert!(!text.contains("resuming run"), "{text}");
+    assert!(text.contains("PASSED every step"), "{text}");
+}
+
+#[test]
+fn stop_marks_a_parked_issue_stopped_and_kills_nothing_it_cannot_name() {
+    let trial = Trial::new("stop-parked", 1);
+    let env = [("STUB_DEV", "limit-once"), ("STUB_REVIEW", "approve"), ("FACTORY_RATE_WAIT_SECONDS", "60"), ("FACTORY_PARK_AFTER_SECONDS", "1")];
+    let (output, text) = trial.run_with(&env);
+    assert_eq!(output.status.code(), Some(75), "{text}");
+
+    // A process that holds the issue's lock without saying who it is, as
+    // `factory drop` does, is left alone.
+    let locks = trial.dir.join("home/locks");
+    let held = fs::OpenOptions::new().create(true).truncate(false).write(true).open(locks.join("issue-o__r-7.lock")).unwrap();
+    held.lock().unwrap();
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("left no note"), "{text}");
+    drop(held);
+
+    // Parked, nothing runs it. It is marked stopped, so it doesn't resume by itself.
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("stopped issue #7 at develop") && text.contains("nothing was running it"), "{text}");
+    let (_, blocked) = trial.cli(&["blocked"], &[]);
+    assert!(blocked.contains("stopped by hand at develop"), "{blocked}");
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]));
 }

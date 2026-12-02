@@ -135,6 +135,16 @@ enum Top {
         #[arg(long, default_value = ".")]
         repo_dir: PathBuf,
     },
+    /// Stop an issue the engine is running: end its run and everything the
+    /// run started, and keep the issue for a person. `factory run` picks it
+    /// up where it stopped, `factory retry` starts it over
+    Stop {
+        /// The issue number
+        issue: u64,
+        /// A checkout of the project repository
+        #[arg(long, default_value = ".")]
+        repo_dir: PathBuf,
+    },
     /// List the issues that are waiting for a person, with why
     Blocked,
     /// Write the day's handoff document from the state database
@@ -721,6 +731,8 @@ fn run() -> Result<bool> {
         }),
 
         Top::Drop { issue, repo_dir } => engine::drop_issue(&repo_dir, issue),
+
+        Top::Stop { issue, repo_dir } => engine::stop::stop(&repo_dir, issue),
 
         Top::Blocked => {
             quiet_on_closed_pipe();

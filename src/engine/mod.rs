@@ -31,6 +31,7 @@ pub mod rounds;
 pub mod shards;
 pub mod service;
 pub mod state;
+pub mod stop;
 pub mod util;
 pub mod workflow;
 
