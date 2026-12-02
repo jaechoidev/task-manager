@@ -30,6 +30,21 @@ pub struct Config {
     /// `glm-5.3-flash`, over the engine's own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub price_aliases: BTreeMap<String, String>,
+    /// Other Macs that lend their simulators to this machine's full runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_simulators: Vec<RemoteHost>,
+}
+
+/// A Mac that lends its simulators, reached over SSH.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteHost {
+    /// Its name on the network, as `jae-macbook.local`.
+    pub host: String,
+    /// The account on it that runs the flows.
+    pub user: String,
+    /// At most this many of its simulators at once.
+    pub slots: u32,
 }
 
 /// One project on this machine: a checkout of its repository.
@@ -76,7 +91,7 @@ impl Config {
     pub fn save(&self, home: &Path) -> Result<()> {
         std::fs::create_dir_all(home)?;
         let text = crate::yaml::to_string(self).map_err(|e| anyhow::anyhow!(e))?;
-        let header = "# Settings of this machine, written by `factory capacity --write` and `factory project`.\n# pools: how many of each resource may be in use at once, across every project.\n# projects: what `factory schedule` works on, first one first.\n# prices, price_aliases: API prices in dollars per million tokens, over the engine's own.\n";
+        let header = "# Settings of this machine, written by `factory capacity --write` and `factory project`.\n# pools: how many of each resource may be in use at once, across every project.\n# projects: what `factory schedule` works on, first one first.\n# prices, price_aliases: API prices in dollars per million tokens, over the engine's own.\n# remote_simulators: other Macs that lend their simulators to full runs.\n";
         std::fs::write(Config::file(home), format!("{header}{text}")).with_context(|| format!("writing {}", Config::file(home).display()))
     }
 
@@ -150,6 +165,26 @@ mod tests {
         assert!(Config::load(&home).is_err());
         std::fs::write(home.join("config.yaml"), "pool:\n  simulator: 3\n").unwrap();
         assert!(Config::load(&home).unwrap_err().to_string().contains("unknown field"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_config_with_remote_simulators_round_trips() {
+        let home = std::env::temp_dir().join(format!("factory-config-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.yaml"), "remote_simulators:\n  - { host: jae-macbook.local, user: factory-runner, slots: 3 }\n").unwrap();
+        let config = Config::load(&home).unwrap();
+        assert_eq!(config.remote_simulators, [RemoteHost { host: "jae-macbook.local".into(), user: "factory-runner".into(), slots: 3 }]);
+        config.save(&home).unwrap();
+        assert_eq!(Config::load(&home).unwrap(), config);
+
+        // A config without it still loads, and one without it writes none.
+        std::fs::write(home.join("config.yaml"), "pools:\n  simulator: 3\n").unwrap();
+        let config = Config::load(&home).unwrap();
+        assert!(config.remote_simulators.is_empty());
+        config.save(&home).unwrap();
+        assert!(!std::fs::read_to_string(home.join("config.yaml")).unwrap().lines().any(|line| line.starts_with("remote_simulators")));
         let _ = std::fs::remove_dir_all(&home);
     }
 

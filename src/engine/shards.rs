@@ -28,6 +28,10 @@ pub struct Case {
     pub passed: bool,
     /// The whole element, self-closing or with its body.
     pub xml: String,
+    /// The text of its first `<failure>` or `<error>`. Empty when it passed.
+    // Only the tests read it until a lent Mac's failures are sorted by it.
+    #[allow(dead_code)]
+    pub failure: String,
 }
 
 /// Where a start tag's inside ends: the first `>` outside quotes.
@@ -45,6 +49,23 @@ fn tag_end(rest: &str) -> Option<usize> {
         (None, '>') => Some(i),
         _ => None,
     })
+}
+
+/// The trimmed text inside the first `<failure>` or `<error>` of a case's
+/// body, with its entities read back. Empty when there is neither, or when
+/// that element has no body. A body cut short gives what it has.
+fn failure_text(body: &str) -> String {
+    let Some((at, name)) = ["failure", "error"].into_iter().filter_map(|name| Some((body.find(&format!("<{name}"))?, name))).min() else {
+        return String::new();
+    };
+    let rest = &body[at + 1 + name.len()..];
+    let Some(close) = tag_end(rest) else { return String::new() };
+    if rest[..close].ends_with('/') {
+        return String::new();
+    }
+    let inner = &rest[close + 1..];
+    let inner = inner.find(&format!("</{name}>")).map_or(inner, |end| &inner[..end]);
+    flows::unescape(inner).trim().to_string()
 }
 
 /// Every `<testcase>` in a report, in order. A case fails as
@@ -82,6 +103,7 @@ pub fn cases(xml: &str) -> Vec<Case> {
             seconds: flows::attribute(attributes, "time").and_then(|time| time.parse().ok()),
             passed: !failed,
             xml: xml[start..end].to_string(),
+            failure: failure_text(body),
         });
         at = end;
     }
@@ -405,9 +427,7 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn cases_read_name_file_time_and_status() {
-        let report = r#"<?xml version='1.0' encoding='UTF-8'?>
+    const SAMPLE: &str = r#"<?xml version='1.0' encoding='UTF-8'?>
 <testsuites>
   <testsuite name="Test Suite" device="iPhone 17" tests="2" failures="1" time="9.4">
     <testcase id="launch" name="launch" classname="launch" file=".maestro/launch.yaml" time="7.436" timestamp="2026-11-26T23:10:11" status="SUCCESS"/>
@@ -417,7 +437,10 @@ mod tests {
   </testsuite>
 </testsuites>
 "#;
-        let found = cases(report);
+
+    #[test]
+    fn cases_read_name_file_time_and_status() {
+        let found = cases(SAMPLE);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].name, "launch");
         assert!(found[0].passed);
@@ -432,13 +455,28 @@ mod tests {
     }
 
     #[test]
+    fn a_case_keeps_its_failure_text() {
+        let found = cases(SAMPLE);
+        assert_eq!(found[1].failure, "Element not found: Id matching regex: a.b");
+        assert_eq!(found[0].failure, "");
+        // The first of a failure or an error, with its entities read back.
+        let report = r#"<testcase name="c" status="ERROR"><error message="m">
+  Maestro driver timed out during &quot;tap&quot; &amp; more
+</error><failure>later</failure></testcase>
+<testcase name="d" status="FAILURE"><failure message="only an attribute"/></testcase>
+<testcase name="e" status="FAILURE"><failure>cut short"#;
+        let found = cases(report);
+        assert_eq!(found.iter().map(|case| case.failure.as_str()).collect::<Vec<_>>(), ["Maestro driver timed out during \"tap\" & more", "", "cut short"]);
+    }
+
+    #[test]
     fn a_case_without_file_matches_by_stem_or_flow_name() {
         let dir = scratch("names");
         std::fs::create_dir_all(dir.join(".maestro")).unwrap();
         std::fs::write(dir.join(".maestro/a.yaml"), "appId: t\n---\n- launchApp\n").unwrap();
         std::fs::write(dir.join(".maestro/b.yaml"), "appId: t\nname: Bee\n---\n- launchApp\n").unwrap();
         let flows = vec![".maestro/a.yaml".to_string(), ".maestro/b.yaml".to_string()];
-        let case = |name: &str, file: Option<&str>| Case { name: name.into(), file: file.map(str::to_string), seconds: None, passed: true, xml: String::new() };
+        let case = |name: &str, file: Option<&str>| Case { name: name.into(), file: file.map(str::to_string), seconds: None, passed: true, xml: String::new(), failure: String::new() };
         assert_eq!(file_of(&case("a", None), &flows, &dir).as_deref(), Some(".maestro/a.yaml"));
         assert_eq!(file_of(&case("Bee", None), &flows, &dir).as_deref(), Some(".maestro/b.yaml"));
         assert_eq!(file_of(&case("x", Some(".maestro/b.yaml")), &flows, &dir).as_deref(), Some(".maestro/b.yaml"));

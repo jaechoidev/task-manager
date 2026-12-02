@@ -37,11 +37,15 @@ pub(crate) fn attribute(tag: &str, key: &str) -> Option<String> {
         let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         let end = rest[1..].find(quote)? + 1;
         if name == key {
-            let value = &rest[1..end];
-            return Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"));
+            return Some(unescape(&rest[1..end]));
         }
         rest = &rest[end + 1..];
     }
+}
+
+/// XML text with the usual entities read back.
+pub(crate) fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
 /// Where `verify.sh` leaves Maestro's JUnit report, relative to the worktree.

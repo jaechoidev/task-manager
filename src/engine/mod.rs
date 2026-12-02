@@ -26,6 +26,7 @@ pub mod providers;
 pub mod providers_edit;
 pub mod qualify;
 pub mod queue;
+pub mod remote;
 pub mod rounds;
 pub mod shards;
 pub mod service;

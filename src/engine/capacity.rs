@@ -189,8 +189,7 @@ fn machine() -> Machine {
         memory_gb: sysctl("hw.memsize").and_then(|t| t.parse::<u64>().ok()).map(|bytes| bytes / 1_073_741_824).unwrap_or(0),
         memory_free_percent: output("memory_pressure", &[]).and_then(|(_, text)| text.lines().rev().find(|l| l.contains("free percentage")).and_then(number)).map(|n| n as u32),
         load: sysctl("vm.loadavg").map(|t| parse_load(&t)).unwrap_or([0.0; 3]),
-        // The first sample of `top` covers the time since boot. The second covers the last second.
-        cpu_idle_percent: output("top", &["-l", "2", "-n", "0", "-s", "1"]).and_then(|(_, text)| text.lines().rev().find(|l| l.starts_with("CPU usage")).and_then(parse_idle)),
+        cpu_idle_percent: cpu_idle(1),
         // Kilobyte blocks, fourth column of the last line.
         disk_free_gb: output("df", &["-k", &home]).and_then(|(_, text)| text.lines().last().and_then(|l| l.split_whitespace().nth(3)).and_then(|kb| kb.parse::<u64>().ok())).map(|kb| kb / 1_048_576),
     }
@@ -317,7 +316,7 @@ pub fn prepare_simulators(count: u32) -> Result<Vec<String>> {
         }
         println!("  {name}: creating, then using it once. This takes a few minutes and keeps the machine busy");
         // How idle the machine is before the boot. "Calm again" is measured against this.
-        let before = idle_now();
+        let before = cpu_idle(5);
         let (ok, udid) = output("xcrun", &["simctl", "create", &name, &device_type, &runtime]).ok_or_else(|| anyhow!("xcrun is not available"))?;
         if !ok {
             bail!("could not create {name}: {}", first_line(&udid));
@@ -333,7 +332,7 @@ pub fn prepare_simulators(count: u32) -> Result<Vec<String>> {
         let limit = std::time::Duration::from_secs(FIRST_BOOT_WAIT_SECONDS);
         let mut calm = 0;
         while calm < 3 && started.elapsed() < limit {
-            let idle = idle_now();
+            let idle = cpu_idle(5);
             let early = started.elapsed() < std::time::Duration::from_secs(60);
             calm = if !early && calm_again(before, idle) { calm + 1 } else { 0 };
         }
@@ -351,9 +350,10 @@ pub fn prepare_simulators(count: u32) -> Result<Vec<String>> {
 /// The longest `prepare_simulators` waits for one simulator's first boot to settle.
 const FIRST_BOOT_WAIT_SECONDS: u64 = 600;
 
-/// The CPU's idle share over the next five seconds, in percent.
-fn idle_now() -> Option<u32> {
-    output("top", &["-l", "2", "-n", "0", "-s", "5"]).and_then(|(_, text)| text.lines().rev().find(|l| l.starts_with("CPU usage")).and_then(parse_idle))
+/// The CPU's idle share over the next `seconds`, in percent. The first
+/// sample of `top` covers the time since boot, so the second is read.
+pub fn cpu_idle(seconds: u32) -> Option<u32> {
+    output("top", &["-l", "2", "-n", "0", "-s", &seconds.to_string()]).and_then(|(_, text)| text.lines().rev().find(|l| l.starts_with("CPU usage")).and_then(parse_idle))
 }
 
 /// Whether the machine is about as idle as it was before. A machine that
