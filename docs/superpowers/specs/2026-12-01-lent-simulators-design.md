@@ -74,7 +74,7 @@ Jae turns it off whenever he wants the machine back. A share running at that mom
    - The forced binary is also root-owned, at `/usr/local/bin/factory`.
    - Code run in one share then can't loosen the key or replace the binary for later shares.
    - (My call. It's hardening, not a new boundary. The app can already rewrite its own report on the Studio today. It costs a sudo step at setup and at each MacBook binary update, which only a protocol change needs.)
-6. As `factory-runner`, run `factory remote check`. It prints the lending protocol version, the Xcode build, the newest iOS runtime, the Maestro version and the ready pool simulators. It fails in any of these cases:
+6. As `factory-runner`, run `factory remote check`. It prints the lending protocol version, the Xcode build, the iOS runtime of its `factory-sim-N` pool (`mixed` when the pool is on more than one runtime), the Maestro version and the ready pool simulators. It fails in any of these cases:
    - it can read `/Users/jaechoi`
    - it can write the key file or the binary
 
@@ -124,7 +124,7 @@ The engine copies those lines into its own log when the step ends, and they also
    - The host is used only when all of these hold:
      - the probe answers in time
      - its protocol version equals the runner's
-     - its Xcode build, newest iOS runtime and Maestro version equal the Studio's
+     - its Xcode build, the iOS runtime of its `factory-sim-N` pool and its Maestro version equal the Studio's. On the Studio's side the runtime is that of the run's `--devices`. A pool or `--devices` on more than one runtime reads `mixed`, which equals nothing
      - the MacBook is quiet: its CPU was at least 50% idle over the last minute, and memory pressure is normal (see "Telling a MacBook failure from a real one")
    - Otherwise the runner logs why, lets the lock go, and goes on without it.
 4. **The split.** Longest expected time first: sort the flows by expected time, longest first, and give each to the simulator with the least planned time so far. The simulators are the local devices and the host's slots. A host's slots count as equal to the Studio's in the first version. The history should record which Mac ran each time, so a speed factor can be added later.
@@ -167,7 +167,7 @@ For scale: the Studio runs today's flows reliably at about 25% idle and load 26.
 
 This is the forced command. It reads `SSH_ORIGINAL_COMMAND` and does nothing but these two:
 
-- **`probe`:** prints, as one JSON line, the protocol version, the Xcode build, the newest iOS runtime, the Maestro version, how many pool simulators exist, and whether a share is running now.
+- **`probe`:** prints, as one JSON line, the protocol version, the Xcode build, the iOS runtime of this Mac's `factory-sim-N` pool (`mixed` when the pool is on more than one runtime), the Maestro version, how many pool simulators exist, and whether a share is running now.
 - **`run`:**
   - It takes the runner user's own lock, and refuses if a share is already running.
   - It reads the tar into a fresh temporary directory and checks the manifest's protocol and tool versions against its own.
