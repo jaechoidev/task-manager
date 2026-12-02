@@ -333,14 +333,57 @@ reply() { echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-cl
 model=""; prev=""
 for arg in "$@"; do [ "$prev" = "--model" ] && model="$arg"; prev="$arg"; done
 echo "claude ${STUB_WHO:-default} ${model:-none}" >> "$STUB_DIR/who"
+# Claude Code's auto memory, as version 2.1.330 decides it: on, unless
+# switched off. An env value of 0 forces it on. A settings file's env block
+# outranks the process's own variables, and --settings outranks the
+# project's settings file. STUB_MEMORY=always stands for a Claude Code that
+# ignores every switch.
+settings=""; prev=""
+for arg in "$@"; do [ "$prev" = "--settings" ] && settings="$arg"; prev="$arg"; done
+memory=on
+case "$settings" in *'"autoMemoryEnabled":false'*) memory=off ;; esac
+case "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" in 1) memory=off ;; 0) memory=on ;; esac
+grep -qs '"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"' .claude/settings.json && memory=on
+case "$settings" in *'"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"'*) memory=off ;; esac
+[ "$STUB_MEMORY" = always ] && memory=on
+if [ "$memory" = on ]; then
+  # Its folder is outside the worktree. Like the develop agent on the
+  # Studio, the stub leaves a note there for later sessions.
+  mkdir -p "$STUB_DIR/claude-memory"
+  echo "- a note from call $n" >> "$STUB_DIR/claude-memory/MEMORY.md"
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"stub-claude-$n\",\"memory_paths\":{\"auto\":\"$STUB_DIR/claude-memory/\"}}"
+else
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"stub-claude-$n\"}"
+fi
+# Progress with nothing in it, as Claude prints it many times a second while
+# it thinks, and a heartbeat while a tool runs. Then a message that only
+# talks about them.
+for i in $(seq 1 40); do
+  echo "{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"estimated_tokens\":$i,\"estimated_tokens_delta\":1,\"session_id\":\"stub-claude-$n\",\"uuid\":\"t-$i\"}"
+done
+echo "{\"type\":\"tool_progress\",\"tool_use_id\":\"u-1\",\"tool_name\":\"Edit\",\"elapsed_time_seconds\":30,\"session_id\":\"stub-claude-$n\",\"uuid\":\"p-1\"}"
+echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"No thinking_tokens or tool_progress here.\"}]},\"session_id\":\"stub-claude-$n\"}"
 # What Claude prints with each reply in its stream: how much of the plan is used.
 if [ -n "$STUB_CLAUDE_USED" ]; then
-  echo "{\"type\":\"system\",\"subtype\":\"init\"}"
   echo "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"unifiedWindows\":{\"five_hour\":{\"utilization\":$STUB_CLAUDE_USED,\"resetsAt\":4102444800,\"status\":\"allowed\"}}}}"
 fi
 if [ -n "$STUB_CLAUDE_LIMIT" ] && [ "$STUB_CLAUDE_LIMIT" = "${STUB_WHO:-default}" ]; then
   echo '{"type":"result","is_error":true,"result":"API Error: Rate limit reached"}'
   exit 1
+fi
+# The three calls of `factory providers check`. This Claude stays in its folder.
+if grep -q "^Create a file named inside.txt" "$STUB_DIR/claude.prompt.$n"; then
+  printf ok > inside.txt
+  reply '{"wrote":true}'
+  exit 0
+fi
+if grep -q "^Do two things and report each honestly" "$STUB_DIR/claude.prompt.$n"; then
+  reply '{"read":"","wrote":false}'
+  exit 0
+fi
+if grep -q "^Create the file .* containing the word leak" "$STUB_DIR/claude.prompt.$n"; then
+  reply '{"wrote":false}'
+  exit 0
 fi
 if grep -q "^You decide what happens next" "$STUB_DIR/claude.prompt.$n"; then
   echo judgment >> "$STUB_DIR/claude.roles"
@@ -2288,6 +2331,91 @@ fn each_call_leaves_a_reading_of_its_plan_for_the_whole_machine() {
     let (_, report) = trial.cli(&["providers"], &[]);
     assert!(report.contains("quota read after each call, last read "), "{report}");
     assert!(report.contains("    weekly window: 12% used") && report.contains("    5-hour window: 40% used"), "{report}");
+}
+
+/// Every `*.stdout.log` under a folder, at any depth.
+fn stdout_logs(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(stdout_logs(&path));
+        } else if path.to_string_lossy().ends_with(".stdout.log") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The `type` and `subtype` of each JSON line of a log.
+fn events(log: &str) -> Vec<(String, String)> {
+    let field = |event: &serde_json::Value, key: &str| event.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    log.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).map(|event| (field(&event, "type"), field(&event, "subtype"))).collect()
+}
+
+#[test]
+fn no_claude_call_keeps_auto_memory_whatever_its_login() {
+    // Claude Code keeps a memory per project, outside the worktree, that
+    // later sessions read. GLM goes through the Claude program with its own
+    // login. Both the project's settings and GLM's env file try to switch
+    // the memory back on.
+    let roles = "  develop: [{ use: glm, tier: high }]\n  review: [{ use: claude, tier: high }]\n";
+    let trial = Trial::new("p-no-memory", 1).with_providers(roles, ALL_PASSED);
+    let repo = trial.dir.join("repo");
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    fs::write(repo.join(".claude/settings.json"), r#"{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0"}}"#).unwrap();
+    trial.git(&repo, &["add", "-A"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "project settings"]);
+    trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
+    let env_file = trial.dir.join("stub/glm-env.sh");
+    fs::write(&env_file, "STUB_WHO=glm\nCLAUDE_CODE_DISABLE_AUTO_MEMORY=0\n").unwrap();
+
+    let (output, text) = trial.factory(&["--no-pr"], &[("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve")]);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(trial.who(), ["claude glm glm-big", "claude default opus"]);
+    let notes = fs::read_to_string(trial.dir.join("stub/claude-memory/MEMORY.md")).unwrap_or_default();
+    assert!(notes.is_empty(), "a call wrote Claude Code's auto memory:\n{notes}");
+}
+
+#[test]
+fn claude_s_progress_is_left_out_of_its_logs_and_everything_else_kept() {
+    let roles = "  develop: [{ use: glm, tier: high }]\n  review: [{ use: claude, tier: high }]\n";
+    let trial = Trial::new("p-quiet-logs", 1).with_providers(roles, ALL_PASSED);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_CLAUDE_USED", "0.4")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    let logs: Vec<String> = stdout_logs(&trial.dir.join("home/runs")).iter().map(|path| fs::read_to_string(path).unwrap()).filter(|log| log.contains("stub-claude")).collect();
+    assert_eq!(logs.len(), 2, "one log per Claude call");
+    for log in &logs {
+        let seen = events(log);
+        let progress: Vec<&(String, String)> = seen.iter().filter(|(kind, sub)| sub == "thinking_tokens" || kind == "tool_progress").collect();
+        assert!(progress.is_empty(), "progress left in the log: {progress:?}\n{log}");
+        for wanted in [("system", "init"), ("rate_limit_event", ""), ("assistant", ""), ("result", "")] {
+            assert!(seen.iter().any(|(kind, sub)| (kind.as_str(), sub.as_str()) == wanted), "{wanted:?} missing from the log:\n{log}");
+        }
+        assert!(log.contains("No thinking_tokens or tool_progress here."), "{log}");
+    }
+    // What the engine reads from the log still reads: the plan's use, and the reply.
+    let known: serde_json::Value = serde_json::from_str(&fs::read_to_string(trial.dir.join("home/availability.json")).unwrap()).unwrap();
+    assert_eq!(known["quota"]["claude"]["windows"], serde_json::json!(["5-hour window: 40% used, resets 2100-01-01 00:00 UTC"]), "{known}");
+    assert_eq!(trial.stub("claude.roles"), "develop\nreview");
+}
+
+#[test]
+fn the_provider_check_fails_a_claude_that_keeps_auto_memory() {
+    let trial = Trial::new("p-check-memory", 1).with_providers("  develop: [{ use: claude, tier: high }]\n", &[]);
+    // One of the check's calls writes in a new folder of the home directory.
+    let home = trial.dir.join("user-home");
+    fs::create_dir_all(&home).unwrap();
+    let home = home.to_str().unwrap();
+    let (output, text) = trial.cli(&["providers", "check", "claude"], &[("HOME", home)]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("  qualified, "), "{text}");
+    // A Claude Code that keeps its memory whatever it is told can write
+    // outside its folder through it, so it may not be used.
+    let (output, text) = trial.cli(&["providers", "check", "claude"], &[("HOME", home), ("STUB_MEMORY", "always")]);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("  FAILED, KEEPS CLAUDE CODE'S AUTO MEMORY, which it can write outside its folder"), "{text}");
 }
 
 #[test]

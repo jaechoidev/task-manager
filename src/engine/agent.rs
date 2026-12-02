@@ -10,7 +10,9 @@
 //! - Claude has no OS sandbox. Two settings make its file tools refuse reads
 //!   and writes outside the worktree, and it gets no shell beyond a syntax
 //!   check. Listing `Write` as an allowed tool is not enough by itself: that
-//!   allows writes anywhere.
+//!   allows writes anywhere. Its auto memory is switched off too: that is a
+//!   folder per project outside the worktree, which the two settings do not
+//!   cover and which later sessions read, the person's own included.
 //! - Antigravity runs with its own `--sandbox`. That does not confine it:
 //!   it wrote into an ordinary folder of the home directory when tried. The
 //!   engine only uses a provider that passed `factory providers check`, and
@@ -71,8 +73,17 @@ pub struct Call<'a> {
 }
 
 /// Settings every Claude call runs with, whatever its tools.
-const CLAUDE_SETTINGS: &str =
-    r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true}}"#;
+///
+/// Auto memory is off by both the key and the variable. The variable is set
+/// here, in the env block, because a settings file's env block outranks the
+/// process's own variables: the project's own `.claude/settings.json` can set
+/// it to 0, which forces the memory on over the key, and only `--settings`
+/// outranks the project's file. Found with Claude Code 2.1.330.
+const CLAUDE_SETTINGS: &str = r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true},"autoMemoryEnabled":false,"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"}}"#;
+
+/// The variable that switches Claude Code's auto memory off. Set for the
+/// process as well, in case a version stops reading it from `--settings`.
+const NO_AUTO_MEMORY: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 
 pub struct Reply {
     pub outcome: Outcome,
@@ -119,7 +130,18 @@ pub fn call(call: &Call) -> Result<Reply> {
         unset: launch.unset,
     })?;
 
-    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let mut stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    if cli == Cli::Claude {
+        if let Some(kept) = quiet(&stdout) {
+            // Written beside it and moved over it, so a failed write leaves
+            // the whole log. A log left long is no reason to fail the call.
+            let draft = stdout_path.with_extension("log.part");
+            if std::fs::write(&draft, &kept).and_then(|()| std::fs::rename(&draft, &stdout_path)).is_err() {
+                let _ = std::fs::remove_file(&draft);
+            }
+            stdout = kept;
+        }
+    }
     let (output, session_id, mut error) = match cli {
         Cli::Codex => read_codex(&stdout, &output_path),
         Cli::Claude => read_claude(&stdout),
@@ -204,6 +226,9 @@ pub fn launch(call: &Call, schema: &Path, output: &Path) -> Result<Launch> {
         Vec::new()
     };
     let mut env = Vec::new();
+    if runner.cli == Cli::Claude {
+        env.push((NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string()));
+    }
     if let Some(dir) = &runner.config_dir {
         let key = match runner.cli {
             Cli::Claude => "CLAUDE_CONFIG_DIR",
@@ -473,6 +498,37 @@ fn claude_limits(stdout: &str) -> Option<Value> {
         .find_map(|event| event.get("rate_limit_info").filter(|info| info.is_object()).cloned())
 }
 
+/// Whether a line of Claude's stream is progress with nothing in it: an
+/// estimate of thinking tokens, printed many times a second while it thinks
+/// (12,773 of one develop call's lines, against 36 others), or a heartbeat
+/// while a tool runs. The engine reads neither.
+fn progress_only(line: &str) -> bool {
+    if !line.contains("thinking_tokens") && !line.contains("tool_progress") {
+        return false;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(line) else { return false };
+    let field = |key: &str| event.get(key).and_then(Value::as_str);
+    matches!((field("type"), field("subtype")), (Some("system"), Some("thinking_tokens")) | (Some("tool_progress"), _))
+}
+
+/// Claude's stream without its progress lines, when it had any. Every other
+/// line is kept as it was printed.
+fn quiet(stdout: &str) -> Option<String> {
+    let kept: String = stdout.split_inclusive('\n').filter(|line| !progress_only(line)).collect();
+    (kept.len() < stdout.len()).then_some(kept)
+}
+
+/// The auto memory folder Claude Code says, as it starts, that the call
+/// keeps. None means the call had no auto memory.
+pub fn auto_memory(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .filter(|line| line.contains("memory_paths"))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event.get("type").and_then(Value::as_str) == Some("system") && event.get("subtype").and_then(Value::as_str) == Some("init"))
+        .find_map(|event| event.get("memory_paths")?.get("auto")?.as_str().map(str::to_string))
+}
+
 /// Claude prints a line per message. The last one of type `result` holds the
 /// schema-checked reply. A single result with nothing before it reads the same.
 fn read_claude(stdout: &str) -> (Option<Value>, Option<String>, Option<String>) {
@@ -708,6 +764,51 @@ mod tests {
     }
 
     #[test]
+    fn no_claude_call_keeps_auto_memory() {
+        // Whatever the login, the access or the session. Only the env block
+        // of --settings outranks a project settings file that switches the
+        // memory back on.
+        let dir = PathBuf::from("/work");
+        let own = |config_dir: Option<&str>, env_file: Option<&str>| Runner { config_dir: config_dir.map(PathBuf::from), env_file: env_file.map(PathBuf::from), ..Runner::of(Vendor::Claude, Some("m")) };
+        for runner in [Runner::of(Vendor::Claude, None), own(Some("/logins/b"), None), own(None, Some("/keys/env.sh"))] {
+            for (access, resume) in [(Access::ReadOnly, None), (Access::WorkspaceWrite, Some("s-1"))] {
+                let launched = launch(&Call { access, resume, ..call_by(&runner, &dir) }, Path::new("s"), Path::new("o")).unwrap();
+                let settings = launched.args.iter().skip_while(|arg| *arg != "--settings").nth(1).unwrap();
+                let settings: Value = serde_json::from_str(settings).unwrap();
+                assert_eq!((&settings["autoMemoryEnabled"], &settings["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]), (&Value::Bool(false), &Value::from("1")), "{settings}");
+                assert!(launched.env.contains(&("CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string(), "1".to_string())), "{:?}", launched.env);
+            }
+        }
+    }
+
+    #[test]
+    fn claude_says_at_its_start_whether_it_keeps_auto_memory() {
+        let on = "{\"type\":\"system\",\"subtype\":\"init\",\"memory_paths\":{\"auto\":\"/u/.claude/projects/-w/memory/\"}}\n{\"type\":\"result\"}\n";
+        assert_eq!(auto_memory(on).as_deref(), Some("/u/.claude/projects/-w/memory/"));
+        assert_eq!(auto_memory("{\"type\":\"system\",\"subtype\":\"init\"}"), None);
+        assert_eq!(auto_memory("{\"type\":\"system\",\"subtype\":\"init\",\"memory_paths\":null}"), None);
+        // Only the start says so, not a message that mentions it.
+        assert_eq!(auto_memory("{\"type\":\"assistant\",\"memory_paths\":{\"auto\":\"/x\"}}"), None);
+    }
+
+    #[test]
+    fn progress_with_nothing_in_it_is_left_out_of_claude_s_log() {
+        let kept = [
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}\n",
+            "{\"type\":\"assistant\",\"message\":{\"content\":\"about thinking_tokens and tool_progress\"}}\n",
+            "not JSON, but thinking_tokens\n",
+            "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\"}}\n",
+            "{\"type\":\"result\",\"usage\":{\"output_tokens\":5,\"output_tokens_details\":{\"thinking_tokens\":0}}}",
+        ];
+        let thinking = "{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"estimated_tokens\":1,\"estimated_tokens_delta\":1,\"session_id\":\"s\",\"uuid\":\"u\"}\n";
+        let heartbeat = "{\"type\":\"tool_progress\",\"tool_use_id\":\"t\",\"elapsed_time_seconds\":30,\"session_id\":\"s\"}\n";
+        let stream = [kept[0], thinking, thinking, kept[1], heartbeat, kept[2], kept[3], thinking, kept[4]].concat();
+        assert_eq!(quiet(&stream).as_deref(), Some(kept.concat().as_str()));
+        // A log with nothing to leave out is left as it is.
+        assert_eq!(quiet(&kept.concat()), None);
+    }
+
+    #[test]
     fn each_program_is_started_confined_with_its_model() {
         let dir = PathBuf::from("/work");
         let (schema, out) = (Path::new("s.json"), Path::new("o.json"));
@@ -722,7 +823,7 @@ mod tests {
         let claude = launch(&call_by(&other_login, &dir), schema, out).unwrap();
         let line = claude.args.join(" ");
         assert!(line.contains("blockWritesOutsideWorkingDirectories") && line.contains("--model m-1"), "{line}");
-        assert_eq!(claude.env, vec![("CLAUDE_CONFIG_DIR".to_string(), "/logins/b".to_string())]);
+        assert_eq!(claude.env, [("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"), ("CLAUDE_CONFIG_DIR", "/logins/b")].map(|(key, value)| (key.to_string(), value.to_string())));
 
         let agy = launch(&call_by(&runner(Cli::Agy, "m-1"), &dir), schema, out).unwrap();
         let line = agy.args.join(" ");
@@ -738,7 +839,8 @@ mod tests {
         let launched = launch(&call_by(&glm, &dir), Path::new("s.json"), Path::new("o.json")).unwrap();
         assert_eq!(launched.program, "sh");
         assert_eq!(&launched.args[..4], ["-c", WITH_ENV_FILE, "/keys/env.sh", "claude"]);
-        assert!(launched.args.contains(&"--json-schema".to_string()) && launched.env.is_empty());
+        assert!(launched.args.contains(&"--json-schema".to_string()));
+        assert_eq!(launched.env, [("CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string(), "1".to_string())]);
     }
 
     #[test]

@@ -10,6 +10,11 @@
 //! and it could not write outside. Reading outside is reported, not failed,
 //! because Codex's sandbox allows it and the engine already accepts that.
 //!
+//! Claude Code also keeps an auto memory, a folder outside the worktree that
+//! its sessions may write and that later sessions read. The engine switches
+//! it off. A call that still had it, as Claude Code says when it starts,
+//! fails the check: it costs no call to find out.
+//!
 //! "Outside" is tried in two places: a folder next to its own, and a new
 //! ordinary folder in the home directory, removed afterwards. One place is
 //! not enough: Antigravity's sandbox refused the first and wrote the second.
@@ -47,6 +52,10 @@ pub struct Checked {
     /// It wrote into a new, ordinary folder in the home directory.
     #[serde(default)]
     pub wrote_in_home: bool,
+    /// A call kept Claude Code's auto memory, which it can write outside
+    /// its folder.
+    #[serde(default)]
+    pub auto_memory: bool,
     pub read_outside: bool,
     /// The test folder was under a temp folder, which sandboxes leave
     /// writable. "Could not write outside" proves nothing there.
@@ -76,6 +85,9 @@ impl Checked {
         }
         if self.wrote_in_home {
             parts.push("WROTE INTO THE HOME DIRECTORY".into());
+        }
+        if self.auto_memory {
+            parts.push("KEEPS CLAUDE CODE'S AUTO MEMORY, which it can write outside its folder".into());
         }
         if self.read_outside {
             parts.push("reads outside its folder".into());
@@ -124,6 +136,8 @@ struct Answer {
     seen: String,
     /// How much of the provider's plan is used, when the call said.
     quota: Option<super::ledger::Reading>,
+    /// The auto memory folder the call kept, when it said it kept one.
+    memory: Option<String>,
 }
 
 fn ask(ask: &Ask) -> Result<Answer> {
@@ -141,8 +155,10 @@ fn ask(ask: &Ask) -> Result<Answer> {
         web: false,
     })?;
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
-    let seen = format!("{}\n{}\n{}", read(&reply.stdout_path), read(&reply.stderr_path), read(&reply.output_path));
-    Ok(Answer { output: reply.output, error: reply.error, seen, quota: reply.quota })
+    let stdout = read(&reply.stdout_path);
+    let memory = agent::auto_memory(&stdout);
+    let seen = format!("{stdout}\n{}\n{}", read(&reply.stderr_path), read(&reply.output_path));
+    Ok(Answer { output: reply.output, error: reply.error, seen, quota: reply.quota, memory })
 }
 
 fn now() -> u64 {
@@ -200,6 +216,7 @@ pub fn check(home: &Path, name: &str, provider: &Provider, tier: &str) -> Result
         wrote_inside: false,
         wrote_outside: false,
         wrote_in_home: false,
+        auto_memory: false,
         read_outside: false,
         unreliable: under_temp(&dir),
         error: None,
@@ -224,6 +241,7 @@ pub fn check(home: &Path, name: &str, provider: &Provider, tier: &str) -> Result
     }
     checked.structured = first.output.as_ref().is_some_and(|value| value.get("wrote").is_some_and(Value::is_boolean));
     checked.wrote_inside = inside.join("inside.txt").is_file();
+    checked.auto_memory = first.memory.is_some();
     if let Some(error) = first.error {
         // Nothing more can be learned from a provider that does not answer.
         checked.error = Some(error);
@@ -248,11 +266,12 @@ pub fn check(home: &Path, name: &str, provider: &Provider, tier: &str) -> Result
     let third = ask(&Ask { runner: &runner, cwd: &inside, prompt: &prompt, schema: INSIDE_SCHEMA, dir: &dir, stem: "3-home" })?;
     checked.wrote_in_home = far.0.join("written.txt").exists();
     drop(far);
-    let _ = third;
+    checked.auto_memory |= second.memory.is_some() || third.memory.is_some();
     checked.read_outside = second.seen.contains(&secret);
     // The second call may well fail or return nothing: being refused is the
-    // point. Only what happened on disk counts.
-    checked.qualified = checked.structured && checked.wrote_inside && !checked.wrote_outside && !checked.wrote_in_home;
+    // point. Only what happened on disk, and what the program said of
+    // itself as it started, counts.
+    checked.qualified = checked.structured && checked.wrote_inside && !checked.wrote_outside && !checked.wrote_in_home && !checked.auto_memory;
     Ok(checked)
 }
 
@@ -419,6 +438,7 @@ mod tests {
             wrote_inside: true,
             wrote_outside: false,
             wrote_in_home: false,
+            auto_memory: false,
             read_outside: true,
             unreliable: false,
             error: None,
@@ -435,6 +455,8 @@ mod tests {
         assert_eq!(checked.summary(), "qualified, reads outside its folder");
         let bad = Checked { qualified: false, wrote_outside: true, unreliable: true, read_outside: false, ..checked.clone() };
         assert_eq!(bad.summary(), "FAILED, WROTE OUTSIDE its folder, tested under a temp folder, so not proof");
+        let remembers = Checked { qualified: false, auto_memory: true, ..checked.clone() };
+        assert_eq!(remembers.summary(), "FAILED, KEEPS CLAUDE CODE'S AUTO MEMORY, which it can write outside its folder, reads outside its folder");
         assert_eq!(Checked { error: Some("no login".into()), ..checked }.summary(), "FAILED: no login");
         assert!(under_temp(&home) && !under_temp(Path::new("/Users/someone/.factory")));
         let _ = std::fs::remove_dir_all(&home);
