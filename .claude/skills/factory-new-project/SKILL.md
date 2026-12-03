@@ -38,6 +38,7 @@ gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo jaechoidev/<name>
 The template has the workflows, `verify.sh`, `AGENTS.md` and `plans/`, but no app. `./verify.sh` must pass on `dev` before any issue runs, because every issue's verify builds the app and runs every flow. Use `~/code/counter-trial` as the worked example of the shape:
 
 - An Xcode project at the root (`<App>.xcodeproj`), a SwiftUI app, bundle ID `com.example.<name without dashes>`.
+- The first release is `0.1.0`, not Xcode's default `1.0`: every `MARKETING_VERSION` in `project.pbxproj` says `0.1.0`. Plans are named after their release, as in `0.1.0-<name>`, and the `factory-promote` skill sets the version for each later release.
 - Code under `Sources/`: `Sources/App/` for the app, one folder per screen under `Sources/UI/`, so plans can give each issue its own scope.
 - A unit-test target `<App>Tests` whose synchronized folder is `Tests/`, with at least one test, so the unit-test step in `verify.sh` runs from day one. Test folders mirror `Sources/`, as in `Tests/Model/` for `Sources/Model/`. counter-trial has none, so copy the shape from BLNK-Swipe's commit `cd22c78` (made when it was my-favorite-thing, `gh api repos/jaechoidev/BLNK-Swipe/commits/cd22c78 -H "Accept: application/vnd.github.diff"`), which writes it by hand into an objectVersion 77 project:
   - a `PBXFileSystemSynchronizedRootGroup` with path `Tests` in the main group, and an `<App>Tests.xctest` product reference in the Products group

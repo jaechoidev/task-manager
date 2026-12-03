@@ -15,12 +15,12 @@ factory plan validate plans/
 ## Format
 
 ```yaml
-plan: water-v1                  # plan ID. Must match the file name: plans/water-v1.yaml
+plan: 0.3.0-water               # plan ID. Must match the file name: plans/0.3.0-water.yaml
 title: Water tracker            # title of the parent issue
 summary: Track daily water intake.   # optional
 milestone: v0.3.0               # optional. The GitHub milestone for every issue
 issues:
-  - key: model                  # unique in this plan. Its global name is water-v1/model
+  - key: model                  # unique in this plan. Its global name is 0.3.0-water/model
     title: Water intake model and storage
     summary: Optional longer description.
     scope: [Sources/Model/]     # paths this issue may change
@@ -34,7 +34,7 @@ issues:
     accept:
       - Adding a glass updates the total on screen
     flows:                      # Maestro flows that must pass
-      - {file: add_water.yaml, new: true}   # written for this issue, before development
+      - {file: 0.3.0_water_entry_ui.yaml, new: true}   # written for this issue, before development
     accessibility_ids: [water.entry.add, water.entry.total]
     depends_on: [model]
     labels: ["size:M", needs-sim]
@@ -42,7 +42,7 @@ issues:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `plan` | yes | Plan ID: `a-z`, `0-9`, `-`, `_`, `.` |
+| `plan` | yes | Plan ID: `a-z`, `0-9`, `-`, `_`, `.`. Named version first, after the release it ships in: `0.3.0-water`. See [Naming plans](#naming-plans) |
 | `title` | yes | Parent issue title |
 | `milestone` | no | Title of the GitHub milestone the issues go in, for example `v0.3.0` |
 | `issues[].key` | yes | `a-z`, `0-9`, `-`, `_` |
@@ -56,6 +56,18 @@ issues:
 | `issues[].from` | no | Numbers of person-made issues this entry was collected from, written `[12, 15]` |
 
 An unknown field is an error, so a typo like `depend_on` is caught.
+
+## Naming plans
+
+A plan is named after the release it ships in, version first: `<version>-<name>`, as in `0.3.0-water`. A release's plans then sort together in `plans/`. The version matches the milestone, without its `v`.
+
+- `<version>-fixes`, as in `0.3.0-fixes`, holds the fixes a release's check finds before it is tagged.
+- A fix after the tag goes in the next patch version: `0.3.1-fixes`.
+- A project that keeps its plan documents in `docs/` names each after its plan, `docs/0.3.0-water.md`, with the release itself in `docs/0.3.0.md`.
+- A new flow is named after the plan ID and the issue key, joined by `_`, with every `-` turned into `_`: `0.3.0_water_entry_ui.yaml`.
+- Plans that already merged keep the names they have.
+
+The `factory-plan` skill has the full rule. The validator only checks the characters, so older names like `water-v1` still pass.
 
 ## Milestones and collected issues
 
