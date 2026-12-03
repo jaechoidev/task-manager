@@ -27,14 +27,31 @@ The thinking about what to build can happen anywhere: in this conversation, with
 - **One issue is one change that can be tested and merged on its own.** Steps that can't land alone are acceptance criteria inside one issue. Prefer `size:S`. Those take about five minutes each.
 - **Acceptance criteria are what a flow can check on screen.** A different agent turns each one into a Maestro flow before development, and the flow must fail on the app as it is. Write visible facts: exact text, counts, what a tap changes. Not taste ("looks clean"), not layout ("under the title"), which a flow can't check. A criterion with no UI, like storage, is checked by unit tests and says so.
 - **`accessibility_ids` lists every ID the flows will use.** Development implements exactly those. Format from `AGENTS.md`: `<feature>.<screen>.<element>`, lowercase, words joined by `-`. Reuse an existing ID when the element exists already.
-- **`flows`:** `{file: name.yaml, new: true}` for a flow this issue adds. Name it after the issue key.
+- **`flows`:** `{file: name.yaml, new: true}` for a flow this issue adds. Name it after the plan ID and the issue key, joined by `_`, with every `-` turned into `_`: key `grid` in plan `0.2.0-albums` gives `0.2.0_albums_grid.yaml`.
 - **Scope is every path development may change.** A change outside it fails the issue. When a change touches a model and a screen, list both folders. Never `.claude/`, `.github/` or `.maestro/`: the validator refuses the first two, and flows are written by the acceptance step.
 - **When the repo has `Tests/`, each source folder brings its test folder.** For every `Sources/<area>/` in an issue's scope, also list `Tests/<area>/`, even if that folder doesn't exist yet. `Sources/Model/` goes with `Tests/Model/`. Without it, development can't add or update a test, so an issue that changes tested behaviour on purpose fails. Test folders mirror source folders, so this adds no new overlap and no new `depends_on`.
 - **Two issues whose scopes overlap need `depends_on`** on one of them, or the validator refuses the plan. Issues with separate scopes run side by side.
 - **Labels:** `needs-sim` for anything with a flow, `needs-research` when it needs an API or library the agents may not know, `priority:high` or `priority:low` only when the order matters.
-- Plan ID: `<feature>-v<n>`, the file `plans/<plan-id>.yaml`, unused so far.
+- Plan ID: `<version>-<name>`, the file `plans/<plan-id>.yaml`, unused so far. See [Naming](#naming).
 
 Show the person the plan in the conversation and change it until they are happy with it, before any pull request.
+
+## Naming
+
+A plan is named after the release it ships in, version first, so a release's plans sort together: `0.2.0-albums`, not `albums-v2`. When the plan's milestone is a version, the version is its title without the leading `v`: `v0.2.0` gives `0.2.0`. Otherwise ask the person which version the plan ships in. `<name>` is the part of the release in plain words; the version already says which round it is.
+
+| File | Plan | What it is |
+| --- | --- | --- |
+| `docs/0.2.0.md` | none | The release: what goes in, its parts and its decisions |
+| `docs/0.2.0-<name>.md` | `plans/0.2.0-<name>.yaml` | One part of the release, such as `0.2.0-albums` |
+| `docs/0.2.0-check.md` | none | The person's check of the release on a device, before the tag |
+| `docs/0.2.0-fixes.md` | `plans/0.2.0-fixes.yaml` | Fixes the check found, shipped in the same release |
+| `docs/0.2.1-fixes.md` | `plans/0.2.1-fixes.yaml` | A fix after the tag is the next patch release |
+
+- The `docs/` files apply when the project keeps its plan documents there. Name a document after the plan it becomes. Planning documents kept elsewhere don't need these names.
+- When an ID is taken, add `-2`, then `-3`: `0.2.0-fixes-2`.
+- Plans that already merged keep their names. They can't change, and their issues link to them.
+- Once `v0.2.0` is tagged (`git ls-remote --tags origin v0.2.0` answers), new work goes in a later version, never in `0.2.0`.
 
 ## Opening the pull request
 

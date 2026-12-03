@@ -83,7 +83,7 @@ A plan may name the milestone it targets in `milestone:`, and each entry may nam
 Every issue `factory` creates starts with one machine-readable line:
 
 ```
-<!-- factory:issue {"v":1,"plan":"todo-v1","key":"add","scope":["Sources/UI/Add/"],"accept":["..."],"flows":[{"file":"add_todo.yaml","new":true}],"accessibility_ids":["todo.add.save"],"depends_on":["todo-v1/shell"]} -->
+<!-- factory:issue {"v":1,"plan":"0.1.0-todo","key":"add","scope":["Sources/UI/Add/"],"accept":["..."],"flows":[{"file":"0.1.0_todo_add.yaml","new":true}],"accessibility_ids":["todo.add.save"],"depends_on":["0.1.0-todo/shell"]} -->
 ```
 
 The parent issue carries the same line without `key`. This line is the contract between planning and the engine:
