@@ -1,6 +1,8 @@
 //! The label set every project repo carries.
 //! `repo init` creates these, `plan validate` checks plan labels against them.
 
+use crate::engine::workflow::DEVICE_LABEL;
+
 pub struct LabelDef {
     pub name: &'static str,
     pub color: &'static str,
@@ -31,8 +33,19 @@ pub const LABELS: &[LabelDef] = &[
     LabelDef { name: "priority:low", color: "ededed", description: "Runs after normal priority", plan: true },
 ];
 
+/// The color of every `device:<name>` label. `plan create` makes each one
+/// when a plan first uses it, since the devices differ by project.
+pub const DEVICE_COLOR: &str = "0052cc";
+
+/// What a `device:<name>` label says on GitHub.
+pub fn device_description(device: &str) -> String {
+    format!("Runs the {device} device's workflow")
+}
+
+/// True for a label a plan may put on an issue. Any `device:` label is one,
+/// and plan checking decides which devices the project has.
 pub fn is_plan_label(name: &str) -> bool {
-    LABELS.iter().any(|l| l.plan && l.name == name)
+    LABELS.iter().any(|l| l.plan && l.name == name) || name.starts_with(DEVICE_LABEL)
 }
 
 pub fn is_state_label(name: &str) -> bool {

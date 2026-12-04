@@ -2090,7 +2090,9 @@ impl Run<'_> {
     fn propose_split(&self, issues: &[judgment::SplitIssue], reason: &str) -> Result<std::result::Result<String, String>> {
         let plan_id = format!("{}-split-{}", self.issue.plan, self.issue.number);
         let milestone = self.issue.milestone.as_ref().map(|m| m.title.as_str());
-        let text = match judgment::split_plan(&plan_id, self.issue.number, &self.issue.title, reason, issues, milestone) {
+        // The smaller issues run on the device this one runs on.
+        let device = self.issue.labels.iter().find(|label| label.starts_with(workflow::DEVICE_LABEL)).map(String::as_str);
+        let text = match judgment::split_plan(&plan_id, self.issue.number, &self.issue.title, reason, issues, milestone, device) {
             Ok(text) => text,
             Err(problem) => return Ok(Err(problem)),
         };
@@ -2109,9 +2111,14 @@ impl Run<'_> {
         };
         std::fs::create_dir_all(dir.join("plans"))?;
         std::fs::write(dir.join("plans").join(format!("{plan_id}.yaml")), &text)?;
-        // The same checks a plan written by a person goes through.
+        // The same checks a plan written by a person goes through, against
+        // the devices main's factory.yaml lists.
         let set = crate::plan::model::load(&[dir.join("plans")])?;
-        let report = crate::plan::validate::validate(&set, &crate::plan::validate::Options { flows_dir: dir.join(".maestro") });
+        let opts = match crate::plan::validate::Options::read(dir.join(".maestro"), &dir.join("factory.yaml")) {
+            Ok(opts) => opts,
+            Err(e) => return finish(Err(e)),
+        };
+        let report = crate::plan::validate::validate(&set, &opts);
         let mut problems: Vec<String> = report.file_errors.iter().map(|d| format!("{}: {}", d.subject, d.message)).collect();
         problems.extend(report.plans.iter().flat_map(|p| p.errors.iter().map(|d| format!("{}: {}", d.subject, d.message))));
         if !problems.is_empty() {

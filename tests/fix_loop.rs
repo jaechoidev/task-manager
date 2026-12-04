@@ -2275,6 +2275,22 @@ fn a_split_is_proposed_as_a_plan_for_a_person_and_creates_nothing() {
 }
 
 #[test]
+fn a_split_of_an_ipad_issue_keeps_its_device_label() {
+    // main's factory.yaml lists ios then ipad, so plan checking wants a
+    // device label on every split issue.
+    let devices = "devices:\n  ios:  { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n";
+    let trial = Trial::build("j-split-ipad", &format!("{}{devices}", judged_workflow(0, 2)), ISSUE_BODY).with_labels(&["device:ipad"]);
+    let env = [("STUB_DEV", "never"), ("STUB_REVIEW", "approve"), ("STUB_JUDGE", "split")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(1), "the issue waits for a person: {text}");
+    assert!(text.contains("The split is proposed as a plan in https://example.invalid/o/r/pull/"), "{text}");
+    assert!(!text.contains("not a valid plan"), "{text}");
+    let origin = trial.dir.join("origin.git");
+    let plan = trial.git(&origin, &["show", "plan/trial-split-7:plans/trial-split-7.yaml"]);
+    assert_eq!(plan.matches("- device:ipad").count(), 2, "{plan}");
+}
+
+#[test]
 fn retry_takes_over_what_a_blocked_run_left_on_github() {
     let trial = Trial::build("j-retry-cli", &github_workflow(0), ISSUE_BODY);
     let stuck = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "always-red"), ("STUB_REAL_DELETE", "1")];

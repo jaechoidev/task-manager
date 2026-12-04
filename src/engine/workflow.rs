@@ -414,6 +414,14 @@ pub struct DeviceInfo {
     pub folder: String,
 }
 
+impl DeviceInfo {
+    /// The one profile of a project that lists no devices: `ios`, running
+    /// the Maestro flows in `.maestro` on iPhone simulators.
+    pub fn implicit() -> DeviceInfo {
+        DeviceInfo { name: "ios".into(), acceptance: AcceptanceKind::Maestro, simulator: Some(SimulatorKind::Iphone), folder: MAESTRO_FOLDER.into() }
+    }
+}
+
 /// A device and the steps an issue for it runs.
 #[derive(Debug, Clone)]
 pub struct Device {
@@ -745,8 +753,6 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
 
 /// The device profiles of a `factory.yaml` text, read without the modules
 /// its steps name, for plan checking.
-// Part of the device contract before plan checking reads it.
-#[allow(dead_code)]
 pub fn device_list(text: &str) -> Result<Vec<DeviceInfo>> {
     let block: DevicesBlock = match crate::yaml::from_str(text) {
         Ok(block) => block,
@@ -765,8 +771,7 @@ pub fn device_list(text: &str) -> Result<Vec<DeviceInfo>> {
 /// Problems go to `errors`.
 fn profiles<'a>(devices: Option<&'a Devices>, errors: &mut Vec<String>) -> Vec<(DeviceInfo, Option<&'a [StepEntry]>)> {
     let Some(Devices(devices)) = devices else {
-        let ios = DeviceInfo { name: "ios".into(), acceptance: AcceptanceKind::Maestro, simulator: Some(SimulatorKind::Iphone), folder: MAESTRO_FOLDER.into() };
-        return vec![(ios, None)];
+        return vec![(DeviceInfo::implicit(), None)];
     };
     if devices.is_empty() {
         errors.push("devices lists no device: list one, or leave devices out to run every issue on an iPhone".into());

@@ -446,9 +446,12 @@ enum PlanCommand {
         changed_since: Option<String>,
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
-        /// Where existing Maestro flows live
+        /// Where existing Maestro flows live. Device folders are read from its parent
         #[arg(long, default_value = ".maestro")]
         flows_dir: PathBuf,
+        /// The factory.yaml whose devices the device labels must name. A missing file lists none
+        #[arg(long, value_name = "PATH", default_value = "factory.yaml")]
+        factory_file: PathBuf,
         /// Write the report here and print the text form to the terminal
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
@@ -469,6 +472,9 @@ enum PlanCommand {
         dry_run: bool,
         #[arg(long, default_value = ".maestro")]
         flows_dir: PathBuf,
+        /// The factory.yaml whose devices the device labels must name. A missing file lists none
+        #[arg(long, value_name = "PATH", default_value = "factory.yaml")]
+        factory_file: PathBuf,
         /// Write a markdown report here, for a pull request comment. Empty when nothing was created or linked
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
@@ -552,9 +558,9 @@ fn changed_plans(sha: &str, set: &PlanSet) -> Option<BTreeSet<String>> {
 
 fn run() -> Result<bool> {
     match Cli::parse().command {
-        Top::Plan { command: PlanCommand::Validate { paths, changed_since, format, flows_dir, out } } => {
+        Top::Plan { command: PlanCommand::Validate { paths, changed_since, format, flows_dir, factory_file, out } } => {
             let set = plan::model::load(&paths)?;
-            let report = plan::validate::validate(&set, &plan::validate::Options { flows_dir });
+            let report = plan::validate::validate(&set, &plan::validate::Options::read(flows_dir, &factory_file)?);
             let only = changed_since.as_deref().and_then(|sha| changed_plans(sha, &set));
             let rendered = match format {
                 Format::Text => plan::render::text(&report, only.as_ref()),
@@ -574,9 +580,9 @@ fn run() -> Result<bool> {
             Ok(report.ok)
         }
 
-        Top::Plan { command: PlanCommand::Create { paths, repo, changed_since, dry_run, flows_dir, report } } => {
+        Top::Plan { command: PlanCommand::Create { paths, repo, changed_since, dry_run, flows_dir, factory_file, report } } => {
             let set = plan::model::load(&paths)?;
-            let checked = plan::validate::validate(&set, &plan::validate::Options { flows_dir });
+            let checked = plan::validate::validate(&set, &plan::validate::Options::read(flows_dir, &factory_file)?);
             if !checked.ok {
                 print!("{}", plan::render::text(&checked, None));
                 eprintln!("nothing was created: fix the {} error(s) above first", checked.error_count());
