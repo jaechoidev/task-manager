@@ -188,6 +188,10 @@ if [ "${STUB_SSH:-}" = "drop-after-start" ] && [ "$last" = run ]; then
   echo "Connection to m closed by remote host." >&2
   exit 255
 fi
+# Something left behind keeps the connection's output open after ssh ends.
+if [ "${STUB_SSH:-}" = "hold-output" ] && [ "$last" = run ]; then
+  sleep 25 < /dev/null 2> /dev/null &
+fi
 env SSH_ORIGINAL_COMMAND="$last" FACTORY_HOME="$STUB_MAC_HOME" PATH="$STUB_MAC_PATH" STUB_LOG="$STUB_MAC_LOG" TMPDIR="$STUB_MAC_TMP" \
   "$STUB_FACTORY" remote serve
 "#;
@@ -487,6 +491,18 @@ fn a_dropped_share_reruns_here() {
     // A lost share records no extra time.
     let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
     assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
+}
+
+#[test]
+fn output_held_open_after_ssh_ends_does_not_hold_up_the_run() {
+    let bench = lent_bench("held");
+    let started = Instant::now();
+    let (output, text) = bench.run(FULL, &[("STUB_SSH", "hold-output")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    // The share's output stays open for 25 s, and the run doesn't wait for it.
+    assert!(started.elapsed() < Duration::from_secs(20), "took {:?}: {text}", started.elapsed());
+    // Its results still count: nothing of it ran here again.
+    assert_eq!(bench.calls().len(), 2, "{:?}", bench.calls());
 }
 
 #[test]

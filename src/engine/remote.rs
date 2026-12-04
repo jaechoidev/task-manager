@@ -607,7 +607,10 @@ fn exchange(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flo
     };
     // The results pass through this Mac, so their size and first byte are known.
     // It ends when `ssh`'s output ends or `tar` stops reading.
-    let passing = thread::spawn(move || pass_on(from_ssh, to_tar, began));
+    let (send, passed) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = send.send(pass_on(from_ssh, to_tar, began));
+    });
 
     let status = watch_until(&mut connection.0, ends, || {
         let ended = |child: &mut Ended, at: &mut Option<f64>| {
@@ -623,8 +626,9 @@ fn exchange(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flo
     if wait_until(&mut unpack.0, Instant::now() + UNPACKING).is_some() && clock.results_unpacked.is_none() {
         clock.results_unpacked = Some(since(began));
     }
-    // Both ends are done by now, so this can't wait long. A panicked copy leaves both unset.
-    if let Ok((first, bytes)) = passing.join() {
+    // The copy ends with `ssh`'s output, which something `ssh` left behind
+    // may hold open. It isn't waited for past that, and leaves both unset.
+    if let Ok((first, bytes)) = passed.recv_timeout(AFTER_SSH) {
         clock.results_first_byte = first;
         clock.results_bytes = bytes;
     }
