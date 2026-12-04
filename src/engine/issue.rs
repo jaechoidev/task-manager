@@ -47,6 +47,12 @@ pub fn open_blockers(repo: &str, number: u64) -> Result<Vec<u64>> {
         .collect())
 }
 
+/// Whether the issue is closed on GitHub.
+pub fn is_closed(repo: &str, number: u64) -> Result<bool> {
+    let value = gh::api("GET", &format!("repos/{repo}/issues/{number}"), None)?;
+    Ok(value.get("state").and_then(Value::as_str) == Some("closed"))
+}
+
 /// Fails unless the issue was made by `plan create`, is open, and nothing it
 /// is blocked by is still open.
 pub fn load(repo: &str, number: u64) -> Result<Issue> {
