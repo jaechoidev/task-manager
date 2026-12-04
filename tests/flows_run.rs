@@ -424,6 +424,8 @@ fn a_lent_host_runs_its_share_and_one_report_comes_back() {
     let host = |flow: &str| history["outcomes"][flow][0]["host"].as_str().unwrap_or_default().to_string();
     assert_eq!([host(".maestro/a.yaml"), host(".maestro/c.yaml")], ["here", "m"], "{history}");
     assert_eq!(history["outcomes"][".maestro/c.yaml"][0]["passed"], true, "{history}");
+    // A whole share records one extra time for the Mac.
+    assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 1, "{history}");
 }
 
 #[test]
@@ -481,6 +483,9 @@ fn a_dropped_share_reruns_here() {
     assert_eq!(here.len(), 4, "{here:?}");
     assert!(all_flows_in(&here), "{here:?}");
     assert!(bench.path("repo/build/verify/shards/rerun-1.xml").is_file(), "{text}");
+    // A lost share records no extra time.
+    let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
+    assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
 }
 
 #[test]
@@ -536,6 +541,9 @@ fn a_lent_slot_missing_a_flow_reruns_it_here() {
     // c from the MacBook's report, and d from the Studio's rerun.
     assert!(report.contains("file=\".maestro/c.yaml\" time=\"1.0\" status=\"SUCCESS\""), "{report}");
     assert!(report.contains("file=\".maestro/d.yaml\" time=\"7.5\" status=\"SUCCESS\""), "{report}");
+    // A share that left a flow out took longer than its report says, so it records no extra time.
+    let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
+    assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
 }
 
 #[test]
@@ -566,6 +574,36 @@ fn a_slower_mac_gets_fewer_flows() {
     let there = bench.mac_calls();
     assert_eq!(there.len(), 1, "{there:?}");
     assert!(there[0].ends_with(" .maestro/c.yaml"), "{there:?}");
+}
+
+/// PAST with these extra times for `m`.
+fn past_with_extra(extra: &str) -> String {
+    format!(r#"{{"flows":{{".maestro/a.yaml":[60.0],".maestro/b.yaml":[50.0],".maestro/c.yaml":[40.0],".maestro/d.yaml":[30.0]}},"extra":{{"m":{extra}}}}}"#)
+}
+
+#[test]
+fn a_learned_extra_time_gives_the_lent_mac_fewer_flows() {
+    let bench = Bench::new("extra");
+    bench.history(&past_with_extra("[30.0,30.0,30.0]"));
+    bench.lend_slots(1);
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 80 s each on 3 simulators (2 here, 1 lent by m, plus 30 s)"), "{text}");
+    // With no extra time it would get c and d. Starting 30 s later, d stays here.
+    let there = bench.mac_calls();
+    assert_eq!(there.len(), 1, "{there:?}");
+    assert!(there[0].ends_with(" .maestro/c.yaml"), "{there:?}");
+}
+
+#[test]
+fn a_large_extra_time_sends_no_share() {
+    let bench = Bench::new("extra-large");
+    bench.history(&past_with_extra("[180.0,180.0,180.0]"));
+    bench.lend_slots(1);
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 90 s each on 2 simulators\n"), "{text}");
+    assert!(!bench.log("log/ssh").iter().any(|call| call.ends_with(" run")), "{text}");
 }
 
 #[test]

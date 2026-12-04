@@ -689,6 +689,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
     // Each lent Mac's simulators take its learned factor times as long as this Mac's.
     let factors: Vec<f64> = lent.iter().map(|lent| history.factor(&lent.host.host)).collect();
+    // And they start later by its learned extra time: booting, installing,
+    // sending the results back and cleaning up, which this Mac's don't do.
+    let extras: Vec<f64> = lent.iter().map(|lent| history.extra(&lent.host.host)).collect();
     let speeds: Vec<f64> = places
         .iter()
         .map(|place| match place {
@@ -696,10 +699,18 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             Place::Lent(h, _) => factors[*h],
         })
         .collect();
-    let lists = split_weighted(&timed, &speeds, &[]);
+    let starts: Vec<f64> = places
+        .iter()
+        .map(|place| match place {
+            Place::Here => 0.0,
+            Place::Lent(h, _) => extras[*h],
+        })
+        .collect();
+    let lists = split_weighted(&timed, &speeds, &starts);
     let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
     let planned_for = |flows: &[String], speed: f64| flows.iter().map(|flow| history.expected_here(flow)).sum::<f64>() * speed;
-    let longest = lists.iter().zip(&speeds).map(|(list, &speed)| planned_for(list, speed)).fold(0.0, f64::max);
+    // Only the simulators given flows: one left empty would count its start.
+    let longest = used.iter().map(|&i| starts[i] + planned_for(&lists[i], speeds[i])).fold(0.0, f64::max);
     let lent_by: Vec<String> = lent
         .iter()
         .enumerate()
@@ -707,7 +718,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             let given = used.iter().filter(|&&i| matches!(places[i], Place::Lent(of, _) if of == h)).count();
             // A factor that rounds to 1.0 isn't worth naming.
             let at = Some(format!("{:.1}", factors[h])).filter(|f| f != "1.0").map(|f| format!(" at {f} times the time")).unwrap_or_default();
-            (given > 0).then(|| format!("{given} lent by {}{at}", lent.host.host))
+            // Nor is an extra time that rounds to 0 s.
+            let plus = Some(extras[h].round()).filter(|&extra| extra >= 1.0).map(|extra| format!(", plus {extra} s")).unwrap_or_default();
+            (given > 0).then(|| format!("{given} lent by {}{at}{plus}", lent.host.host))
         })
         .collect();
     let here = used.iter().filter(|&&i| matches!(places[i], Place::Here)).count();
@@ -738,7 +751,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             if slots.is_empty() {
                 return None;
             }
-            let planned = slots.iter().map(|slot| planned_for(&slot.flows, factors[h])).fold(0.0, f64::max);
+            let planned = extras[h] + slots.iter().map(|slot| planned_for(&slot.flows, factors[h])).fold(0.0, f64::max);
             let flows: Vec<String> = slots.iter().flat_map(|slot| slot.flows.iter().cloned()).collect();
             let versions = &lent.ours;
             let manifest = Manifest { protocol: remote::PROTOCOL, xcode: versions.xcode.clone(), runtime: versions.runtime.clone(), maestro: versions.maestro.clone(), app: opts.app.display().to_string(), slots };
@@ -747,7 +760,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
         .collect();
 
     // The shares start first, then this Mac's Maestros.
-    let (mut shards, sent) = thread::scope(|scope| {
+    let (mut shards, sent, here_took) = thread::scope(|scope| {
         let sending: Vec<_> = shares
             .iter()
             .map(|share| {
@@ -758,10 +771,14 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
                 })
             })
             .collect();
+        let started = Instant::now();
         let here = run_here(opts, &lists[..opts.devices.len()], &shard_dir, false);
+        let here_took = started.elapsed();
         let sent: Vec<_> = sending.into_iter().map(|share| share.join().unwrap_or_else(|_| (Err("its thread panicked".to_string()), ShareClock::default(), Duration::ZERO))).collect();
-        here.map(|here| (here, sent))
+        here.map(|here| (here, sent, here_took))
     })?;
+    // This Mac's own reports, before any lent Mac's join them, for the extra time.
+    let here_reports: Vec<Option<String>> = shards.iter().map(|shard| shard.report.clone()).collect();
 
     // What a lent Mac lost runs here once this Mac's own Maestros are done:
     // a whole share, a simulator that left no report, each flow a report
@@ -781,6 +798,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             }
         };
         let mut failed_for_real = false;
+        // The share came back whole when nothing of it runs here again.
+        let rerun_before = rerun.len();
+        let mut lent_reports: Vec<String> = Vec::new();
         for slot in &share.manifest.slots {
             let n = slot.slot;
             let from = share.results.join(format!("slot-{n}"));
@@ -812,10 +832,18 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
                 rerun.extend(left_out);
             }
             let exit = status.slots.iter().find(|done| done.slot == n).map_or("unknown".to_string(), |done| done.exit.clone());
+            lent_reports.push(report.clone());
             shards.push(Shard { name: format!("{host}'s simulator {n}"), host: host.clone(), flows: slot.flows.clone(), report: Some(report), exit });
         }
         if let Some(line) = busy_note(label, host, &status, failed_for_real) {
             note(opts, &line)?;
+        }
+        if rerun.len() == rerun_before {
+            let theirs: Vec<Option<&str>> = lent_reports.iter().map(|report| Some(report.as_str())).collect();
+            let ours: Vec<Option<&str>> = here_reports.iter().map(Option::as_deref).collect();
+            if let Some(extra) = run_extra(took.as_secs_f64(), &theirs, here_took.as_secs_f64(), &ours) {
+                history.record_extra(host, extra);
+            }
         }
     }
     // The lent Macs are done with: let them go before the rerun, so the
