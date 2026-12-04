@@ -330,19 +330,21 @@ pub fn run_extra(share_took: f64, lent_reports: &[Option<&str>], here_took: f64,
 /// ties to the lowest. Flows of equal time go in path order. Some lists may
 /// come back empty.
 pub fn split(flows: &[(String, f64)], shards: usize) -> Vec<Vec<String>> {
-    split_weighted(flows, &vec![1.0; shards.max(1)])
+    split_weighted(flows, &vec![1.0; shards.max(1)], &[])
 }
 
 /// Splits flows over simulators of these speeds, where a speed is how many
-/// times as long that simulator takes as this Mac's: longest flow first,
-/// each to the simulator that would finish it soonest, ties to the lowest.
-pub fn split_weighted(flows: &[(String, f64)], speeds: &[f64]) -> Vec<Vec<String>> {
+/// times as long that simulator takes as this Mac's, and these starts, where
+/// a start is time already planned on that simulator before any flow, 0
+/// when not given: longest flow first, each to the simulator that would
+/// finish it soonest, ties to the lowest.
+pub fn split_weighted(flows: &[(String, f64)], speeds: &[f64], starts: &[f64]) -> Vec<Vec<String>> {
     let shards = speeds.len().max(1);
     let speed = |i: usize| speeds.get(i).copied().unwrap_or(1.0);
     let mut order: Vec<&(String, f64)> = flows.iter().collect();
     order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
     let mut lists = vec![Vec::new(); shards];
-    let mut planned = vec![0.0f64; shards];
+    let mut planned: Vec<f64> = (0..shards).map(|i| starts.get(i).copied().unwrap_or(0.0)).collect();
     for (file, seconds) in order {
         let finish = |i: usize| planned[i] + seconds * speed(i);
         let soonest = (0..shards).min_by(|&a, &b| finish(a).partial_cmp(&finish(b)).unwrap_or(Ordering::Equal)).unwrap_or(0);
@@ -694,7 +696,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             Place::Lent(h, _) => factors[*h],
         })
         .collect();
-    let lists = split_weighted(&timed, &speeds);
+    let lists = split_weighted(&timed, &speeds, &[]);
     let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
     let planned_for = |flows: &[String], speed: f64| flows.iter().map(|flow| history.expected_here(flow)).sum::<f64>() * speed;
     let longest = lists.iter().zip(&speeds).map(|(list, &speed)| planned_for(list, speed)).fold(0.0, f64::max);
@@ -1151,8 +1153,16 @@ mod tests {
     fn the_split_weights_each_simulator_by_its_speed() {
         let flows: Vec<(String, f64)> = [("a", 60.0), ("b", 50.0), ("c", 40.0), ("d", 30.0), ("e", 20.0)].iter().map(|(f, s)| (f.to_string(), *s)).collect();
         let names = |shards: Vec<Vec<String>>| shards.into_iter().map(|s| s.join(",")).collect::<Vec<_>>();
-        assert_eq!(names(split_weighted(&flows, &[1.0, 1.5])), vec!["a,c,e", "b,d"]);
-        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0])), vec!["a,d,e", "b,c"]);
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.5], &[])), vec!["a,c,e", "b,d"]);
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[])), vec!["a,d,e", "b,c"]);
+    }
+
+    #[test]
+    fn a_simulator_that_starts_later_gets_fewer_flows() {
+        let flows: Vec<(String, f64)> = [("a", 60.0), ("b", 50.0), ("c", 40.0), ("d", 30.0), ("e", 20.0)].iter().map(|(f, s)| (f.to_string(), *s)).collect();
+        let names = |shards: Vec<Vec<String>>| shards.into_iter().map(|s| s.join(",")).collect::<Vec<_>>();
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[0.0, 100.0])), vec!["a,b,d,e", "c"]);
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[0.0, 0.0])), vec!["a,d,e", "b,c"]);
     }
 
     #[test]
