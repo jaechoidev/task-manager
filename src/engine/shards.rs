@@ -152,6 +152,11 @@ pub struct History {
     /// Files from before lending have none.
     #[serde(default)]
     pub outcomes: BTreeMap<String, Vec<Outcome>>,
+    /// Each lent Mac's last extra times, in seconds, by its name: how much
+    /// longer than this Mac's own simulators a share of it took beyond its
+    /// flows. Files from before the extra time have none.
+    #[serde(default)]
+    pub extra: BTreeMap<String, Vec<f64>>,
 }
 
 /// Where a flow ran, `here` or the lent Mac's name, whether it passed, and
@@ -169,6 +174,14 @@ pub struct Outcome {
 /// A lent Mac needs passed times on this many flows, both on it and here,
 /// before its speed factor moves off 1.0.
 const FACTOR_FLOWS: usize = 5;
+
+/// A lent Mac needs this many extra times before its own counts.
+const EXTRA_SHARES: usize = 3;
+
+/// The most extra time a lent Mac's simulators start with, in seconds. A
+/// Mac the split gives no flows sends no share and learns nothing new, so
+/// a few bad shares must not leave it with none for good.
+const EXTRA_MAX: f64 = 180.0;
 
 /// Keeps the last five.
 fn keep_last<T>(list: &mut Vec<T>) {
@@ -208,11 +221,16 @@ impl History {
     }
 
     /// Adds where a flow ran, whether it passed and how long it took,
-    /// keeping the last five.
+    /// keeping the last five of each Mac, so one Mac's runs never push
+    /// out the other's.
     pub fn record_outcome(&mut self, file: &str, host: &str, passed: bool, seconds: Option<f64>) {
         let outcomes = self.outcomes.entry(file.to_string()).or_default();
         outcomes.push(Outcome { host: host.to_string(), passed, seconds });
-        keep_last(outcomes);
+        while outcomes.iter().filter(|outcome| outcome.host == host).count() > KEPT {
+            if let Some(oldest) = outcomes.iter().position(|outcome| outcome.host == host) {
+                outcomes.remove(oldest);
+            }
+        }
     }
 
     /// A flow's passed times on one Mac. A failure can be quick, so it
@@ -239,14 +257,37 @@ impl History {
         median(&ratios).clamp(0.5, 3.0)
     }
 
+    /// Adds a lent Mac's extra time from one share, keeping the last five.
+    pub fn record_extra(&mut self, host: &str, seconds: f64) {
+        let times = self.extra.entry(host.to_string()).or_default();
+        times.push(seconds);
+        keep_last(times);
+    }
+
+    /// How much later a lent Mac's simulators start than this Mac's, in
+    /// seconds: the median of its kept extra times, between 0 and 180 s.
+    /// 0 until three shares have one.
+    pub fn extra(&self, host: &str) -> f64 {
+        match self.extra.get(host) {
+            Some(times) if times.len() >= EXTRA_SHARES => median(times).clamp(0.0, EXTRA_MAX),
+            _ => 0.0,
+        }
+    }
+
     /// A flow's expected time on this Mac: the median of its passed times
-    /// here, or its expected time over every Mac when it has none.
+    /// here. With none, its median passed time on the lent Mac that ran it
+    /// last, divided by that Mac's factor. With none anywhere, its expected
+    /// time over every Mac.
     pub fn expected_here(&self, file: &str) -> f64 {
         let here = self.passed_times(file, HERE);
-        if here.is_empty() {
-            self.expected(file)
-        } else {
-            median(&here)
+        if !here.is_empty() {
+            return median(&here);
+        }
+        let lent = self.outcomes.get(file).into_iter().flatten().rev().filter(|outcome| outcome.host != HERE).map(|outcome| outcome.host.as_str()).find(|host| !self.passed_times(file, host).is_empty());
+        match lent {
+            // The factor is at least 0.5, so this never divides by 0.
+            Some(host) => median(&self.passed_times(file, host)) / self.factor(host),
+            None => self.expected(file),
         }
     }
 
@@ -265,24 +306,45 @@ impl History {
     }
 }
 
+/// The longest of these reports' summed case seconds. None when there are
+/// no reports, one is missing, or a case has no time.
+fn longest_sum(reports: &[Option<&str>]) -> Option<f64> {
+    let mut longest: Option<f64> = None;
+    for report in reports {
+        let sum = cases((*report)?).iter().map(|case| case.seconds).sum::<Option<f64>>()?;
+        longest = Some(longest.map_or(sum, |longest| longest.max(sum)));
+    }
+    longest
+}
+
+/// A run's extra time for a lent Mac: its share's overhead, the share's
+/// total less its longest simulator's case seconds, less this Mac's own
+/// overhead, worked out the same way from its own simulators. None when a
+/// report or a case's time is missing on either side.
+pub fn run_extra(share_took: f64, lent_reports: &[Option<&str>], here_took: f64, here_reports: &[Option<&str>]) -> Option<f64> {
+    Some((share_took - longest_sum(lent_reports)?) - (here_took - longest_sum(here_reports)?))
+}
+
 /// Splits flows over `shards` simulators of equal speed: longest expected
 /// time first, each to the simulator with the least time planned so far,
 /// ties to the lowest. Flows of equal time go in path order. Some lists may
 /// come back empty.
 pub fn split(flows: &[(String, f64)], shards: usize) -> Vec<Vec<String>> {
-    split_weighted(flows, &vec![1.0; shards.max(1)])
+    split_weighted(flows, &vec![1.0; shards.max(1)], &[])
 }
 
 /// Splits flows over simulators of these speeds, where a speed is how many
-/// times as long that simulator takes as this Mac's: longest flow first,
-/// each to the simulator that would finish it soonest, ties to the lowest.
-pub fn split_weighted(flows: &[(String, f64)], speeds: &[f64]) -> Vec<Vec<String>> {
+/// times as long that simulator takes as this Mac's, and these starts, where
+/// a start is time already planned on that simulator before any flow, 0
+/// when not given: longest flow first, each to the simulator that would
+/// finish it soonest, ties to the lowest.
+pub fn split_weighted(flows: &[(String, f64)], speeds: &[f64], starts: &[f64]) -> Vec<Vec<String>> {
     let shards = speeds.len().max(1);
     let speed = |i: usize| speeds.get(i).copied().unwrap_or(1.0);
     let mut order: Vec<&(String, f64)> = flows.iter().collect();
     order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
     let mut lists = vec![Vec::new(); shards];
-    let mut planned = vec![0.0f64; shards];
+    let mut planned: Vec<f64> = (0..shards).map(|i| starts.get(i).copied().unwrap_or(0.0)).collect();
     for (file, seconds) in order {
         let finish = |i: usize| planned[i] + seconds * speed(i);
         let soonest = (0..shards).min_by(|&a, &b| finish(a).partial_cmp(&finish(b)).unwrap_or(Ordering::Equal)).unwrap_or(0);
@@ -406,9 +468,19 @@ struct Lent {
     slots: u32,
     /// This Mac's probe, whose versions the share must match.
     ours: Probe,
-    _lock: lock::Held,
+    /// None once it is let go.
+    _lock: Option<lock::Held>,
     /// Says which run is using the Mac, for as long as this run holds it.
     _use: Option<remote::InUseMark>,
+}
+
+impl Lent {
+    /// Lets the Mac go before the run ends, so another run may borrow it:
+    /// its in-use mark first, then its lock.
+    fn let_go(&mut self) {
+        self._use = None;
+        self._lock = None;
+    }
 }
 
 /// The Macs in this machine's config that can take a share of this run,
@@ -464,7 +536,7 @@ fn lend(home: &Path, opts: &RunFlows, label: &str) -> Result<Vec<Lent>> {
                 if let Err(e) = &mark {
                     eprintln!("{} use was not noted: {e:#}", host.host);
                 }
-                lent.push(Lent { host, slots, ours: ours.clone(), _lock: lock, _use: mark.ok() });
+                lent.push(Lent { host, slots, ours: ours.clone(), _lock: Some(lock), _use: mark.ok() });
             }
             Err(why) => note(opts, &format!("{label}: {} not lent: {why}", host.host))?,
         }
@@ -621,12 +693,15 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let timed: Vec<(String, f64)> = flows.iter().map(|flow| (flow.clone(), history.expected_here(flow))).collect();
     let label = opts.step.as_deref().unwrap_or("flows");
     // With no more flows than devices here, every flow goes to one of them.
-    let lent = if flows.len() > opts.devices.len() { lend(&home, opts, label)? } else { Vec::new() };
+    let mut lent = if flows.len() > opts.devices.len() { lend(&home, opts, label)? } else { Vec::new() };
 
     // This Mac's devices come first, so ties go to them, then each lent Mac's slots.
     let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
     // Each lent Mac's simulators take its learned factor times as long as this Mac's.
     let factors: Vec<f64> = lent.iter().map(|lent| history.factor(&lent.host.host)).collect();
+    // And they start later by its learned extra time: booting, installing,
+    // sending the results back and cleaning up, which this Mac's don't do.
+    let extras: Vec<f64> = lent.iter().map(|lent| history.extra(&lent.host.host)).collect();
     let speeds: Vec<f64> = places
         .iter()
         .map(|place| match place {
@@ -634,10 +709,18 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             Place::Lent(h, _) => factors[*h],
         })
         .collect();
-    let lists = split_weighted(&timed, &speeds);
+    let starts: Vec<f64> = places
+        .iter()
+        .map(|place| match place {
+            Place::Here => 0.0,
+            Place::Lent(h, _) => extras[*h],
+        })
+        .collect();
+    let lists = split_weighted(&timed, &speeds, &starts);
     let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
     let planned_for = |flows: &[String], speed: f64| flows.iter().map(|flow| history.expected_here(flow)).sum::<f64>() * speed;
-    let longest = lists.iter().zip(&speeds).map(|(list, &speed)| planned_for(list, speed)).fold(0.0, f64::max);
+    // Only the simulators given flows: one left empty would count its start.
+    let longest = used.iter().map(|&i| starts[i] + planned_for(&lists[i], speeds[i])).fold(0.0, f64::max);
     let lent_by: Vec<String> = lent
         .iter()
         .enumerate()
@@ -645,7 +728,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             let given = used.iter().filter(|&&i| matches!(places[i], Place::Lent(of, _) if of == h)).count();
             // A factor that rounds to 1.0 isn't worth naming.
             let at = Some(format!("{:.1}", factors[h])).filter(|f| f != "1.0").map(|f| format!(" at {f} times the time")).unwrap_or_default();
-            (given > 0).then(|| format!("{given} lent by {}{at}", lent.host.host))
+            // Nor is an extra time that rounds to 0 s.
+            let plus = Some(extras[h].round()).filter(|&extra| extra >= 1.0).map(|extra| format!(", plus {extra} s")).unwrap_or_default();
+            (given > 0).then(|| format!("{given} lent by {}{at}{plus}", lent.host.host))
         })
         .collect();
     let here = used.iter().filter(|&&i| matches!(places[i], Place::Here)).count();
@@ -654,6 +739,13 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     if let (Some(repo), Some(issue), Some(step)) = (&opts.repo, opts.issue, &opts.step) {
         let detail = std::iter::once(format!("running every flow on {}", plural(used.len(), "simulator"))).chain(lent_by.iter().cloned()).collect::<Vec<_>>().join(", ");
         state::Store::open(&home)?.set_stage(repo, issue, step, "running", Some(&detail))?;
+    }
+    // A lent Mac the split gave no flows is let go now, not when this run
+    // ends, so another run may borrow it while this one runs here.
+    for (h, idle) in lent.iter_mut().enumerate() {
+        if !used.iter().any(|&i| matches!(places[i], Place::Lent(of, _) if of == h)) {
+            idle.let_go();
+        }
     }
 
     // An earlier run's shard reports must not be read as this run's.
@@ -676,7 +768,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             if slots.is_empty() {
                 return None;
             }
-            let planned = slots.iter().map(|slot| planned_for(&slot.flows, factors[h])).fold(0.0, f64::max);
+            let planned = extras[h] + slots.iter().map(|slot| planned_for(&slot.flows, factors[h])).fold(0.0, f64::max);
             let flows: Vec<String> = slots.iter().flat_map(|slot| slot.flows.iter().cloned()).collect();
             let versions = &lent.ours;
             let manifest = Manifest { protocol: remote::PROTOCOL, xcode: versions.xcode.clone(), runtime: versions.runtime.clone(), maestro: versions.maestro.clone(), app: opts.app.display().to_string(), slots };
@@ -685,7 +777,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
         .collect();
 
     // The shares start first, then this Mac's Maestros.
-    let (mut shards, sent) = thread::scope(|scope| {
+    let (mut shards, sent, here_took) = thread::scope(|scope| {
         let sending: Vec<_> = shares
             .iter()
             .map(|share| {
@@ -696,10 +788,14 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
                 })
             })
             .collect();
+        let started = Instant::now();
         let here = run_here(opts, &lists[..opts.devices.len()], &shard_dir, false);
+        let here_took = started.elapsed();
         let sent: Vec<_> = sending.into_iter().map(|share| share.join().unwrap_or_else(|_| (Err("its thread panicked".to_string()), ShareClock::default(), Duration::ZERO))).collect();
-        here.map(|here| (here, sent))
+        here.map(|here| (here, sent, here_took))
     })?;
+    // This Mac's own reports, before any lent Mac's join them, for the extra time.
+    let here_reports: Vec<Option<String>> = shards.iter().map(|shard| shard.report.clone()).collect();
 
     // What a lent Mac lost runs here once this Mac's own Maestros are done:
     // a whole share, a simulator that left no report, each flow a report
@@ -709,7 +805,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     for (share, (result, clock, took)) in shares.iter().zip(sent) {
         let host = &share.lent.host.host;
         // Where the share's time went, kept in the engine's log.
-        note(opts, &remote::timing_line(label, host, took.as_secs_f64(), &clock, result.as_ref().ok()))?;
+        note(opts, &remote::timing_line(label, host, took.as_secs_f64(), &clock, result.as_ref().ok(), Some(here_took.as_secs_f64())))?;
         let status = match result {
             Ok(status) => status,
             Err(why) => {
@@ -719,6 +815,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             }
         };
         let mut failed_for_real = false;
+        // The share came back whole when nothing of it runs here again.
+        let rerun_before = rerun.len();
+        let mut lent_reports: Vec<String> = Vec::new();
         for slot in &share.manifest.slots {
             let n = slot.slot;
             let from = share.results.join(format!("slot-{n}"));
@@ -750,10 +849,18 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
                 rerun.extend(left_out);
             }
             let exit = status.slots.iter().find(|done| done.slot == n).map_or("unknown".to_string(), |done| done.exit.clone());
+            lent_reports.push(report.clone());
             shards.push(Shard { name: format!("{host}'s simulator {n}"), host: host.clone(), flows: slot.flows.clone(), report: Some(report), exit });
         }
         if let Some(line) = busy_note(label, host, &status, failed_for_real) {
             note(opts, &line)?;
+        }
+        if rerun.len() == rerun_before {
+            let theirs: Vec<Option<&str>> = lent_reports.iter().map(|report| Some(report.as_str())).collect();
+            let ours: Vec<Option<&str>> = here_reports.iter().map(Option::as_deref).collect();
+            if let Some(extra) = run_extra(took.as_secs_f64(), &theirs, here_took.as_secs_f64(), &ours) {
+                history.record_extra(host, extra);
+            }
         }
     }
     // The lent Macs are done with: let them go before the rerun, so the
@@ -916,7 +1023,8 @@ mod tests {
             history.record_outcome(".maestro/a.yaml", host, passed, None);
         }
         let kept: Vec<(&str, bool)> = history.outcomes[".maestro/a.yaml"].iter().map(|o| (o.host.as_str(), o.passed)).collect();
-        assert_eq!(kept, [("m", false), ("here", true), ("m", true), ("here", false), ("m", true)]);
+        // Three on each Mac, so each keeps all of its own.
+        assert_eq!(kept, [("here", true), ("m", false), ("here", true), ("m", true), ("here", false), ("m", true)]);
         history.save(&home, "o/r").unwrap();
         assert_eq!(History::load(&home, "o/r").outcomes, history.outcomes);
     }
@@ -994,9 +1102,95 @@ mod tests {
     }
 
     #[test]
+    fn each_mac_keeps_its_own_last_five() {
+        let mut history = History::default();
+        for i in 1..=5 {
+            history.record_outcome("a", "here", true, Some(i as f64));
+        }
+        history.record_outcome("a", "m", true, Some(9.0));
+        assert_eq!(history.outcomes["a"].len(), 6);
+        history.record_outcome("a", "here", true, Some(6.0));
+        let here: Vec<f64> = history.outcomes["a"].iter().filter(|o| o.host == "here").filter_map(|o| o.seconds).collect();
+        assert_eq!(here, [2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(history.outcomes["a"].iter().filter(|o| o.host == "m").count(), 1);
+    }
+
+    #[test]
+    fn an_older_mixed_history_trims_per_mac() {
+        let history_json = r#"{"flows":{"a":[1.0]},"outcomes":{"a":[{"host":"m","passed":true,"seconds":2.0},{"host":"here","passed":true,"seconds":1.0},{"host":"m","passed":true,"seconds":2.0},{"host":"here","passed":true,"seconds":1.0},{"host":"here","passed":true,"seconds":1.0}]}}"#;
+        let mut history: History = serde_json::from_str(history_json).unwrap();
+        history.record_outcome("a", "here", true, Some(1.0));
+        assert_eq!(history.outcomes["a"].len(), 6);
+    }
+
+    #[test]
+    fn a_flow_known_only_on_a_lent_mac_is_planned_at_its_time_over_the_factor() {
+        let mut history = History::default();
+        both(&mut history, 1..=5, 10.0, 11.0);
+        history.record_outcome("solo", "m", true, Some(22.0));
+        assert!((history.expected_here("solo") - 20.0).abs() < 1e-9, "{}", history.expected_here("solo"));
+        // With no passed time anywhere, it is the expected time over every Mac, as before.
+        history.record("never", 40.0);
+        history.record_outcome("never", "m", false, Some(1.0));
+        assert_eq!(history.expected_here("never"), 40.0);
+    }
+
+    /// A JUnit report whose cases took these seconds.
+    fn report_of(times: &[f64]) -> String {
+        let cases: String = times.iter().enumerate().map(|(i, t)| format!(r#"<testcase id="f{i}" name="f{i}" file=".maestro/f{i}.yaml" time="{t}" status="SUCCESS"/>"#)).collect();
+        format!("<testsuites><testsuite>{cases}</testsuite></testsuites>")
+    }
+
+    #[test]
+    fn a_macs_extra_time_needs_three_shares_and_stays_between_0_and_180() {
+        let mut history = History::default();
+        assert_eq!(history.extra("m"), 0.0);
+        history.record_extra("m", 70.0);
+        history.record_extra("m", 90.0);
+        assert_eq!(history.extra("m"), 0.0);
+        history.record_extra("m", 200.0);
+        assert_eq!(history.extra("m"), 90.0);
+        for seconds in [80.0, 60.0, 75.0] {
+            history.record_extra("m", seconds);
+        }
+        // The last five are 90, 200, 80, 60 and 75.
+        assert_eq!(history.extra["m"], vec![90.0, 200.0, 80.0, 60.0, 75.0]);
+        assert_eq!(history.extra("m"), 80.0);
+        let mut slow = History::default();
+        let mut quick = History::default();
+        for _ in 0..3 {
+            slow.record_extra("m", 400.0);
+            quick.record_extra("m", -20.0);
+        }
+        assert_eq!(slow.extra("m"), 180.0);
+        assert_eq!(quick.extra("m"), 0.0);
+        assert_eq!(quick.extra["m"], vec![-20.0, -20.0, -20.0]);
+    }
+
+    #[test]
+    fn a_runs_extra_time_is_the_shares_overhead_less_the_studios() {
+        let (l1, l2, h1, h2) = (report_of(&[200.0, 240.0]), report_of(&[430.0]), report_of(&[450.0]), report_of(&[300.0, 145.0]));
+        let extra = run_extra(520.0, &[Some(l1.as_str()), Some(l2.as_str())], 465.0, &[Some(h1.as_str()), Some(h2.as_str())]);
+        // (520 − 440) − (465 − 450)
+        assert_eq!(extra, Some(65.0));
+    }
+
+    #[test]
+    fn a_run_with_a_missing_report_or_time_has_no_extra_time() {
+        let whole = report_of(&[100.0]);
+        let untimed = r#"<testsuites><testsuite><testcase id="a" name="a" file=".maestro/a.yaml" status="SUCCESS"/></testsuite></testsuites>"#;
+        assert_eq!(run_extra(200.0, &[None], 150.0, &[Some(whole.as_str())]), None);
+        assert_eq!(run_extra(200.0, &[Some(whole.as_str())], 150.0, &[None]), None);
+        assert_eq!(run_extra(200.0, &[Some(untimed)], 150.0, &[Some(whole.as_str())]), None);
+        assert_eq!(run_extra(200.0, &[], 150.0, &[Some(whole.as_str())]), None);
+        assert_eq!(run_extra(200.0, &[Some(whole.as_str())], 150.0, &[]), None);
+    }
+
+    #[test]
     fn an_older_history_still_loads() {
         let history: History = serde_json::from_str(r#"{"flows":{"a":[10.0]},"outcomes":{"a":[{"host":"m","passed":true}]}}"#).unwrap();
         assert_eq!(history.factor("m"), 1.0);
+        assert_eq!(history.extra("m"), 0.0);
         assert_eq!(history.expected_here("a"), 10.0);
     }
 
@@ -1004,8 +1198,16 @@ mod tests {
     fn the_split_weights_each_simulator_by_its_speed() {
         let flows: Vec<(String, f64)> = [("a", 60.0), ("b", 50.0), ("c", 40.0), ("d", 30.0), ("e", 20.0)].iter().map(|(f, s)| (f.to_string(), *s)).collect();
         let names = |shards: Vec<Vec<String>>| shards.into_iter().map(|s| s.join(",")).collect::<Vec<_>>();
-        assert_eq!(names(split_weighted(&flows, &[1.0, 1.5])), vec!["a,c,e", "b,d"]);
-        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0])), vec!["a,d,e", "b,c"]);
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.5], &[])), vec!["a,c,e", "b,d"]);
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[])), vec!["a,d,e", "b,c"]);
+    }
+
+    #[test]
+    fn a_simulator_that_starts_later_gets_fewer_flows() {
+        let flows: Vec<(String, f64)> = [("a", 60.0), ("b", 50.0), ("c", 40.0), ("d", 30.0), ("e", 20.0)].iter().map(|(f, s)| (f.to_string(), *s)).collect();
+        let names = |shards: Vec<Vec<String>>| shards.into_iter().map(|s| s.join(",")).collect::<Vec<_>>();
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[0.0, 100.0])), vec!["a,b,d,e", "c"]);
+        assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[0.0, 0.0])), vec!["a,d,e", "b,c"]);
     }
 
     #[test]
