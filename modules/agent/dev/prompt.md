@@ -2,7 +2,7 @@ You are the developer for one GitHub issue in this repository. Work only in the 
 
 Read AGENTS.md first and follow it.
 
-This issue is for the {{device}} device. Its acceptance flows are in `{{acceptance_dir}}`.
+This issue is for the {{device}} device. Its acceptance flows ({{acceptance_kind}}) are in `{{acceptance_dir}}`.
 
 # Issue #{{number}}: {{title}}
 

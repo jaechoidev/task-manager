@@ -738,11 +738,16 @@ impl Trial {
 
     /// Puts these labels on issue 7, and keeps the rest of it.
     fn with_labels(self, labels: &[&str]) -> Trial {
+        self.set_labels(labels);
+        self
+    }
+
+    /// Changes issue 7's labels to these, as a person would on GitHub.
+    fn set_labels(&self, labels: &[&str]) {
         let file = self.dir.join("stub/issue.json");
         let mut issue: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         issue["labels"] = serde_json::json!(labels);
         fs::write(&file, issue.to_string()).unwrap();
-        self
     }
 
     /// Replaces the single issue with several. Each entry is
@@ -1276,6 +1281,13 @@ fn a_scoped_round_runs_only_the_issues_flows() {
     assert_eq!(trial.stub("claude.roles"), "acceptance\nreview");
     let review = trial.stub("claude.prompt.2");
     assert!(review.contains("the whole suite runs once after this review"), "{review}");
+    // A project without devices names ios to every agent, and the review
+    // keeps the acceptance writer's note.
+    let sentence = "This issue is for the ios device. Its acceptance flows (maestro) are in `.maestro/`.";
+    for prompt in [&trial.stub("claude.prompt.1"), &dev, &review] {
+        assert!(prompt.contains(sentence), "{prompt}");
+    }
+    assert!(review.contains("Written before development by claude"), "{review}");
 }
 
 #[test]
@@ -1335,11 +1347,13 @@ fn an_ipad_issue_runs_the_ipad_profile() {
     assert_eq!(trial.stub("verify.device").lines().count(), 2, "{text}");
     assert!(trial.stub("verify.device").lines().all(|line| line == "ipad maestro ios,ipad ipad .maestro/ipad"), "{}", trial.stub("verify.device"));
     assert!(text.contains("device: ipad (maestro, iPad simulators)"), "{text}");
-    // The developer and the reviewer are told the device and its folder.
+    // The developer and the reviewer are told the device, its kind and its folder.
+    let sentence = "This issue is for the ipad device. Its acceptance flows (maestro) are in `.maestro/ipad/`.";
     let developer = trial.stub("codex.prompt.1");
-    assert!(developer.contains("This issue is for the ipad device. Its acceptance flows are in `.maestro/ipad/`."), "{developer}");
+    assert!(developer.contains(sentence), "{developer}");
     assert!(developer.contains("runs every flow in `.maestro/ipad/` each round."), "{developer}");
     let reviewer = trial.stub("claude.prompt.1");
+    assert!(reviewer.contains(sentence), "{reviewer}");
     assert!(reviewer.contains("runs flows in `.maestro/ipad/`"), "{reviewer}");
     assert!(reviewer.contains("This round ran every flow in `.maestro/ipad/`."), "{reviewer}");
     // The pull request names the device, before the scope gate.
@@ -1991,6 +2005,55 @@ fn an_interrupted_run_picks_up_at_the_step_it_was_on() {
 }
 
 #[test]
+fn an_interrupted_run_whose_labels_now_pick_another_device_is_not_resumed() {
+    // Started for the iPad and cut off at verify. Then the label comes off,
+    // so the labels pick the first device, ios.
+    let trial = ipad_trial("resume-device");
+    let mark = trial.dir.join("stub/crash");
+    let cut = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("FACTORY_TEST_CRASH_AT", "verify"), ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap())];
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    trial.set_labels(&[]);
+
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("FAILED before any step: issue #7 was started on device ipad and its labels now pick ios. Restart it with factory retry, or put the label back"),
+        "{text}"
+    );
+    assert!(!text.contains("resuming run"), "{text}");
+    // Nothing ran again, and the issue waits for a person.
+    assert_eq!(trial.stub("codex.count"), "1");
+    assert_eq!(trial.stub("verify.device"), "", "{text}");
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]));
+
+    // With the label back, the run picks up where it was.
+    trial.set_labels(&["device:ipad"]);
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'verify'"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1");
+    assert!(trial.stub("verify.device").lines().all(|line| line == "ipad maestro ios,ipad ipad .maestro/ipad"), "{}", trial.stub("verify.device"));
+}
+
+#[test]
+fn an_interrupted_run_from_before_devices_is_resumed() {
+    // A row an older engine wrote has no device.
+    let trial = Trial::new("resume-no-device", 3);
+    let mark = trial.dir.join("stub/crash");
+    let cut = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("FACTORY_TEST_CRASH_AT", "verify"), ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap())];
+    assert_eq!(trial.factory(&["--no-pr"], &cut).0.status.code(), Some(86));
+    let db = rusqlite::Connection::open(trial.dir.join("home/state.db")).unwrap();
+    assert_eq!(db.execute("UPDATE issues SET device = NULL WHERE number = 7", []).unwrap(), 1);
+    drop(db);
+
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'verify'"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1");
+}
+
+#[test]
 fn a_run_cut_off_while_waiting_on_github_does_not_open_a_second_pull_request() {
     let trial = Trial::build("resume-gh", &github_workflow(2), ISSUE_BODY);
     let mark = trial.dir.join("stub/crash");
@@ -2280,6 +2343,14 @@ fn a_split_of_an_ipad_issue_keeps_its_device_label() {
     // device label on every split issue.
     let devices = "devices:\n  ios:  { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n";
     let trial = Trial::build("j-split-ipad", &format!("{}{devices}", judged_workflow(0, 2)), ISSUE_BODY).with_labels(&["device:ipad"]);
+    // main also holds a plan merged before the project listed the iPad. Its
+    // issue has no device label, which doesn't stop the split.
+    let repo = trial.dir.join("repo");
+    fs::create_dir_all(repo.join("plans")).unwrap();
+    fs::write(repo.join("plans/old-v1.yaml"), "plan: old-v1\ntitle: Old\nissues:\n  - {key: list, title: List, scope: [Sources/List/], accept: [x]}\n").unwrap();
+    trial.git(&repo, &["add", "-A"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "plan: old"]);
+    trial.git(&repo, &["push", "--quiet", "origin", "HEAD:main"]);
     let env = [("STUB_DEV", "never"), ("STUB_REVIEW", "approve"), ("STUB_JUDGE", "split")];
     let (output, text) = trial.factory(&["--no-pr"], &env);
     assert_eq!(output.status.code(), Some(1), "the issue waits for a person: {text}");

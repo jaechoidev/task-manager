@@ -19,18 +19,25 @@ pub struct Options {
     /// The devices `factory.yaml` lists, in its order. Empty when there is no
     /// `factory.yaml`, which checks plans as for the one implicit `ios` device.
     pub devices: Vec<DeviceInfo>,
+    /// The plans this check treats as changed, by their path as loaded. None
+    /// counts every plan. With two or more devices, an issue with no device
+    /// label is an error in a changed plan and a warning in the others: a
+    /// plan merged before its project listed a second device runs on the
+    /// first one.
+    pub changed: Option<BTreeSet<String>>,
 }
 
 impl Options {
     /// Options with the devices of the `factory.yaml` at `factory_file`. A
     /// missing file lists none. One that can't be read or parsed is an error.
+    /// Every plan counts as changed.
     pub fn read(flows_dir: PathBuf, factory_file: &Path) -> Result<Options> {
         let devices = match std::fs::read_to_string(factory_file) {
             Ok(text) => device_list(&text).with_context(|| format!("reading the devices in {}", factory_file.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", factory_file.display())),
         };
-        Ok(Options { flows_dir, devices })
+        Ok(Options { flows_dir, devices, changed: None })
     }
 }
 
@@ -182,6 +189,8 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
         let path = loaded.path.display().to_string();
         let id = file.plan.clone().unwrap_or_default().trim().to_string();
         let label = if id.is_empty() { path.clone() } else { id.clone() };
+        let changed = opts.changed.as_ref().is_none_or(|set| set.contains(&path));
+        let mut warnings = Vec::new();
         let mut errors = Vec::new();
         let mut err = |subject: &str, message: String| {
             errors.push(Diag { subject: subject.to_string(), message });
@@ -281,8 +290,15 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             if sizes > 1 {
                 err(&subject, "more than one size label".into());
             }
+            let unlabelled = !issue.labels.iter().any(|label| label.starts_with(DEVICE_LABEL));
             let device = match device_of(&issue.labels, devices) {
                 Ok(index) => Some(index),
+                // The engine runs it on the first device, as it always has.
+                Err(_) if unlabelled && !changed => {
+                    let message = format!("has no device label, so it runs on the first device, {}", devices[0].name);
+                    warnings.push(Diag { subject: subject.clone(), message });
+                    Some(0)
+                }
                 Err(message) => {
                     err(&subject, message);
                     None
@@ -321,7 +337,7 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             title: file.title.clone().unwrap_or_default().trim().to_string(),
             issue_count: file.issues.len(),
             errors,
-            warnings: Vec::new(),
+            warnings,
             batches: Vec::new(),
             nodes: Vec::new(),
         });
@@ -636,7 +652,7 @@ mod tests {
     }
 
     fn check(files: &[(&str, &str)]) -> Report {
-        validate(&set(files), &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new() })
+        validate(&set(files), &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None })
     }
 
     fn messages(report: &Report) -> Vec<String> {
@@ -812,7 +828,7 @@ issues:
 "#;
         let mut plans = set(&[("label-v1", text)]);
         plans.plans[0].path = PathBuf::from("plans/other.yaml");
-        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new() });
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None });
         let found = messages(&report);
         assert!(found.iter().any(|m| m.contains("file must be named label-v1.yaml")), "{found:?}");
         assert!(found.iter().any(|m| m.contains("more than one size label")), "{found:?}");
@@ -850,7 +866,7 @@ issues:
   - {key: b, title: B, scope: [b/], accept: [x], from: [12]}
 "#;
         let plans = set(&[("collect-v1", text)]);
-        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new() });
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None });
         assert!(report.ok, "{:?} {:?}", report.file_errors, messages(&report));
         let file = &plans.plans[0].file;
         assert_eq!(file.milestone.as_deref(), Some("v0.3.0"));
@@ -892,7 +908,7 @@ issues:
     #[test]
     fn a_plan_without_the_new_fields_still_validates() {
         let plans = set(&[("water-v1", WATER)]);
-        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new() });
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None });
         assert!(report.ok, "{:?} {:?}", report.file_errors, messages(&report));
         let file = &plans.plans[0].file;
         assert_eq!(file.milestone, None);
@@ -909,7 +925,7 @@ issues:
         let devices = device_list("devices:\n  ios: { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n").unwrap();
         let folders: Vec<&str> = devices.iter().map(|d| d.folder.as_str()).collect();
         assert_eq!(folders, [".maestro", ".maestro/ipad"]);
-        (root.clone(), Options { flows_dir: root.join(".maestro"), devices })
+        (root.clone(), Options { flows_dir: root.join(".maestro"), devices, changed: None })
     }
 
     #[test]
@@ -934,6 +950,56 @@ issues:
         );
     }
 
+    fn warnings(report: &Report) -> Vec<String> {
+        report.plans.iter().flat_map(|p| p.warnings.iter().map(|d| format!("{}: {}", d.subject, d.message))).collect()
+    }
+
+    #[test]
+    fn a_missing_device_label_is_only_a_warning_in_an_unchanged_plan() {
+        // old-v1 was merged before the project listed the iPad. new-v1 is
+        // the plan this check treats as changed.
+        let old = r#"
+plan: old-v1
+title: Old
+issues:
+  - {key: list, title: A, scope: [a/], accept: [x], flows: [a.yaml]}
+  - {key: both, title: B, scope: [b/], accept: [x], labels: ["device:ios", "device:ipad"]}
+  - {key: watch, title: C, scope: [c/], accept: [x], labels: ["device:watchos"]}
+"#;
+        let new = r#"
+plan: new-v1
+title: New
+issues:
+  - {key: none, title: A, scope: [d/], accept: [x]}
+"#;
+        let (root, mut opts) = two_devices("unchanged");
+        std::fs::write(root.join(".maestro/a.yaml"), "appId: x\n").unwrap();
+        opts.changed = Some(BTreeSet::from(["plans/new-v1.yaml".to_string()]));
+        let report = validate(&set(&[("old-v1", old), ("new-v1", new)]), &opts);
+        // Two labels, or an unlisted device, stay errors in any plan.
+        assert_eq!(
+            messages(&report),
+            vec![
+                "old-v1/both: has two device labels (device:ios and device:ipad), but an issue runs on one device",
+                "old-v1/watch: device:watchos isn't in factory.yaml's devices (ios, ipad)",
+                "new-v1/none: needs one device label (device:ios or device:ipad)",
+            ]
+        );
+        // The unlabelled issue runs on the first device, so its flow is
+        // looked for in .maestro, where it is.
+        assert_eq!(warnings(&report), vec!["old-v1/list: has no device label, so it runs on the first device, ios"]);
+
+        // With only the unlabelled plan, nothing fails.
+        let list_only = "plan: old-v1\ntitle: Old\nissues:\n  - {key: list, title: A, scope: [a/], accept: [x], flows: [a.yaml]}\n";
+        let report = validate(&set(&[("old-v1", list_only), ("new-v1", &new.replace("issues:\n  - {key: none,", "issues:\n  - {labels: [\"device:ipad\"], key: none,"))]), &opts);
+        assert!(report.ok, "{:?}", messages(&report));
+
+        // Without a changed set, every plan counts as changed, as before.
+        opts.changed = None;
+        let found = messages(&validate(&set(&[("old-v1", list_only)]), &opts));
+        assert_eq!(found, vec!["old-v1/list: needs one device label (device:ios or device:ipad)"]);
+    }
+
     #[test]
     fn one_device_makes_the_label_optional() {
         let text = r#"
@@ -947,7 +1013,7 @@ issues:
         let only_ios = device_list("devices:\n  ios: { acceptance: maestro, simulator: iphone }\n").unwrap();
         // With no devices at all, the project is the one implicit ios device.
         for devices in [only_ios, Vec::new()] {
-            let opts = Options { flows_dir: PathBuf::from("/nonexistent"), devices };
+            let opts = Options { flows_dir: PathBuf::from("/nonexistent"), devices, changed: None };
             assert_eq!(
                 messages(&validate(&set(&[("one-v1", text)]), &opts)),
                 vec!["one-v1/pad: device:ipad isn't in factory.yaml's devices (ios)"]

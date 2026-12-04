@@ -441,7 +441,7 @@ enum PlanCommand {
         /// Plan files, or directories holding them
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Show detail only for plans changed since this commit. Every plan is still checked
+        /// Show detail only for plans changed since this commit. Every plan is still checked, but a missing device label fails only these. An empty SHA counts no plan as changed
         #[arg(long, value_name = "SHA")]
         changed_since: Option<String>,
         #[arg(long, value_enum, default_value_t = Format::Text)]
@@ -464,7 +464,7 @@ enum PlanCommand {
         /// owner/name. Defaults to GITHUB_REPOSITORY, then the current checkout
         #[arg(long)]
         repo: Option<String>,
-        /// Only create issues for plans changed since this commit
+        /// Only create issues for plans changed since this commit, and fail on a missing device label only in these. An empty SHA goes over every plan and counts none as changed
         #[arg(long, value_name = "SHA")]
         changed_since: Option<String>,
         /// Show what would be created without writing anything
@@ -530,10 +530,17 @@ fn git(args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Whether a `--changed-since` value names no commit to compare against:
+/// empty, as plan-create's manual run passes, or all zeros, as a push that
+/// makes a branch does.
+fn names_no_commit(sha: &str) -> bool {
+    sha.is_empty() || sha.chars().all(|c| c == '0')
+}
+
 /// Plan paths changed since `sha`, or `None` when that can't be worked out.
 /// `None` means "treat every plan as changed", which is always safe.
 fn changed_plans(sha: &str, set: &PlanSet) -> Option<BTreeSet<String>> {
-    if sha.is_empty() || sha.chars().all(|c| c == '0') {
+    if names_no_commit(sha) {
         return None;
     }
     let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?);
@@ -556,12 +563,25 @@ fn changed_plans(sha: &str, set: &PlanSet) -> Option<BTreeSet<String>> {
     )
 }
 
+/// What plan checking reads, and which plans it treats as changed: those
+/// `only` holds, or every plan when it is None, as without `--changed-since`.
+/// A value that names no commit, as plan-create's manual run passes to go
+/// over every merged plan again, counts none as changed.
+fn plan_options(flows_dir: PathBuf, factory_file: &Path, changed_since: Option<&str>, only: &Option<BTreeSet<String>>) -> Result<plan::validate::Options> {
+    let mut opts = plan::validate::Options::read(flows_dir, factory_file)?;
+    opts.changed = match changed_since {
+        Some(sha) if names_no_commit(sha) => Some(BTreeSet::new()),
+        _ => only.clone(),
+    };
+    Ok(opts)
+}
+
 fn run() -> Result<bool> {
     match Cli::parse().command {
         Top::Plan { command: PlanCommand::Validate { paths, changed_since, format, flows_dir, factory_file, out } } => {
             let set = plan::model::load(&paths)?;
-            let report = plan::validate::validate(&set, &plan::validate::Options::read(flows_dir, &factory_file)?);
             let only = changed_since.as_deref().and_then(|sha| changed_plans(sha, &set));
+            let report = plan::validate::validate(&set, &plan_options(flows_dir, &factory_file, changed_since.as_deref(), &only)?);
             let rendered = match format {
                 Format::Text => plan::render::text(&report, only.as_ref()),
                 Format::Markdown => plan::render::markdown(&report, only.as_ref()),
@@ -582,13 +602,13 @@ fn run() -> Result<bool> {
 
         Top::Plan { command: PlanCommand::Create { paths, repo, changed_since, dry_run, flows_dir, factory_file, report } } => {
             let set = plan::model::load(&paths)?;
-            let checked = plan::validate::validate(&set, &plan::validate::Options::read(flows_dir, &factory_file)?);
+            let only = changed_since.as_deref().and_then(|sha| changed_plans(sha, &set));
+            let checked = plan::validate::validate(&set, &plan_options(flows_dir, &factory_file, changed_since.as_deref(), &only)?);
             if !checked.ok {
                 print!("{}", plan::render::text(&checked, None));
                 eprintln!("nothing was created: fix the {} error(s) above first", checked.error_count());
                 return Ok(false);
             }
-            let only = changed_since.as_deref().and_then(|sha| changed_plans(sha, &set));
             let selected: Vec<usize> = (0..set.plans.len())
                 .filter(|&i| only.as_ref().is_none_or(|o| o.contains(&set.plans[i].path.display().to_string())))
                 .collect();

@@ -304,7 +304,10 @@ pub fn runtime_for(devices: &serde_json::Value, kind: SimulatorKind) -> Result<S
     let versions: BTreeSet<Vec<u64>> = pool.iter().filter_map(|key| runtime_version(key)).collect();
     if versions.len() > 1 {
         let named: Vec<String> = versions.iter().map(|v| format!("iOS {}", v.iter().map(u64::to_string).collect::<Vec<_>>().join("."))).collect();
-        bail!("the iPhone pool, factory-sim-N, is on {}, so the iPads can't follow it. Delete the ones on one iOS with `xcrun simctl delete <UDID>`, then run `factory capacity --prepare` again", named.join(" and "));
+        bail!(
+            "the iPhone pool, factory-sim-N, is on {}, so the iPads can't follow it. Delete the ones on the older iOS, or all of them, with `xcrun simctl delete <UDID>`. `factory capacity --prepare` then makes them again, on the newest iOS",
+            named.join(" and ")
+        );
     }
     match pick_runtime(&pool) {
         Some(runtime) => Ok(runtime),
@@ -665,7 +668,12 @@ mod tests {
         // On two iOS versions, it's refused, naming both.
         let mixed = devices(&[(OLD, "factory-sim-1"), (NEW, "factory-sim-2")]);
         let error = runtime_for(&mixed, SimulatorKind::Ipad).unwrap_err().to_string();
-        assert!(error.contains("iOS 26.5 and iOS 27.2"), "{error}");
+        // New iPhones go on the newest iOS, so deleting those would only
+        // bring them back there.
+        assert_eq!(
+            error,
+            "the iPhone pool, factory-sim-N, is on iOS 26.5 and iOS 27.2, so the iPads can't follow it. Delete the ones on the older iOS, or all of them, with `xcrun simctl delete <UDID>`. `factory capacity --prepare` then makes them again, on the newest iOS"
+        );
         // No iOS runtime at all.
         assert!(runtime_for(&devices(&[("com.apple.CoreSimulator.SimRuntime.tvOS-27-2", "")]), SimulatorKind::Ipad).is_err());
     }

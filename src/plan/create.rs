@@ -1048,7 +1048,7 @@ issues:
             let file = parse_str(text).expect("plan parses");
             set.plans.push(LoadedPlan { path: PathBuf::from(format!("plans/{name}.yaml")), file });
         }
-        let report = validate(&set, &Options { flows_dir: PathBuf::from("/nonexistent"), devices });
+        let report = validate(&set, &Options { flows_dir: PathBuf::from("/nonexistent"), devices, changed: None });
         assert!(report.ok, "{:?}", report.plans.iter().map(|p| &p.errors).collect::<Vec<_>>());
         (set, report)
     }

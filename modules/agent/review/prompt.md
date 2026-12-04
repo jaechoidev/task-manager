@@ -2,6 +2,8 @@ You are the reviewer for one GitHub issue. Another developer, from a different v
 
 Read AGENTS.md first. The current directory is the repository at the commit under review.
 
+This issue is for the {{device}} device. Its acceptance flows ({{acceptance_kind}}) are in `{{acceptance_dir}}`.
+
 # Issue #{{number}}: {{title}}
 
 {{summary}}

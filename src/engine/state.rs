@@ -199,6 +199,26 @@ fn backfill_answered_model(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Adds a column to `issues` when the database is from before it.
+fn add_issue_column(db: &Connection, column: &str, kind: &str) -> Result<()> {
+    let has = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = ?1")?.exists([column])?;
+    if !has {
+        alter_issues(db, column, kind)?;
+    }
+    Ok(())
+}
+
+/// Two processes that open an older database at once, such as the
+/// `schedule` and `serve` agents after an upgrade, can both find a column
+/// missing. The second one's ALTER then finds it there, which is what both
+/// wanted.
+fn alter_issues(db: &Connection, column: &str, kind: &str) -> Result<()> {
+    match db.execute_batch(&format!("ALTER TABLE issues ADD COLUMN {column} {kind}")) {
+        Err(e) if e.to_string().starts_with("duplicate column name") => Ok(()),
+        other => Ok(other?),
+    }
+}
+
 pub struct Store {
     db: Connection,
     log: PathBuf,
@@ -237,16 +257,10 @@ impl Store {
             db.execute_batch("ALTER TABLE steps ADD COLUMN answered_model TEXT")?;
             backfill_answered_model(&db)?;
         }
-        // Databases from before parking have no `wake_at` column.
-        let has_wake = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = 'wake_at'")?.exists([])?;
-        if !has_wake {
-            db.execute_batch("ALTER TABLE issues ADD COLUMN wake_at INTEGER")?;
-        }
-        // Databases from before devices have no `device` column.
-        let has_device = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = 'device'")?.exists([])?;
-        if !has_device {
-            db.execute_batch("ALTER TABLE issues ADD COLUMN device TEXT")?;
-        }
+        // Databases from before parking have no `wake_at` column, and those
+        // from before devices no `device` column.
+        add_issue_column(&db, "wake_at", "INTEGER")?;
+        add_issue_column(&db, "device", "TEXT")?;
         Ok(Store { db, log: home.join("requests.jsonl") })
     }
 
@@ -487,6 +501,24 @@ mod tests {
         assert_eq!((steps[1].model.as_deref(), steps[1].answered_model.as_deref()), (Some("haiku"), Some("glm-5.3-flash")));
         let log = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
         assert!(log.contains("\"module\":\"check/verify\"") && log.contains("\"answered_model\":\"glm-5.3-flash\""));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_column_another_process_just_added_is_not_an_error() {
+        // Two processes open an older database at once. Both find no
+        // `device` column, and the second one's ALTER comes after the first.
+        let home = std::env::temp_dir().join(format!("factory-state-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let store = Store::open(&home).unwrap();
+        for (column, kind) in [("device", "TEXT"), ("wake_at", "INTEGER")] {
+            alter_issues(&store.db, column, kind).unwrap();
+        }
+        // Any other failure still counts.
+        let error = alter_issues(&store.db, "extra", "TEXT CHECK (").unwrap_err().to_string();
+        assert!(error.contains("incomplete input"), "{error}");
+        drop(store);
+        Store::open(&home).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 

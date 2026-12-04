@@ -157,7 +157,7 @@ What the engine does itself, and no workflow file can turn off:
 
 ### Devices
 
-A project that builds for more than one device lists them in `factory.yaml`, and an issue's `device:<name>` label picks the one it runs on. A project without `devices` has one device, `ios`, whose Maestro flows in `.maestro/` run on iPhone simulators. It runs exactly as before.
+A project that builds for more than one device lists them in `factory.yaml`, and an issue's `device:<name>` label picks the one it runs on. A project without `devices` has one device, `ios`, whose Maestro flows in `.maestro/` run on iPhone simulators. It runs as before, and its prompts and pull request name `ios`.
 
 ```yaml
 devices:
@@ -177,10 +177,10 @@ devices:
 - **`on_fail`, `limits`, `github`, `judgment` and `summary` stay top level** and apply to every device. A device's own `workflow` must have the steps `on_fail` names.
 - **No `device:` label** runs the issue on the first device listed.
 - **A label for a device the file doesn't list, or two `device:` labels,** stop the issue before any step. The run prints `FAILED before any step:` and the reason, as in `device:watchos isn't in factory.yaml's devices (ios, ipad)`, labels the issue `blocked` and makes no worktree. In a project without `devices`, only `device:ios` passes.
-- **Plans carry the labels.** With two or more devices listed, plan checking wants exactly one `device:` label on every issue, naming a listed device. With one, or none, the label is optional and must name that device, which is `ios` when there are none. Plan checking reads `devices` from `factory.yaml` in the folder it runs in, the same checkout it reads `.maestro/` from, or from the file `--factory-file` names. It looks for each issue's `flows` in its device's folder. `plan create` makes each `device:<name>` label on GitHub the first time a plan uses it. The [`factory-plan`](#skills) skill teaches splitting a feature into one issue per device.
+- **Plans carry the labels.** With two or more devices listed, plan checking wants exactly one `device:` label, naming a listed device, on every issue of a plan it treats as changed: the plans the diff since `--changed-since` touches, or every plan without it. In the other plans, an issue with no `device:` label is only a warning, since the engine runs it on the first device, so plans merged before the second device was listed keep passing. Two labels, or one naming an unlisted device, fail in any plan. With one device, or none, the label is optional and must name that device, which is `ios` when there are none. Plan checking reads `devices` from `factory.yaml` in the folder it runs in, the same checkout it reads `.maestro/` from, or from the file `--factory-file` names. It looks for each issue's `flows` in its device's folder. `plan create` makes each `device:<name>` label on GitHub the first time a plan uses it. The [`factory-plan`](#skills) skill teaches splitting a feature into one issue per device.
 - **`factory.yaml` is a person's file.** Plan checking refuses a scope that covers it, as it refuses `.claude/` and `.github/`, so no issue can change the workflow that judges it.
 - **A split keeps the device.** When the judgment splits a stuck issue, each smaller issue keeps the stuck issue's `device:` label.
-- **Where it shows.** The run's log says `device: ipad (maestro, iPad simulators)`. The pull request's Verification list has a `- Device:` line with the device and its flow folder. The app's Schedule shows the device on a running issue's row, and the API gives it as `device`.
+- **Where it shows.** The run's log says `device: ipad (maestro, iPad simulators)`. The developer, the acceptance writer and the reviewer are told `This issue is for the ipad device. Its acceptance flows (maestro) are in .maestro/ipad/.` The pull request's Verification list has a `- Device:` line with the device and its flow folder. The app's Schedule shows the device on a running issue's row, and the API gives it as `device`.
 
 Every check, such as `verify.sh`, gets the issue's device in its environment:
 
@@ -195,6 +195,8 @@ Every check, such as `verify.sh`, gets the issue's device in its environment:
 A project without `devices` gets `ios`, `maestro`, `ios`, `.maestro` and `iphone`. A `verify.sh` for a project with devices should run only the flows directly in `FACTORY_ACCEPTANCE_DIR`, so an iPhone full run leaves `.maestro/ipad/` alone, and use `factory-ipad-<slot>` when `FACTORY_SIMULATOR` is `ipad`. When it can't run at all, as when a simulator is missing, it should exit 75, and the issue stops without a fix round: see [What a repo's `verify.sh` must do](#what-a-repos-verifysh-must-do).
 
 `factory capacity --prepare` makes the iPad simulators: see [Pools](#pools). Only an iPhone full run borrows a lent Mac, whose pool is iPhones: see [Lending a Mac's simulators](#lending-a-macs-simulators).
+
+**Adding a device to a project.** First sync the project to the template that knows devices, with the [`factory-update-project`](#skills) skill: its `verify.sh` must read the `FACTORY_*` variables above. An older one runs iPad issues on iPhones, and its full run reads `.maestro/` while the pull request says `Device: ipad`. Then list the devices in `factory.yaml` on `dev`, and promote to `main`, since plan checking reads `factory.yaml` there and plans can use the labels only after that. Plans already merged keep working: their issues have no `device:` label, which is only a warning, and run on the first device. Last, run `factory capacity --prepare` on the Studio to make the iPads. Until then, an iPad check finds no `factory-ipad-<slot>`, exits 75 and stops its issue.
 
 ### Fix rounds
 
@@ -503,7 +505,7 @@ factory capacity --prepare    # create the simulators the simulator pool needs
 
 - **`--write`** replaces `pools` with the proposal and keeps the file's other settings. Agent calls get one entry per provider this machine lists, or `codex` and `claude` when it lists none. Edit the file by hand to choose other numbers.
 - **`--prepare`** creates `factory-sim-1` to `factory-sim-N` on the newest iOS, boots each once, waits for the machine to calm down and shuts it down. A simulator's first boot keeps the machine busy for minutes, and that should not happen in the middle of a run. One that is there already is kept.
-- **iPads, when a project lists one.** When a registered project's `factory.yaml` on `origin/HEAD` lists an `ipad` device, `--prepare` also makes `factory-ipad-1` to `factory-ipad-N` the same way, one per slot of the `simulator` pool. They go on the iOS of the `factory-sim-N` already there, or the newest when there are none, so both kinds test the same iOS. Each is an `iPad Pro 11-inch (M5)` when that iOS supports it, and otherwise the newest iPad it does. A project whose file can't be read gets no iPads, with a line that says so. When the `factory-sim-N` are on two iOS versions, it stops before the iPads and says to delete the ones on one of them.
+- **iPads, when a project lists one.** When a registered project's `factory.yaml` on `origin/HEAD` lists an `ipad` device, `--prepare` also makes `factory-ipad-1` to `factory-ipad-N` the same way, one per slot of the `simulator` pool. They go on the iOS of the `factory-sim-N` already there, or the newest when there are none, so both kinds test the same iOS. Each is an `iPad Pro 11-inch (M5)` when that iOS supports it, and otherwise the newest iPad it does. A project whose file can't be read gets no iPads, with a line that says so. When the `factory-sim-N` are on two iOS versions, it stops before the iPads and says to delete the ones on the older iOS, or all of them. The next `--prepare` makes them again on the newest iOS.
 
 A check is told its slot in the environment, as `FACTORY_SLOT_<POOL>`, for example `FACTORY_SLOT_SIMULATOR=2`. What the slot means is the project's business. The template's `verify.sh` uses the simulator named `factory-sim-<slot>`. An `ipad` device's slots are `factory-ipad-<slot>` instead: see [Devices](#devices). Slot 1 falls back to the `SIMULATOR` it names when that simulator does not exist. Any other slot fails with a message to run `--prepare`, because two verifies on one simulator would break each other. The full run can hold several simulator slots at once: see [What a repo's `verify.sh` must do](#what-a-repos-verifysh-must-do).
 
@@ -535,6 +537,7 @@ Before each step the engine writes what the run knows to `progress.json` in the 
 - Steps that finished are not repeated. A run cut off while waiting on GitHub goes back to waiting, with the same pull request.
 - `--restart` starts over, when nothing was pushed yet.
 - A workflow whose steps changed since can't be picked up.
+- A run whose labels now pick another device than the one it started on isn't picked up either. It stops before any step and is labelled `blocked`, as for an unlisted device. `factory retry` starts it over on the new device, or putting the label back lets it pick up. A run from before devices recorded none, and picks up as before.
 
 The queue needs nothing special for this: the issue is still open and labelled, so it is picked, and its run resumes.
 

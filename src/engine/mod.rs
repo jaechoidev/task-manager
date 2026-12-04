@@ -981,6 +981,9 @@ impl Run<'_> {
             ("number", self.issue.number.to_string()),
             // From factory.yaml, so before any text the issue wrote.
             ("device", self.device.name.clone()),
+            // Not `acceptance`, which the review and the summary already use
+            // for the acceptance writer's note.
+            ("acceptance_kind", self.device.acceptance.as_str().to_string()),
             ("acceptance_dir", format!("{}/", self.device.folder)),
             ("title", self.issue.title.clone()),
             ("summary", self.issue.summary.clone()),
@@ -2110,12 +2113,14 @@ impl Run<'_> {
             result
         };
         std::fs::create_dir_all(dir.join("plans"))?;
-        std::fs::write(dir.join("plans").join(format!("{plan_id}.yaml")), &text)?;
+        let file = dir.join("plans").join(format!("{plan_id}.yaml"));
+        std::fs::write(&file, &text)?;
         // The same checks a plan written by a person goes through, against
-        // the devices main's factory.yaml lists.
+        // the devices main's factory.yaml lists. Only the new plan counts as
+        // changed, as in its pull request.
         let set = crate::plan::model::load(&[dir.join("plans")])?;
         let opts = match crate::plan::validate::Options::read(dir.join(".maestro"), &dir.join("factory.yaml")) {
-            Ok(opts) => opts,
+            Ok(opts) => crate::plan::validate::Options { changed: Some([file.display().to_string()].into()), ..opts },
             Err(e) => return finish(Err(e)),
         };
         let report = crate::plan::validate::validate(&set, &opts);
@@ -2377,11 +2382,21 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         Some(row) if attempt == 1 && !opts.restart && matches!(row.status.as_str(), "running" | "waiting" | "stopped") => {
             let dir = runs.join(&row.run_id);
             let saved = std::fs::read_to_string(dir.join("progress.json")).ok().and_then(|text| serde_json::from_str::<Progress>(&text).ok());
-            saved.filter(|_| worktree.exists()).map(|progress| (row.run_id, dir, progress))
+            saved.filter(|_| worktree.exists()).map(|progress| (row.run_id, dir, progress, row.device))
         }
         _ => None,
     };
-    if let Some((run_id, _, progress)) = &interrupted {
+    if let Some((run_id, _, progress, started_on)) = &interrupted {
+        // Its work was done for the device it started on, with that device's
+        // flows. A row from before devices names none, and resumes.
+        if let Some(started_on) = started_on.as_deref().filter(|name| *name != device.name) {
+            println!(
+                "FAILED before any step: issue #{} was started on device {started_on} and its labels now pick {}. Restart it with factory retry, or put the label back",
+                issue.number, device.name
+            );
+            label(&repo, issue.number, Some("blocked"), Some("in-progress"));
+            return Ok(false);
+        }
         if progress.names != names {
             bail!("run {run_id} of issue #{} was interrupted, and the workflow's steps have changed since. Use --restart to start over", issue.number);
         }
@@ -2391,7 +2406,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         None => lock::acquire(&home, &format!("git-{name}"), &|| {})?,
     };
     let (run_id, run_dir) = match &interrupted {
-        Some((run_id, dir, _)) => (run_id.clone(), dir.clone()),
+        Some((run_id, dir, _, _)) => (run_id.clone(), dir.clone()),
         None => {
             if git::remote_branch_exists(&repo_dir, &branch)? {
                 if attempt == 1 && !opts.take_over {
@@ -2485,7 +2500,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     };
 
     let start = match interrupted {
-        Some((_, _, progress)) => {
+        Some((_, _, progress, _)) => {
             let start = run.restore(progress)?;
             println!(
                 "  resuming run {run_id} at '{}', on commit {}",

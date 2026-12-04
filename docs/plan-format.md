@@ -116,7 +116,7 @@ After the merge, `plan create` writes a line like "From #12, #15" in each new is
 | Paths people keep | A scope under `.claude/` (the skills people's sessions follow) or `.github/` (the workflows that check every pull request), or one that covers `factory.yaml` (the workflow that judges every issue) |
 | Flow files | A flow that doesn't exist in its issue's device folder, isn't marked new, and isn't created by a dependency |
 | Labels | A label outside the allowed set |
-| Device labels | With two or more devices in `factory.yaml`, an issue with no `device:` label. In any project, an issue with two, or with one naming a device the file doesn't list (`ios` is the only one when it lists none) |
+| Device labels | With two or more devices in `factory.yaml`, an issue with no `device:` label in a plan the pull request changes. In a plan merged before, that's only a warning, and the issue runs on the first device. In any project, an issue with two, or with one naming a device the file doesn't list (`ios` is the only one when it lists none) |
 | Milestone and `from:` | `milestone: ""`, `from: [0]`, or `from: [12, 12]` |
 | File name | `plans/a.yaml` holding `plan: b` |
 
