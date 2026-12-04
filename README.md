@@ -63,7 +63,7 @@ factory remote check [<host>]
 | `capacity` | Reads what this machine has, checks the tools a run needs, and proposes how much to run at once. Changes nothing unless told: `--write` saves the proposal as this machine's pools, `--prepare` creates the simulators for them | 1 when something needs attention |
 | `providers` | Lists this machine's agent subscriptions, what each one's check found, quota where it can be read, and who fills each role. `providers check <name>` tries one for real | 1 when the file has a problem, or a check failed |
 | `serve` | Serves the local API that the app and other clients use | |
-| `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand | |
+| `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand, and for an issue a person closed after it failed before its pull request, which is then dropped | |
 | `remote` | Lends one Mac's simulators to the other's full runs: see [Lending a Mac's simulators](#lending-a-macs-simulators). `key`, `add` and `check <host>` run on the Mac that borrows, `check` with no host on the Mac that lends. `serve` is the lent Mac's forced command | `add`: 1 when the host key isn't trusted. `check`: 1 when the probe or a check fails. `serve`: 2 when it refuses |
 
 Exit code 2 means the command itself could not run.
@@ -311,7 +311,7 @@ Code decides what an answer may do:
 
 A new attempt closes the pull request and deletes the branch the earlier attempt left on GitHub. Those are the engine's own.
 
-Without a `judgment` block, a stuck issue goes straight to a person. `factory blocked` lists everything that waits, `factory retry` starts one over, and `factory drop` takes one off the queue.
+Without a `judgment` block, a stuck issue goes straight to a person. `factory blocked` lists everything that waits, `factory retry` starts one over, and `factory drop` takes one off the queue. Closing a stuck issue on GitHub, as after a judgment split it, also takes it off: the scheduler stops listing it as failed at its next look, and its row becomes dropped.
 
 `factory stop` ends an issue that is running: its run, and every process the run started, such as the agent at work or Maestro under `verify.sh`. The issue keeps its worktree, branch and pull request, and waits for a person with the `blocked` label, so no scheduler picks it up. `factory run` picks it up at the step it stopped at, and `factory retry` starts it over. A parked issue can be stopped too, so it doesn't continue by itself.
 

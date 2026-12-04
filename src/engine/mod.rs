@@ -2691,13 +2691,44 @@ pub(crate) fn reconciled(stage: &str, status: &str, pr: &str) -> Option<(&'stati
     }
 }
 
+/// Whether a row waits for a person only because nobody told the engine
+/// its issue was closed: it failed or was stopped before any pull request,
+/// and a person has since closed the issue, for example after splitting it.
+/// A row with a pull request follows `reconciled` instead.
+pub(crate) fn closed_by_a_person(status: &str, has_pr: bool, issue_closed: bool) -> bool {
+    issue_closed && !has_pr && matches!(status, "failed" | "stopped")
+}
+
+/// Marks the row of an issue that is closed on GitHub as dropped, when
+/// `closed_by_a_person` says so. Returns whether it changed the row.
+pub(crate) fn drop_closed(store: &Store, repo: &str, number: u64) -> Result<bool> {
+    let Some(row) = store.issue(repo, number)? else { return Ok(false) };
+    if !closed_by_a_person(&row.status, row.pr_url.is_some(), true) {
+        return Ok(false);
+    }
+    store.set_stage(repo, number, &row.stage, "dropped", Some("the issue is closed on GitHub"))?;
+    Ok(true)
+}
+
 /// Brings the state database in line with GitHub for pull requests that a
-/// person merged or closed by hand. Returns how many rows changed.
+/// person merged or closed by hand, and for issues a person closed before
+/// they had one. Returns how many rows changed.
 pub fn reconcile() -> Result<usize> {
     let home = util::home()?;
     let store = Store::open(&home)?;
     let mut changed = 0;
     for row in store.issues()? {
+        if row.pr_url.is_none() && closed_by_a_person(&row.status, false, true) {
+            match issue::is_closed(&row.repo, row.number) {
+                Ok(true) if drop_closed(&store, &row.repo, row.number)? => {
+                    println!("{}#{} {}: the issue is closed on GitHub, was recorded as {} ({})", row.repo, row.number, row.key, row.stage, row.status);
+                    changed += 1;
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("warning: could not read {}#{}: {e:#}", row.repo, row.number),
+            }
+            continue;
+        }
         let Some(number) = row.pr_url.as_deref().and_then(|url| url.rsplit('/').next()).and_then(|n| n.parse::<u64>().ok()) else { continue };
         if !matches!(row.status.as_str(), "open" | "green" | "failed" | "stopped") {
             continue;
@@ -2941,6 +2972,21 @@ mod tests {
         // Closed without merging: off the list of open pull requests, but a stuck issue stays stuck.
         assert_eq!(reconciled("pr", "open", "closed"), Some(("pr", "dropped")));
         assert_eq!(reconciled("verify", "failed", "closed"), None);
+    }
+
+    #[test]
+    fn an_issue_closed_before_its_pull_request_no_longer_waits_for_a_person() {
+        // Failed or stopped with no pull request, then closed on GitHub: off the list.
+        assert!(closed_by_a_person("failed", false, true));
+        assert!(closed_by_a_person("stopped", false, true));
+        // Still open, it still waits for a person.
+        assert!(!closed_by_a_person("failed", false, false));
+        // A row with a pull request keeps the pull request's own rules.
+        assert!(!closed_by_a_person("failed", true, true));
+        // Running, finished or already dropped rows are not this rule's to change.
+        for status in ["running", "waiting", "done", "dropped", "open", "green"] {
+            assert!(!closed_by_a_person(status, false, true), "{status}");
+        }
         // Stopped while it waited on GitHub, then merged by a person.
         assert_eq!(reconciled("github", "stopped", "merged"), Some(("merged", "done")));
         assert_eq!(reconciled("github", "stopped", "closed"), None);
