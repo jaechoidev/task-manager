@@ -1,6 +1,6 @@
 # A lent Mac's share: its extra time in the split, its own kept outcomes, and its results timed
 
-Status: draft for Jae, 2026-12-03. Not built yet. A small change on top of share timing and the speed factor (`2026-12-02-share-timing-and-speed-design.md`).
+Status: approved by Jae, 2026-12-03. Not built yet. A small change on top of share timing and the speed factor (`2026-12-02-share-timing-and-speed-design.md`).
 
 ## Why
 
