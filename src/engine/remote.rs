@@ -251,7 +251,7 @@ fn last_line(text: &str) -> String {
 }
 
 /// Whether a simulator's name is a pool's: `factory-sim-<digits>`.
-fn is_pool(name: &str) -> bool {
+pub fn is_pool(name: &str) -> bool {
     name.strip_prefix("factory-sim-").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
