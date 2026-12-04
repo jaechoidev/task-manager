@@ -53,6 +53,9 @@ const MAX_DIFF_CHARS: usize = 150_000;
 /// How much of a failed check's output the developer is shown.
 const LOG_TAIL_LINES: usize = 120;
 const LOG_TAIL_CHARS: usize = 12_000;
+/// What a check exits with when it couldn't run, as when a simulator is
+/// missing. That says nothing about the code, so no fix round follows.
+const COULD_NOT_RUN: i32 = 75;
 
 pub struct RunOptions {
     /// A checkout of the project repository.
@@ -499,6 +502,18 @@ fn tail(path: &Path) -> String {
         out = out[cut..].to_string();
     }
     out.trim().to_string()
+}
+
+/// The last line with something on it in the first of these logs that has
+/// one, as a check's own word on why it couldn't run.
+fn last_line(logs: &[&Path]) -> String {
+    for log in logs {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+            return first_line(line);
+        }
+    }
+    "no reason given".to_string()
 }
 
 pub(crate) fn first_line(text: &str) -> String {
@@ -1612,14 +1627,20 @@ impl Run<'_> {
                 Some(code) => format!("exit code {code}"),
                 None => "killed by a signal".to_string(),
             };
+            let could_not_run = !outcome.timed_out && outcome.exit_code == Some(COULD_NOT_RUN);
+            let state = if could_not_run { "couldn't run" } else { "failed" };
             if judges_code {
-                self.verify = Some(format!("failed ({why})"));
+                self.verify = Some(format!("{state} ({why})"));
             }
-            println!("  {}: failed, {why}", step.name);
+            println!("  {}: {state}, {why}", step.name);
             let logs = format!("Full logs: {} and {}", stdout.display(), stderr.display());
             if outcome.timed_out {
                 // A hang is rarely something a code change fixes.
                 return Ok(Outcome::Stop(format!("`{command}` timed out. {logs}")));
+            }
+            if could_not_run {
+                // The check says it couldn't run, so a code change can't fix it.
+                return Ok(Outcome::Stop(format!("`{command}` couldn't run: {}. {logs}", last_line(&[&stdout, &stderr]))));
             }
             let mut shown = tail(&stdout);
             let errors = tail(&stderr);
@@ -2871,6 +2892,22 @@ mod tests {
 
         assert_eq!(first_line("\n\n  scope gate: x\nmore"), "scope gate: x");
         assert_eq!(first_line(&"a".repeat(200)).chars().count(), 163);
+    }
+
+    #[test]
+    fn a_check_that_could_not_run_is_known_by_its_last_line() {
+        let dir = std::env::temp_dir().join(format!("factory-last-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stdout, stderr) = (dir.join("stdout.log"), dir.join("stderr.log"));
+        std::fs::write(&stdout, "building\n  no iPad simulator  \n\n").unwrap();
+        std::fs::write(&stderr, "from stderr\n").unwrap();
+        assert_eq!(last_line(&[&stdout, &stderr]), "no iPad simulator");
+        // Nothing on stdout: stderr's last line, then a stand-in.
+        std::fs::write(&stdout, "\n  \n").unwrap();
+        assert_eq!(last_line(&[&stdout, &stderr]), "from stderr");
+        std::fs::write(&stderr, "").unwrap();
+        assert_eq!(last_line(&[&stdout, &dir.join("missing.log")]), "no reason given");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

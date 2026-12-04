@@ -482,6 +482,12 @@ echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"s
 const VERIFY: &str = r#"#!/bin/sh
 # Passes only when the developer's file carries the marker. In red mode it
 # reports that the named flows fail, as they do before development.
+# With verify.exit75 present, it says it couldn't run, as when nobody is
+# logged in at the Mac's screen.
+if [ -f "$STUB_DIR/verify.exit75" ]; then
+  echo "nobody is logged in at the screen"
+  exit 75
+fi
 # Each call leaves its arguments as one line of verify.args, and the
 # simulator slots it holds as one line of verify.slots.
 echo "$*" >> "$STUB_DIR/verify.args"
@@ -933,6 +939,11 @@ impl Trial {
         fs::read_to_string(self.dir.join("stub").join(file)).unwrap_or_default().trim().to_string()
     }
 
+    /// Leaves a file for the stand-ins, such as a switch one of them reads.
+    fn stub_file(&self, file: &str, text: &str) {
+        fs::write(self.dir.join("stub").join(file), text).unwrap();
+    }
+
     /// Subjects of the commits the run added, oldest first.
     fn commits(&self) -> Vec<String> {
         let worktree = self.dir.join("home/worktrees/o__r/issue-7");
@@ -1068,6 +1079,18 @@ fn rounds_run_out_and_the_issue_ends_blocked() {
     assert_eq!(trial.stub("codex.count"), "2");
     assert_eq!(trial.stub("claude.count"), "");
     assert_eq!(trial.commits().len(), 2);
+}
+
+#[test]
+fn a_check_that_could_not_run_stops_the_issue_without_a_fix_round() {
+    let trial = Trial::new("exit75", 3);
+    trial.stub_file("verify.exit75", "");
+    let (output, text) = trial.run("fix-on-second", "approve");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("couldn't run: nobody is logged in at the screen"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "the developer must not get a fix round");
+    // The gh stub saw the blocked label added to #7.
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]));
 }
 
 #[test]

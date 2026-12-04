@@ -171,7 +171,7 @@ A failure the developer can fix sends the issue back to the dev step. The develo
 
 The rounds are limited: 3 by default, set with `limits.fix_rounds` in `factory.yaml`, 5 at most. The limit is shared by every failure before the pull request. Failures found on GitHub have their own limit. When the rounds run out, the run stops and the issue is labelled `blocked`.
 
-Some failures are never retried, because another attempt would not help: an agent whose reply is unusable twice, a developer who changes no files, a check that times out, a reviewer who names the wrong commit, and any change to git history.
+Some failures are never retried, because another attempt would not help: an agent whose reply is unusable twice, a developer who changes no files, a check that times out or exits 75 to say it couldn't run, a reviewer who names the wrong commit, and any change to git history.
 
 Later reviews see what the earlier review asked for, and are told not to raise new matters of taste.
 
@@ -645,6 +645,8 @@ Before a run, and before a change to the file is proposed, the engine checks tha
 | `./verify.sh` | The build, every unit test in `Tests/` and every flow in `.maestro/` pass |
 | `./verify.sh --only [FLOW...]` | The build, every unit test in `Tests/` and each named flow pass. With no flow named, it runs no flows |
 | `./verify.sh --red FLOW...` | Each named flow is valid Maestro, runs, and fails |
+
+Exit code 75 means `verify.sh` couldn't run, as when a simulator is missing, so the engine stops the issue with its last output line as the reason and spends no fix round.
 
 `check/verify-flows` calls `--only` each round, with the issue's flows. `check/verify-full` calls plain `./verify.sh` once after the review. An older `verify.sh` from the template ignores `--only` and runs every flow, which is slow but not wrong.
 
