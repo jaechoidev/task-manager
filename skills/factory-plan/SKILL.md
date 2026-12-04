@@ -12,7 +12,7 @@ The thinking about what to build can happen anywhere: in this conversation, with
 ## Before writing
 
 1. Read `plans/README.md` for the format and `AGENTS.md` for the accessibility ID rules. They are this repo's own copies and win over anything here.
-2. Read the plans merged so far, which live on `main`: `git fetch origin && git ls-tree --name-only origin/main plans/`, then `git show origin/main:plans/<file>`. Read the code under `Sources/`, and `Tests/` if there is one, as it is on `origin/dev`, since scopes and IDs have to fit it.
+2. Read the plans merged so far, which live on `main`: `git fetch origin && git ls-tree --name-only origin/main plans/`, then `git show origin/main:plans/<file>`. Read the code under `Sources/`, and `Tests/` if there is one, as it is on `origin/dev`, since scopes and IDs have to fit it. Read `factory.yaml` on `origin/main` too: when it lists two or more `devices`, follow [Devices](#devices).
 3. Find the `factory` program: `command -v factory`, or `~/code/task-manager/target/release/factory`. If neither exists, say so and stop.
 4. Ask the person which milestone the plan targets. List the open ones (`gh` fills in `{owner}` and `{repo}` from this checkout):
 
@@ -28,13 +28,24 @@ The thinking about what to build can happen anywhere: in this conversation, with
 - **Acceptance criteria are what a flow can check on screen.** A different agent turns each one into a Maestro flow before development, and the flow must fail on the app as it is. Write visible facts: exact text, counts, what a tap changes. Not taste ("looks clean"), not layout ("under the title"), which a flow can't check. A criterion with no UI, like storage, is checked by unit tests and says so.
 - **`accessibility_ids` lists every ID the flows will use.** Development implements exactly those. Format from `AGENTS.md`: `<feature>.<screen>.<element>`, lowercase, words joined by `-`. Reuse an existing ID when the element exists already.
 - **`flows`:** `{file: name.yaml, new: true}` for a flow this issue adds. Name it after the plan ID and the issue key, joined by `_`, with every `-` turned into `_`: key `grid` in plan `0.2.0-albums` gives `0.2.0_albums_grid.yaml`.
-- **Scope is every path development may change.** A change outside it fails the issue. When a change touches a model and a screen, list both folders. Never `.claude/`, `.github/` or `.maestro/`: the validator refuses the first two, and flows are written by the acceptance step.
+- **Scope is every path development may change.** A change outside it fails the issue. When a change touches a model and a screen, list both folders. Never `.claude/`, `.github/`, `factory.yaml` or `.maestro/`: the validator refuses the first three, and flows are written by the acceptance step.
 - **When the repo has `Tests/`, each source folder brings its test folder.** For every `Sources/<area>/` in an issue's scope, also list `Tests/<area>/`, even if that folder doesn't exist yet. `Sources/Model/` goes with `Tests/Model/`. Without it, development can't add or update a test, so an issue that changes tested behaviour on purpose fails. Test folders mirror source folders, so this adds no new overlap and no new `depends_on`.
 - **Two issues whose scopes overlap need `depends_on`** on one of them, or the validator refuses the plan. Issues with separate scopes run side by side.
-- **Labels:** `needs-sim` for anything with a flow, `needs-research` when it needs an API or library the agents may not know, `priority:high` or `priority:low` only when the order matters.
+- **Labels:** `needs-sim` for anything with a flow, `needs-research` when it needs an API or library the agents may not know, `priority:high` or `priority:low` only when the order matters, and `device:<name>` as [Devices](#devices) says.
 - Plan ID: `<version>-<name>`, the file `plans/<plan-id>.yaml`, unused so far. See [Naming](#naming).
 
 Show the person the plan in the conversation and change it until they are happy with it, before any pull request.
+
+## Devices
+
+This applies only when `factory.yaml` on `origin/main` lists two or more devices under `devices` (`git show origin/main:factory.yaml`). Plan checking reads the same file, so a device that is only on `dev` can't be used until a promote brings it to `main`. With no `devices`, or one, leave device labels out.
+
+- **Every issue gets exactly one `device:<name>` label** from that list, as in `labels: ["size:S", "device:ipad"]`. The validator refuses an issue with none, with two, or with a device the file doesn't list. The engine runs the issue on that device only.
+- **A feature that spans devices becomes one issue per device.** Give each its own key, such as `grid` and `grid-ipad`.
+- **The shared part goes in the first issue.** Models, the renderer, canvas math and anything else every device uses go in one issue, labelled with the device it's checked on, usually `ios`. Unit tests cover the shared part, since that issue's flows run on one device only.
+- **Each other device's issue builds on it.** It `depends_on` the first issue, its scope is that device's own code, and its `flows` are files in that device's folder.
+- **A device's folder** is the `folder` it sets in `factory.yaml`. Without one, the first device listed keeps `.maestro/` and each other device gets `.maestro/<name>/`. A `flows` entry names only the file, and the validator looks for it in its issue's device folder.
+- **An `ipad` issue's flows live in `.maestro/ipad/`,** or the iPad's own `folder`, and test only what differs on the iPad. The iPhone's flows don't run there, and the shared part has its unit tests.
 
 ## Naming
 

@@ -49,10 +49,10 @@ issues:
 | `issues[].title` | yes | Issue title |
 | `issues[].scope` | yes | Paths relative to the repo root. A directory covers everything below it. No patterns |
 | `issues[].accept` | yes | Acceptance criteria, one per line |
-| `issues[].flows` | no | A file name in `.maestro/`, or `{file, new: true}` for a flow this issue adds |
+| `issues[].flows` | no | A file name in its device's flow folder (`.maestro/` in a project without devices), or `{file, new: true}` for a flow this issue adds |
 | `issues[].accessibility_ids` | no | IDs the flows use. Development must implement exactly these |
 | `issues[].depends_on` | no | A key in this plan, `other-plan/key`, or an issue number written `"#42"` |
-| `issues[].labels` | no | `size:S`, `size:M`, `needs-sim`, `needs-research`, `priority:high`, `priority:normal`, `priority:low` |
+| `issues[].labels` | no | `size:S`, `size:M`, `needs-sim`, `needs-research`, `priority:high`, `priority:normal`, `priority:low`, and `device:<name>` for a device `factory.yaml` lists |
 | `issues[].from` | no | Numbers of person-made issues this entry was collected from, written `[12, 15]` |
 
 An unknown field is an error, so a typo like `depend_on` is caught.
@@ -113,9 +113,10 @@ After the merge, `plan create` writes a line like "From #12, #15" in each new is
 | References | `depends_on: [modle]` |
 | Cycles | `a → b → a`: neither can ever start |
 | Scope overlap | Two unordered issues that both edit `Sources/UI/Shared/` |
-| Folders people keep | A scope under `.claude/` (the skills people's sessions follow) or `.github/` (the workflows that check every pull request) |
-| Flow files | A flow that doesn't exist, isn't marked new, and isn't created by a dependency |
+| Paths people keep | A scope under `.claude/` (the skills people's sessions follow) or `.github/` (the workflows that check every pull request), or one that covers `factory.yaml` (the workflow that judges every issue) |
+| Flow files | A flow that doesn't exist in its issue's device folder, isn't marked new, and isn't created by a dependency |
 | Labels | A label outside the allowed set |
+| Device labels | With two or more devices in `factory.yaml`, an issue with no `device:` label. In any project, an issue with two, or with one naming a device the file doesn't list (`ios` is the only one when it lists none) |
 | Milestone and `from:` | `milestone: ""`, `from: [0]`, or `from: [12, 12]` |
 | File name | `plans/a.yaml` holding `plan: b` |
 
