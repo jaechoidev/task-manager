@@ -152,6 +152,11 @@ pub struct History {
     /// Files from before lending have none.
     #[serde(default)]
     pub outcomes: BTreeMap<String, Vec<Outcome>>,
+    /// Each lent Mac's last extra times, in seconds, by its name: how much
+    /// longer than this Mac's own simulators a share of it took beyond its
+    /// flows. Files from before the extra time have none.
+    #[serde(default)]
+    pub extra: BTreeMap<String, Vec<f64>>,
 }
 
 /// Where a flow ran, `here` or the lent Mac's name, whether it passed, and
@@ -169,6 +174,14 @@ pub struct Outcome {
 /// A lent Mac needs passed times on this many flows, both on it and here,
 /// before its speed factor moves off 1.0.
 const FACTOR_FLOWS: usize = 5;
+
+/// A lent Mac needs this many extra times before its own counts.
+const EXTRA_SHARES: usize = 3;
+
+/// The most extra time a lent Mac's simulators start with, in seconds. A
+/// Mac the split gives no flows sends no share and learns nothing new, so
+/// a few bad shares must not leave it with none for good.
+const EXTRA_MAX: f64 = 180.0;
 
 /// Keeps the last five.
 fn keep_last<T>(list: &mut Vec<T>) {
@@ -244,6 +257,23 @@ impl History {
         median(&ratios).clamp(0.5, 3.0)
     }
 
+    /// Adds a lent Mac's extra time from one share, keeping the last five.
+    pub fn record_extra(&mut self, host: &str, seconds: f64) {
+        let times = self.extra.entry(host.to_string()).or_default();
+        times.push(seconds);
+        keep_last(times);
+    }
+
+    /// How much later a lent Mac's simulators start than this Mac's, in
+    /// seconds: the median of its kept extra times, between 0 and 180 s.
+    /// 0 until three shares have one.
+    pub fn extra(&self, host: &str) -> f64 {
+        match self.extra.get(host) {
+            Some(times) if times.len() >= EXTRA_SHARES => median(times).clamp(0.0, EXTRA_MAX),
+            _ => 0.0,
+        }
+    }
+
     /// A flow's expected time on this Mac: the median of its passed times
     /// here. With none, its median passed time on the lent Mac that ran it
     /// last, divided by that Mac's factor. With none anywhere, its expected
@@ -274,6 +304,25 @@ impl History {
             median(&known)
         }
     }
+}
+
+/// The longest of these reports' summed case seconds. None when there are
+/// no reports, one is missing, or a case has no time.
+fn longest_sum(reports: &[Option<&str>]) -> Option<f64> {
+    let mut longest: Option<f64> = None;
+    for report in reports {
+        let sum = cases((*report)?).iter().map(|case| case.seconds).sum::<Option<f64>>()?;
+        longest = Some(longest.map_or(sum, |longest| longest.max(sum)));
+    }
+    longest
+}
+
+/// A run's extra time for a lent Mac: its share's overhead, the share's
+/// total less its longest simulator's case seconds, less this Mac's own
+/// overhead, worked out the same way from its own simulators. None when a
+/// report or a case's time is missing on either side.
+pub fn run_extra(share_took: f64, lent_reports: &[Option<&str>], here_took: f64, here_reports: &[Option<&str>]) -> Option<f64> {
+    Some((share_took - longest_sum(lent_reports)?) - (here_took - longest_sum(here_reports)?))
 }
 
 /// Splits flows over `shards` simulators of equal speed: longest expected
@@ -1039,10 +1088,62 @@ mod tests {
         assert_eq!(history.expected_here("never"), 40.0);
     }
 
+    /// A JUnit report whose cases took these seconds.
+    fn report_of(times: &[f64]) -> String {
+        let cases: String = times.iter().enumerate().map(|(i, t)| format!(r#"<testcase id="f{i}" name="f{i}" file=".maestro/f{i}.yaml" time="{t}" status="SUCCESS"/>"#)).collect();
+        format!("<testsuites><testsuite>{cases}</testsuite></testsuites>")
+    }
+
+    #[test]
+    fn a_macs_extra_time_needs_three_shares_and_stays_between_0_and_180() {
+        let mut history = History::default();
+        assert_eq!(history.extra("m"), 0.0);
+        history.record_extra("m", 70.0);
+        history.record_extra("m", 90.0);
+        assert_eq!(history.extra("m"), 0.0);
+        history.record_extra("m", 200.0);
+        assert_eq!(history.extra("m"), 90.0);
+        for seconds in [80.0, 60.0, 75.0] {
+            history.record_extra("m", seconds);
+        }
+        // The last five are 90, 200, 80, 60 and 75.
+        assert_eq!(history.extra["m"], vec![90.0, 200.0, 80.0, 60.0, 75.0]);
+        assert_eq!(history.extra("m"), 80.0);
+        let mut slow = History::default();
+        let mut quick = History::default();
+        for _ in 0..3 {
+            slow.record_extra("m", 400.0);
+            quick.record_extra("m", -20.0);
+        }
+        assert_eq!(slow.extra("m"), 180.0);
+        assert_eq!(quick.extra("m"), 0.0);
+        assert_eq!(quick.extra["m"], vec![-20.0, -20.0, -20.0]);
+    }
+
+    #[test]
+    fn a_runs_extra_time_is_the_shares_overhead_less_the_studios() {
+        let (l1, l2, h1, h2) = (report_of(&[200.0, 240.0]), report_of(&[430.0]), report_of(&[450.0]), report_of(&[300.0, 145.0]));
+        let extra = run_extra(520.0, &[Some(l1.as_str()), Some(l2.as_str())], 465.0, &[Some(h1.as_str()), Some(h2.as_str())]);
+        // (520 − 440) − (465 − 450)
+        assert_eq!(extra, Some(65.0));
+    }
+
+    #[test]
+    fn a_run_with_a_missing_report_or_time_has_no_extra_time() {
+        let whole = report_of(&[100.0]);
+        let untimed = r#"<testsuites><testsuite><testcase id="a" name="a" file=".maestro/a.yaml" status="SUCCESS"/></testsuite></testsuites>"#;
+        assert_eq!(run_extra(200.0, &[None], 150.0, &[Some(whole.as_str())]), None);
+        assert_eq!(run_extra(200.0, &[Some(whole.as_str())], 150.0, &[None]), None);
+        assert_eq!(run_extra(200.0, &[Some(untimed)], 150.0, &[Some(whole.as_str())]), None);
+        assert_eq!(run_extra(200.0, &[], 150.0, &[Some(whole.as_str())]), None);
+        assert_eq!(run_extra(200.0, &[Some(whole.as_str())], 150.0, &[]), None);
+    }
+
     #[test]
     fn an_older_history_still_loads() {
         let history: History = serde_json::from_str(r#"{"flows":{"a":[10.0]},"outcomes":{"a":[{"host":"m","passed":true}]}}"#).unwrap();
         assert_eq!(history.factor("m"), 1.0);
+        assert_eq!(history.extra("m"), 0.0);
         assert_eq!(history.expected_here("a"), 10.0);
     }
 
