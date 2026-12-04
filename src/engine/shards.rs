@@ -208,11 +208,16 @@ impl History {
     }
 
     /// Adds where a flow ran, whether it passed and how long it took,
-    /// keeping the last five.
+    /// keeping the last five of each Mac, so one Mac's runs never push
+    /// out the other's.
     pub fn record_outcome(&mut self, file: &str, host: &str, passed: bool, seconds: Option<f64>) {
         let outcomes = self.outcomes.entry(file.to_string()).or_default();
         outcomes.push(Outcome { host: host.to_string(), passed, seconds });
-        keep_last(outcomes);
+        while outcomes.iter().filter(|outcome| outcome.host == host).count() > KEPT {
+            if let Some(oldest) = outcomes.iter().position(|outcome| outcome.host == host) {
+                outcomes.remove(oldest);
+            }
+        }
     }
 
     /// A flow's passed times on one Mac. A failure can be quick, so it
@@ -240,13 +245,19 @@ impl History {
     }
 
     /// A flow's expected time on this Mac: the median of its passed times
-    /// here, or its expected time over every Mac when it has none.
+    /// here. With none, its median passed time on the lent Mac that ran it
+    /// last, divided by that Mac's factor. With none anywhere, its expected
+    /// time over every Mac.
     pub fn expected_here(&self, file: &str) -> f64 {
         let here = self.passed_times(file, HERE);
-        if here.is_empty() {
-            self.expected(file)
-        } else {
-            median(&here)
+        if !here.is_empty() {
+            return median(&here);
+        }
+        let lent = self.outcomes.get(file).into_iter().flatten().rev().filter(|outcome| outcome.host != HERE).map(|outcome| outcome.host.as_str()).find(|host| !self.passed_times(file, host).is_empty());
+        match lent {
+            // The factor is at least 0.5, so this never divides by 0.
+            Some(host) => median(&self.passed_times(file, host)) / self.factor(host),
+            None => self.expected(file),
         }
     }
 
@@ -916,7 +927,8 @@ mod tests {
             history.record_outcome(".maestro/a.yaml", host, passed, None);
         }
         let kept: Vec<(&str, bool)> = history.outcomes[".maestro/a.yaml"].iter().map(|o| (o.host.as_str(), o.passed)).collect();
-        assert_eq!(kept, [("m", false), ("here", true), ("m", true), ("here", false), ("m", true)]);
+        // Three on each Mac, so each keeps all of its own.
+        assert_eq!(kept, [("here", true), ("m", false), ("here", true), ("m", true), ("here", false), ("m", true)]);
         history.save(&home, "o/r").unwrap();
         assert_eq!(History::load(&home, "o/r").outcomes, history.outcomes);
     }
@@ -991,6 +1003,40 @@ mod tests {
             history.record_outcome(&format!("x{i}"), "m", false, Some(1.0));
         }
         assert_eq!(history.factor("m"), 3.0);
+    }
+
+    #[test]
+    fn each_mac_keeps_its_own_last_five() {
+        let mut history = History::default();
+        for i in 1..=5 {
+            history.record_outcome("a", "here", true, Some(i as f64));
+        }
+        history.record_outcome("a", "m", true, Some(9.0));
+        assert_eq!(history.outcomes["a"].len(), 6);
+        history.record_outcome("a", "here", true, Some(6.0));
+        let here: Vec<f64> = history.outcomes["a"].iter().filter(|o| o.host == "here").filter_map(|o| o.seconds).collect();
+        assert_eq!(here, [2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(history.outcomes["a"].iter().filter(|o| o.host == "m").count(), 1);
+    }
+
+    #[test]
+    fn an_older_mixed_history_trims_per_mac() {
+        let history_json = r#"{"flows":{"a":[1.0]},"outcomes":{"a":[{"host":"m","passed":true,"seconds":2.0},{"host":"here","passed":true,"seconds":1.0},{"host":"m","passed":true,"seconds":2.0},{"host":"here","passed":true,"seconds":1.0},{"host":"here","passed":true,"seconds":1.0}]}}"#;
+        let mut history: History = serde_json::from_str(history_json).unwrap();
+        history.record_outcome("a", "here", true, Some(1.0));
+        assert_eq!(history.outcomes["a"].len(), 6);
+    }
+
+    #[test]
+    fn a_flow_known_only_on_a_lent_mac_is_planned_at_its_time_over_the_factor() {
+        let mut history = History::default();
+        both(&mut history, 1..=5, 10.0, 11.0);
+        history.record_outcome("solo", "m", true, Some(22.0));
+        assert!((history.expected_here("solo") - 20.0).abs() < 1e-9, "{}", history.expected_here("solo"));
+        // With no passed time anywhere, it is the expected time over every Mac, as before.
+        history.record("never", 40.0);
+        history.record_outcome("never", "m", false, Some(1.0));
+        assert_eq!(history.expected_here("never"), 40.0);
     }
 
     #[test]
