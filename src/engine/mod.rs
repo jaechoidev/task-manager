@@ -2240,7 +2240,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     let read_module = |module: &str, file: &str| {
         read_base(&format!("modules/{module}/{file}")).or_else(|| workflow::builtin(module, file))
     };
-    let Workflow { mut steps, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary } = workflow::parse(&workflow_text, &read_module)?;
+    let Workflow { mut steps, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, devices: _ } = workflow::parse(&workflow_text, &read_module)?;
     let can_research = steps.iter().any(|s| s.def.role == Some(Role::Research));
     let has_acceptance = steps.iter().any(|s| s.def.role == Some(Role::Acceptance));
 
