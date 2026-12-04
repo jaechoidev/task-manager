@@ -428,8 +428,9 @@ fn a_lent_host_runs_its_share_and_one_report_comes_back() {
     let host = |flow: &str| history["outcomes"][flow][0]["host"].as_str().unwrap_or_default().to_string();
     assert_eq!([host(".maestro/a.yaml"), host(".maestro/c.yaml")], ["here", "m"], "{history}");
     assert_eq!(history["outcomes"][".maestro/c.yaml"][0]["passed"], true, "{history}");
-    // A whole share records one extra time for the Mac.
+    // A whole share records one extra time for the Mac, with the 2 simulators it used of the 3 offered.
     assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 1, "{history}");
+    assert_eq!(history["extra"]["m"][0]["slots"], 2, "{history}");
 }
 
 #[test]
@@ -629,6 +630,19 @@ fn a_large_extra_time_sends_no_share() {
     bench.lend_slots(1);
     let (output, text) = bench.run(FULL, &[]);
     assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 90 s each on 2 simulators\n"), "{text}");
+    assert!(stdout(&output).contains("full: m not used: the run ends sooner here\n"), "{text}");
+    assert!(!bench.log("log/ssh").iter().any(|call| call.ends_with(" run")), "{text}");
+}
+
+#[test]
+fn a_mac_that_would_end_the_run_later_is_not_used() {
+    let bench = Bench::new("extra-counted");
+    bench.history(&past_with_extra(r#"[{"seconds":180.0,"slots":1},{"seconds":180.0,"slots":1},{"seconds":180.0,"slots":1}]"#));
+    bench.lend_slots(1);
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not used: the run ends sooner here\n"), "{text}");
     assert!(stdout(&output).contains("full: 4 flows, about 90 s each on 2 simulators\n"), "{text}");
     assert!(!bench.log("log/ssh").iter().any(|call| call.ends_with(" run")), "{text}");
 }

@@ -397,6 +397,57 @@ pub fn split_weighted(flows: &[(String, f64)], speeds: &[f64], starts: &[f64]) -
     lists
 }
 
+/// What a lent Mac offers the split: how many simulators it has, how many
+/// times as long they take as this Mac's, and `extra[n]`, how much later
+/// each of them starts in a share of n simulators (`extra[0]` is unused).
+pub struct LentOffer {
+    pub slots: u32,
+    pub speed: f64,
+    pub extra: Vec<f64>,
+}
+
+/// How many of each lent Mac's simulators to use, so the run ends soonest.
+/// For one Mac at a time, in order, with the Macs after it at all their
+/// simulators, it tries each count from 0 up: a try offers that many, each
+/// starting at that count's extra time, and counts only when every one of
+/// them gets flows. It keeps the try whose longest simulator, start plus
+/// planned flow time, ends soonest. A tie goes to the smaller count.
+pub fn choose_lent(flows: &[(String, f64)], here: usize, offers: &[LentOffer]) -> Vec<u32> {
+    let seconds: BTreeMap<&str, f64> = flows.iter().map(|(file, seconds)| (file.as_str(), *seconds)).collect();
+    let mut counts: Vec<u32> = offers.iter().map(|offer| offer.slots).collect();
+    for mac in 0..offers.len() {
+        let mut best: Option<(f64, u32)> = None;
+        for n in 0..=offers[mac].slots {
+            counts[mac] = n;
+            // This Mac's simulators first, then each lent Mac's, as `run_flows` places them.
+            let mut owner: Vec<Option<usize>> = vec![None; here];
+            let mut speeds = vec![1.0; here];
+            let mut starts = vec![0.0; here];
+            for (of, offer) in offers.iter().enumerate() {
+                let start = offer.extra.get(counts[of] as usize).copied().unwrap_or(0.0);
+                for _ in 0..counts[of] {
+                    owner.push(Some(of));
+                    speeds.push(offer.speed);
+                    starts.push(start);
+                }
+            }
+            let lists = split_weighted(flows, &speeds, &starts);
+            if (0..lists.len()).any(|i| owner[i] == Some(mac) && lists[i].is_empty()) {
+                continue;
+            }
+            let longest = (0..lists.len())
+                .filter(|&i| !lists[i].is_empty())
+                .map(|i| starts[i] + lists[i].iter().map(|file| seconds.get(file.as_str()).copied().unwrap_or(0.0)).sum::<f64>() * speeds[i])
+                .fold(0.0, f64::max);
+            if best.is_none_or(|(soonest, _)| longest < soonest) {
+                best = Some((longest, n));
+            }
+        }
+        counts[mac] = best.map_or(0, |(_, n)| n);
+    }
+    counts
+}
+
 /// One report out of several reports' cases, each as it was. A flow that
 /// never ran has no case here: it says nothing about the code, and the
 /// engine carries into later rounds the flows this report says failed.
@@ -747,13 +798,24 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let wanted = flows.len() > opts.devices.len() && may_lend(std::env::var("FACTORY_SIMULATOR").ok().as_deref());
     let mut lent = if wanted { lend(&home, opts, label)? } else { Vec::new() };
 
-    // This Mac's devices come first, so ties go to them, then each lent Mac's slots.
-    let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
     // Each lent Mac's simulators take its learned factor times as long as this Mac's.
     let factors: Vec<f64> = lent.iter().map(|lent| history.factor(&lent.host.host)).collect();
-    // And they start later by its learned extra time: booting, installing,
-    // sending the results back and cleaning up, which this Mac's don't do.
-    let extras: Vec<f64> = lent.iter().map(|lent| history.extra(&lent.host.host, lent.slots)).collect();
+    // And they start later by its learned extra time, for as many of them
+    // as a share uses: booting, installing, sending the results back and
+    // cleaning up, which this Mac's don't do. The split uses as many as end
+    // the run soonest, maybe none.
+    let offers: Vec<LentOffer> = lent
+        .iter()
+        .zip(&factors)
+        .map(|(lent, &speed)| LentOffer { slots: lent.slots, speed, extra: (0..=lent.slots).map(|n| if n == 0 { 0.0 } else { history.extra(&lent.host.host, n) }).collect() })
+        .collect();
+    let counts = choose_lent(&timed, opts.devices.len(), &offers);
+    let extras: Vec<f64> = offers.iter().zip(&counts).map(|(offer, &count)| offer.extra[count as usize]).collect();
+    for (lent, _) in lent.iter().zip(&counts).filter(|(_, &count)| count == 0) {
+        note(opts, &format!("{label}: {} not used: the run ends sooner here", lent.host.host))?;
+    }
+    // This Mac's devices come first, so ties go to them, then the lent Macs' slots in use.
+    let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(counts.iter().enumerate().flat_map(|(h, &count)| (1..=count).map(move |slot| Place::Lent(h, slot)))).collect();
     let speeds: Vec<f64> = places
         .iter()
         .map(|place| match place {
@@ -1285,6 +1347,44 @@ mod tests {
         let names = |shards: Vec<Vec<String>>| shards.into_iter().map(|s| s.join(",")).collect::<Vec<_>>();
         assert_eq!(names(split_weighted(&flows, &[1.0, 1.5], &[])), vec!["a,c,e", "b,d"]);
         assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[])), vec!["a,d,e", "b,c"]);
+    }
+
+    fn equal(count: usize, seconds: f64) -> Vec<(String, f64)> {
+        (0..count).map(|i| (format!("f{i:02}"), seconds)).collect()
+    }
+
+    fn offer(slots: u32, extra: &[f64]) -> LentOffer {
+        LentOffer { slots, speed: 1.0, extra: std::iter::once(0.0).chain(extra.iter().copied()).collect() }
+    }
+
+    #[test]
+    fn a_small_run_uses_no_lent_simulator() {
+        // Four 30 s flows: two here end at 60 s, and any lent simulator starting at 50 s gets nothing.
+        assert_eq!(choose_lent(&equal(4, 30.0), 2, &[offer(3, &[50.0, 50.0, 90.0])]), vec![0]);
+    }
+
+    #[test]
+    fn a_middle_run_uses_two() {
+        // Twelve 30 s flows: none ends at 180 s, one at 150 s, two at 120 s, three at 150 s.
+        assert_eq!(choose_lent(&equal(12, 30.0), 2, &[offer(3, &[50.0, 50.0, 90.0])]), vec![2]);
+    }
+
+    #[test]
+    fn a_big_run_uses_all_three() {
+        assert_eq!(choose_lent(&equal(50, 44.0), 2, &[offer(3, &[50.0, 50.0, 90.0])]), vec![3]);
+    }
+
+    #[test]
+    fn a_tie_uses_fewer_lent_simulators() {
+        // 20, 10 and 10 s on two simulators here end at 20 s, the same as with one lent simulator that starts at once.
+        let flows = vec![("a".to_string(), 20.0), ("b".to_string(), 10.0), ("c".to_string(), 10.0)];
+        assert_eq!(choose_lent(&flows, 2, &[offer(1, &[0.0])]), vec![0]);
+    }
+
+    #[test]
+    fn each_lent_mac_gets_its_own_count() {
+        // The first Mac is quick to start and the second slow, so only the first is worth it.
+        assert_eq!(choose_lent(&equal(12, 30.0), 2, &[offer(2, &[50.0, 50.0]), offer(2, &[400.0, 400.0])]), vec![2, 0]);
     }
 
     #[test]
