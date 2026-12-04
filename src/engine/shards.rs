@@ -468,9 +468,19 @@ struct Lent {
     slots: u32,
     /// This Mac's probe, whose versions the share must match.
     ours: Probe,
-    _lock: lock::Held,
+    /// None once it is let go.
+    _lock: Option<lock::Held>,
     /// Says which run is using the Mac, for as long as this run holds it.
     _use: Option<remote::InUseMark>,
+}
+
+impl Lent {
+    /// Lets the Mac go before the run ends, so another run may borrow it:
+    /// its in-use mark first, then its lock.
+    fn let_go(&mut self) {
+        self._use = None;
+        self._lock = None;
+    }
 }
 
 /// The Macs in this machine's config that can take a share of this run,
@@ -526,7 +536,7 @@ fn lend(home: &Path, opts: &RunFlows, label: &str) -> Result<Vec<Lent>> {
                 if let Err(e) = &mark {
                     eprintln!("{} use was not noted: {e:#}", host.host);
                 }
-                lent.push(Lent { host, slots, ours: ours.clone(), _lock: lock, _use: mark.ok() });
+                lent.push(Lent { host, slots, ours: ours.clone(), _lock: Some(lock), _use: mark.ok() });
             }
             Err(why) => note(opts, &format!("{label}: {} not lent: {why}", host.host))?,
         }
@@ -683,7 +693,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let timed: Vec<(String, f64)> = flows.iter().map(|flow| (flow.clone(), history.expected_here(flow))).collect();
     let label = opts.step.as_deref().unwrap_or("flows");
     // With no more flows than devices here, every flow goes to one of them.
-    let lent = if flows.len() > opts.devices.len() { lend(&home, opts, label)? } else { Vec::new() };
+    let mut lent = if flows.len() > opts.devices.len() { lend(&home, opts, label)? } else { Vec::new() };
 
     // This Mac's devices come first, so ties go to them, then each lent Mac's slots.
     let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
@@ -729,6 +739,13 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     if let (Some(repo), Some(issue), Some(step)) = (&opts.repo, opts.issue, &opts.step) {
         let detail = std::iter::once(format!("running every flow on {}", plural(used.len(), "simulator"))).chain(lent_by.iter().cloned()).collect::<Vec<_>>().join(", ");
         state::Store::open(&home)?.set_stage(repo, issue, step, "running", Some(&detail))?;
+    }
+    // A lent Mac the split gave no flows is let go now, not when this run
+    // ends, so another run may borrow it while this one runs here.
+    for (h, idle) in lent.iter_mut().enumerate() {
+        if !used.iter().any(|&i| matches!(places[i], Place::Lent(of, _) if of == h)) {
+            idle.let_go();
+        }
     }
 
     // An earlier run's shard reports must not be read as this run's.

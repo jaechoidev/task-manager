@@ -624,6 +624,20 @@ fn a_large_extra_time_sends_no_share() {
 }
 
 #[test]
+fn a_lent_mac_given_no_flows_is_let_go_before_the_studio_runs() {
+    // The split gives the MacBook nothing, so another run may borrow it meanwhile.
+    let bench = Bench::new("extra-idle");
+    bench.history(&past_with_extra("[180.0,180.0,180.0]"));
+    bench.lend_slots(1);
+    let watch = bench.path("home/remote/m.use.json").display().to_string();
+    let (output, text) = bench.run(FULL, &[("STUB_WATCH", &watch)]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let watched = bench.log("log/watch");
+    assert_eq!(watched.len(), 2, "{watched:?}");
+    assert!(watched.iter().all(|line| line.ends_with(" absent")), "{watched:?}");
+}
+
+#[test]
 fn a_paused_host_is_not_contacted() {
     let bench = Bench::new("paused");
     bench.history(PAST);
