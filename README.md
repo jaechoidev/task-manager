@@ -646,7 +646,7 @@ Before a run, and before a change to the file is proposed, the engine checks tha
 | `./verify.sh --only [FLOW...]` | The build, every unit test in `Tests/` and each named flow pass. With no flow named, it runs no flows |
 | `./verify.sh --red FLOW...` | Each named flow is valid Maestro, runs, and fails |
 
-Exit code 75 means `verify.sh` couldn't run, as when a simulator is missing, so the engine stops the issue with its last output line as the reason and spends no fix round.
+Exit code 75 means `verify.sh` couldn't run, as when a simulator is missing, so the engine stops the issue and spends no fix round. The reason it gives is the last line `verify.sh` printed on stdout, so print the reason there. A reason printed only to stderr is used only when stdout is empty.
 
 `check/verify-flows` calls `--only` each round, with the issue's flows. `check/verify-full` calls plain `./verify.sh` once after the review. An older `verify.sh` from the template ignores `--only` and runs every flow, which is slow but not wrong.
 
