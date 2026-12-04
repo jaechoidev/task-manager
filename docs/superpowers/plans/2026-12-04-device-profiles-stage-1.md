@@ -75,7 +75,7 @@ fn devices_keep_their_order_and_folders() {
 }
 
 #[test]
-fn a_device_may_have_its_own_steps_and_folder() { /* a device with `workflow:` of develop + verify + review + full and `folder: flows/pad`: its steps are those four, the other device's are the top-level ones, and its folder is `flows/pad` */ }
+fn a_device_may_have_its_own_steps_and_folder() { /* a device with `workflow:` of develop + verify + review + full and `folder: .maestro/pad`: its steps are those four, the other device's are the top-level ones, and its folder is `.maestro/pad` */ }
 
 #[test]
 fn bad_profiles_are_refused() {

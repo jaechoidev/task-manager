@@ -1,6 +1,6 @@
 # Device profiles: one workflow per Apple device
 
-Status: approved by Jae, 2026-12-04. Not built yet.
+Status: approved by Jae, 2026-12-04. Stage 1 built on feat/device-profiles, not merged.
 
 ## Why
 
@@ -110,6 +110,7 @@ devices:
   - any other `maestro` device: `.maestro/<name>/`, such as `.maestro/ipad/`
   - an `xcuitest` device: `UITests/Acceptance/`
   - two `xcuitest` devices must set `folder` themselves
+- **A `maestro` device's `folder`** must be `.maestro` or a path under `.maestro/`, made of plain parts (ASCII letters, digits, `-`, `_` and `.`, never `.` or `..` alone). So every device's flows stay under the developer's lock on `.maestro/` and out of the accessibility ID check's code search, with no new code for either.
 - **`workflow`** is optional. Without it, the profile runs the top-level `workflow`. `on_fail`, `limits`, `github`, `judgment` and `summary` stay top-level and apply to every profile. A profile's step names must cover the ones `on_fail` names.
 - **The engine checks the profiles** when it loads `factory.yaml`:
   - a `maestro` profile runs no XCUITest module
@@ -163,7 +164,7 @@ Its modes stay `./verify.sh`, `--only FILE...` and `--red FILE...`, where each F
   - green: every named file ran at least one test, every test passed, and none was skipped
   - red: every named file ran at least one test, every test failed with a failure text containing `acceptance:`, and none passed or was skipped
   - zero tests for a named file fails, in both modes
-- **"Couldn't run" is its own exit code, 75.** `verify.sh` exits 75, with the reason on its last line, when it can't run the tests at all, which says nothing about the code. For the Mac that's:
+- **"Couldn't run" is its own exit code, 75.** `verify.sh` exits 75, with the reason as the last line it prints on stdout, when it can't run the tests at all, which says nothing about the code. For the Mac that's:
   - nobody logged in at the screen: the console user (`stat -f%Su /dev/console`) isn't the run's user
   - a run outside the screen session, such as `factory run` typed over SSH: `launchctl managername` isn't `Aqua`. Mac steps run only inside the Studio's screen session, which the service is (my call). Making them work from anywhere would mean starting every Mac test through a one-shot LaunchAgent, which this design doesn't need
   - `Failed to activate application` or `Timed out while enabling automation mode` in the test output
@@ -182,7 +183,7 @@ Its modes stay `./verify.sh`, `--only FILE...` and `--red FILE...`, where each F
 
 - **Plan checking reads `devices`** from the `factory.yaml` next to the plans, the same checkout it reads `.maestro/` from, which is `main` (my call). So a project's `devices` reach `main`, by a promote, before any plan uses a device label:
   - a project with one device: a device label is optional, and if given it must be that device
-  - a project with two or more: every issue has exactly one `device:` label, naming a listed device
+  - a project with two or more: every issue has exactly one `device:` label, naming a listed device, in each plan the check treats as changed, which in CI is each plan the pull request changes. In a plan it doesn't treat as changed, such as one merged before the project listed a second device, an issue with no device label is only a warning, and it runs on the first device. Two device labels, or one naming an unlisted device, are errors in any plan
   - each `flows` file name fits its issue's kind: `.yaml` for `maestro`, `Tests.swift` for `xcuitest`. A file without `new: true` must exist in that kind's folder
 - **`plans/README.md`** in the template documents `device:<name>` and the split rule.
 - **The `factory-plan` skill teaches the split:**
