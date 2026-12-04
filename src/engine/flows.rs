@@ -11,7 +11,7 @@ use serde_json::Value;
 /// the verify gate, and scripts could do anything.
 const FORBIDDEN: &[&str] = &["runScript", "evalScript"];
 
-/// A plain file name inside `.maestro/`, safe to hand to a shell.
+/// A plain file name inside a device's flow folder, safe to hand to a shell.
 pub fn safe_name(file: &str) -> bool {
     let stem_ok = |name: &str| {
         !name.is_empty()
@@ -21,9 +21,10 @@ pub fn safe_name(file: &str) -> bool {
     (file.ends_with(".yaml") || file.ends_with(".yml")) && stem_ok(file)
 }
 
-/// The path of a flow, relative to the repository root.
-pub fn path(file: &str) -> String {
-    format!(".maestro/{file}")
+/// The path of a flow in a device's folder, such as `.maestro/ipad`,
+/// relative to the repository root.
+pub fn path_in(folder: &str, file: &str) -> String {
+    format!("{folder}/{file}")
 }
 
 /// The value of one attribute in the inside of an XML start tag, with the
@@ -105,12 +106,12 @@ pub(crate) fn flow_name(text: &str) -> Option<String> {
     documents.first()?.get("name")?.as_str().map(|name| name.trim().to_string())
 }
 
-/// The flows in `<worktree>/.maestro/` that a report named, as repo paths,
-/// and the names that match none. A name matches a file by its name without
-/// the extension, or by the flow's `name:`. Only files that pass `safe_name`
-/// count, because the paths go into a shell command.
-pub fn files_named(worktree: &Path, names: &[String]) -> (Vec<String>, Vec<String>) {
-    let dir = worktree.join(".maestro");
+/// The flows directly in `<worktree>/<folder>/` that a report named, as repo
+/// paths, and the names that match none. A name matches a file by its name
+/// without the extension, or by the flow's `name:`. Only files that pass
+/// `safe_name` count, because the paths go into a shell command.
+pub fn files_named(worktree: &Path, folder: &str, names: &[String]) -> (Vec<String>, Vec<String>) {
+    let dir = worktree.join(folder);
     let mut files: Vec<(String, Option<String>)> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -131,8 +132,9 @@ pub fn files_named(worktree: &Path, names: &[String]) -> (Vec<String>, Vec<Strin
             let stem = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem);
             if stem == wanted || flow.as_deref() == Some(wanted) {
                 found = true;
-                if !paths.contains(&path(file)) {
-                    paths.push(path(file));
+                let path = path_in(folder, file);
+                if !paths.contains(&path) {
+                    paths.push(path);
                 }
             }
         }
@@ -283,12 +285,28 @@ appId: com.example.todotrial
         std::fs::write(dir.join(".maestro/b.yaml"), "appId: a.b\n---\n- launchApp\n").unwrap();
         std::fs::write(dir.join(".maestro/x.yaml"), "appId: a.b\nname: Swipe back\n---\n- launchApp\n").unwrap();
         let names = ["b", "Swipe back", "gone"].map(String::from);
-        let (paths, unmatched) = files_named(&dir, &names);
+        let (paths, unmatched) = files_named(&dir, ".maestro", &names);
         assert_eq!(paths, vec![".maestro/b.yaml", ".maestro/x.yaml"]);
         assert_eq!(unmatched, vec!["gone"]);
         // A file whose name is unsafe in a shell command is never matched.
         std::fs::write(dir.join(".maestro/it's.yaml"), "appId: a.b\n---\n- launchApp\n").unwrap();
-        assert_eq!(files_named(&dir, &["it's".to_string()]), (Vec::new(), vec!["it's".to_string()]));
+        assert_eq!(files_named(&dir, ".maestro", &["it's".to_string()]), (Vec::new(), vec!["it's".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_names_map_to_flow_files_in_the_devices_folder_only() {
+        let dir = std::env::temp_dir().join(format!("factory-flows-named-ipad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".maestro/ipad")).unwrap();
+        std::fs::write(dir.join(".maestro/a.yaml"), "appId: a.b\n---\n- launchApp\n").unwrap();
+        std::fs::write(dir.join(".maestro/ipad/b.yaml"), "appId: a.b\nname: Swipe back\n---\n- launchApp\n").unwrap();
+        let names = ["b", "Swipe back", "a"].map(String::from);
+        let (paths, unmatched) = files_named(&dir, ".maestro/ipad", &names);
+        // Found by its stem and by its name, once. The iPhone's flow is not the iPad's.
+        assert_eq!(paths, vec![".maestro/ipad/b.yaml"]);
+        assert_eq!(unmatched, vec!["a"]);
+        assert_eq!(path_in(".maestro/ipad", "b.yaml"), ".maestro/ipad/b.yaml");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -112,6 +112,9 @@ pub struct IssueRow {
     /// Set while the issue is parked: when to pick it up again, in seconds
     /// since 1970.
     pub wake_at: Option<u64>,
+    /// The device its last run picked, as `ipad`. None for a row from before
+    /// devices.
+    pub device: Option<String>,
 }
 
 /// A step that ran, as the database keeps it.
@@ -239,6 +242,11 @@ impl Store {
         if !has_wake {
             db.execute_batch("ALTER TABLE issues ADD COLUMN wake_at INTEGER")?;
         }
+        // Databases from before devices have no `device` column.
+        let has_device = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = 'device'")?.exists([])?;
+        if !has_device {
+            db.execute_batch("ALTER TABLE issues ADD COLUMN device TEXT")?;
+        }
         Ok(Store { db, log: home.join("requests.jsonl") })
     }
 
@@ -265,6 +273,12 @@ impl Store {
                  updated_at = excluded.updated_at",
             params![repo, number, plan, key, title, run_id, branch, worktree, base_sha, util::now()],
         )?;
+        Ok(())
+    }
+
+    /// Names the device a run picked, for the Schedule.
+    pub fn set_device(&self, repo: &str, number: u64, device: &str) -> Result<()> {
+        self.db.execute("UPDATE issues SET device = ?3 WHERE repo = ?1 AND number = ?2", params![repo, number, device])?;
         Ok(())
     }
 
@@ -347,7 +361,7 @@ impl Store {
 
     pub fn issues(&self) -> Result<Vec<IssueRow>> {
         let mut statement = self.db.prepare(
-            "SELECT repo, number, key, title, run_id, stage, status, head_sha, pr_url, failure, updated_at, wake_at
+            "SELECT repo, number, key, title, run_id, stage, status, head_sha, pr_url, failure, updated_at, wake_at, device
              FROM issues ORDER BY updated_at DESC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -364,6 +378,7 @@ impl Store {
                 failure: row.get(9)?,
                 updated_at: row.get(10)?,
                 wake_at: row.get(11)?,
+                device: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -426,6 +441,7 @@ mod tests {
         {
             let store = Store::open(&home).unwrap();
             store.start_issue("o/r", 4, "todo-v1", "shell", "Shell", "run1", "b", "/w", "abc").unwrap();
+            store.set_device("o/r", 4, "ipad").unwrap();
             store.set_stage("o/r", 4, "verify", "failed", Some("exit 65")).unwrap();
             let check = StepRecord {
                 ts: util::now(),
@@ -465,6 +481,7 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!((issues[0].stage.as_str(), issues[0].status.as_str()), ("verify", "failed"));
         assert_eq!(issues[0].failure.as_deref(), Some("exit 65"));
+        assert_eq!(issues[0].device.as_deref(), Some("ipad"));
         let steps = store.steps("o/r", 4, "run1").unwrap();
         assert_eq!((steps[0].verdict.as_str(), steps[0].round, steps[0].model.as_deref(), steps[0].answered_model.as_deref()), ("fail", 2, None, None));
         assert_eq!((steps[1].model.as_deref(), steps[1].answered_model.as_deref()), (Some("haiku"), Some("glm-5.3-flash")));

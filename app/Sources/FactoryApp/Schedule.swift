@@ -115,8 +115,7 @@ struct SchedulePane: View {
                 }
                 section("HOLDING A PLACE", project.running, in: project) { entry in
                     let waiting = entry.state == "waiting" && !(entry.waitsOn ?? "").isEmpty
-                    let detail = waiting ? "waiting for \(entry.waitsOn ?? "")" : ((entry.pass ?? 1) > 1 ? "pass \(entry.pass ?? 1)" : "")
-                    return (waiting ? .waiting : .running, entry.stage ?? "starting", detail, entry.since.map { duration(Double(max(0, schedule.now - $0))) } ?? "")
+                    return (waiting ? .waiting : .running, entry.stage ?? "starting", runningDetail(entry), entry.since.map { duration(Double(max(0, schedule.now - $0))) } ?? "")
                 }
                 section("PARKED", project.parked, in: project) { entry in
                     let until = entry.until.map { "until \(clockTime($0))" } ?? "until somebody has quota"

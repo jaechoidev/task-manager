@@ -887,6 +887,7 @@ mod tests {
             failure: None,
             updated_at: updated_at.into(),
             wake_at: None,
+            device: None,
         };
         // 2026-12-02T08:00:00Z
         let started = 1_796_198_400;

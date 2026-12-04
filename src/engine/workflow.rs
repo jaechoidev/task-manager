@@ -418,8 +418,6 @@ pub struct DeviceInfo {
 #[derive(Debug, Clone)]
 pub struct Device {
     pub info: DeviceInfo,
-    // Part of the device contract before the run takes a device's steps.
-    #[allow(dead_code)]
     pub steps: Vec<Step>,
 }
 
@@ -427,8 +425,6 @@ impl Workflow {
     /// The device an issue's labels pick: the one its `device:` label names,
     /// or the first device listed when it has none. An Err is the reason the
     /// issue can't run, for a person to read.
-    // Part of the device contract before the run picks devices with it.
-    #[allow(dead_code)]
     pub fn device_for(&self, labels: &[String]) -> std::result::Result<&Device, String> {
         let named: Vec<&str> = labels.iter().map(String::as_str).filter(|label| label.starts_with(DEVICE_LABEL)).collect();
         match named.as_slice() {

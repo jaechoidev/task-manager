@@ -262,6 +262,10 @@ case "$STUB_DEV" in
   outside-scope-first)
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
     if [ "$n" = 1 ]; then mkdir -p Other; echo x > Other/X.swift; else rm -rf Other; fi ;;
+  edits-an-ipad-flow)
+    # The first pass also adds a flow to the iPad's folder, which is locked.
+    printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+    if [ "$n" = 1 ]; then mkdir -p .maestro/ipad; printf 'appId: com.example.trial\n---\n- launchApp\n' > .maestro/ipad/extra.yaml; else rm -f .maestro/ipad/extra.yaml; fi ;;
   base-moves)
     # Someone else merges into dev while the first developer works.
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
@@ -484,6 +488,8 @@ echo "$*" >> "$STUB_DIR/verify.args"
 echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
 # Whether the engine offered its flows runner, one line per call.
 echo "${FACTORY_FLOWS_RUNNER:+runner}" >> "$STUB_DIR/verify.runner"
+# The device the engine named, one line per call.
+echo "$FACTORY_DEVICE $FACTORY_ACCEPTANCE $FACTORY_DEVICES $FACTORY_SIMULATOR $FACTORY_ACCEPTANCE_DIR" >> "$STUB_DIR/verify.device"
 # With STUB_FULL=runner, every full call hands the flows to that runner,
 # as app-template's verify.sh does once it has built the app.
 if [ $# -eq 0 ] && [ "$STUB_FULL" = "runner" ]; then
@@ -569,6 +575,14 @@ on_fail:
 
 const ISSUE_BODY: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"A.swift carries the marker\"]} -->\n\nAdd the file.\n\n## Scope\n\n- `Sources/`\n";
 
+/// The workflow of `Trial::new`: develop, verify and review, with
+/// `fix_rounds` rounds.
+fn plain_workflow(fix_rounds: u32) -> String {
+    format!(
+        "workflow:\n  - develop: {{ module: agent/dev, vendor: codex }}\n  - verify:  {{ module: check/verify }}\n  - review:  {{ module: agent/review, vendor: claude }}\non_fail:\n  verify: develop\n  review: develop\nlimits:\n  fix_rounds: {fix_rounds}\n"
+    )
+}
+
 /// One issue of a multi-issue trial: number, key, scope, labels, blocked by.
 type IssueSpec<'a> = (u64, &'a str, &'a str, &'a [&'a str], &'a [u64]);
 
@@ -591,10 +605,7 @@ impl Trial {
     /// A repository with a remote, a `dev` default branch and a workflow that
     /// allows `fix_rounds` rounds.
     fn new(name: &str, fix_rounds: u32) -> Trial {
-        let workflow = format!(
-            "workflow:\n  - develop: {{ module: agent/dev, vendor: codex }}\n  - verify:  {{ module: check/verify }}\n  - review:  {{ module: agent/review, vendor: claude }}\non_fail:\n  verify: develop\n  review: develop\nlimits:\n  fix_rounds: {fix_rounds}\n"
-        );
-        Trial::build(name, &workflow, ISSUE_BODY)
+        Trial::build(name, &plain_workflow(fix_rounds), ISSUE_BODY)
     }
 
     fn build(name: &str, workflow: &str, issue_body: &str) -> Trial {
@@ -717,6 +728,15 @@ impl Trial {
     /// Runs `factory run 7` all the way to GitHub, which answers as `github` says.
     fn run_to_github(&self, dev: &str, github: &str, flags: &[&str]) -> (Output, String) {
         self.factory(flags, &[("STUB_DEV", dev), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", github)])
+    }
+
+    /// Puts these labels on issue 7, and keeps the rest of it.
+    fn with_labels(self, labels: &[&str]) -> Trial {
+        let file = self.dir.join("stub/issue.json");
+        let mut issue: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        issue["labels"] = serde_json::json!(labels);
+        fs::write(&file, issue.to_string()).unwrap();
+        self
     }
 
     /// Replaces the single issue with several. Each entry is
@@ -1263,6 +1283,75 @@ fn an_old_workflow_tells_the_agents_every_round_runs_every_flow() {
     let review = trial.stub("claude.prompt.1");
     assert!(review.contains("This round ran every flow in `.maestro/`."), "{review}");
     assert!(!review.contains("whole suite"), "{review}");
+}
+
+/// A project that lists the iPhone, then the iPad, with issue 7 labelled
+/// for the iPad.
+fn ipad_trial(name: &str) -> Trial {
+    let devices = "devices:\n  ios:  { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n";
+    Trial::build(name, &format!("{}{devices}", plain_workflow(3)), ISSUE_BODY).with_labels(&["device:ipad"])
+}
+
+#[test]
+fn a_project_without_devices_runs_as_ios() {
+    let trial = Trial::new("no-devices", 3);
+    let (output, text) = trial.run("fix-on-second", "approve");
+    assert!(output.status.success(), "{text}");
+    assert_eq!(trial.stub("verify.device").lines().count(), 2, "{text}");
+    assert!(trial.stub("verify.device").lines().all(|line| line == "ios maestro ios iphone .maestro"), "{}", trial.stub("verify.device"));
+    assert!(text.contains("device: ios (maestro, iPhone simulators)"), "{text}");
+}
+
+#[test]
+fn an_ipad_issue_runs_the_ipad_profile() {
+    // factory.yaml lists ios then ipad, and issue #7 carries device:ipad.
+    // The run opens its pull request, with no github block to wait on.
+    let trial = ipad_trial("ipad");
+    let (output, text) = trial.factory(&[], &[("STUB_DEV", "fix-on-second"), ("STUB_REVIEW", "approve")]);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(trial.stub("verify.device").lines().count(), 2, "{text}");
+    assert!(trial.stub("verify.device").lines().all(|line| line == "ipad maestro ios,ipad ipad .maestro/ipad"), "{}", trial.stub("verify.device"));
+    assert!(text.contains("device: ipad (maestro, iPad simulators)"), "{text}");
+    // The developer and the reviewer are told the device and its folder.
+    let developer = trial.stub("codex.prompt.1");
+    assert!(developer.contains("This issue is for the ipad device. Its acceptance flows are in `.maestro/ipad/`."), "{developer}");
+    assert!(developer.contains("runs every flow in `.maestro/ipad/` each round."), "{developer}");
+    let reviewer = trial.stub("claude.prompt.1");
+    assert!(reviewer.contains("runs flows in `.maestro/ipad/`"), "{reviewer}");
+    assert!(reviewer.contains("This round ran every flow in `.maestro/ipad/`."), "{reviewer}");
+    // The pull request names the device, before the scope gate.
+    let body = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(body.contains("`\n- Device: ipad, flows in `.maestro/ipad/`\n- Scope gate: passed"), "{body}");
+}
+
+#[test]
+fn an_issue_for_an_unlisted_device_stops_before_any_step() {
+    // A project without devices, and issue #7 carries device:macos.
+    let trial = Trial::new("unlisted-device", 3).with_labels(&["device:macos"]);
+    let (output, text) = trial.run("fix-on-second", "approve");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("FAILED before any step: device:macos isn't in factory.yaml's devices (ios)"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "", "no agent ran");
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]));
+    // No worktree and no run files.
+    assert!(!trial.dir.join("home/worktrees/o__r/issue-7").exists(), "{text}");
+    assert!(!trial.dir.join("home/runs/o__r/issue-7").exists(), "{text}");
+}
+
+#[test]
+fn a_developer_edit_to_an_ipad_flow_is_sent_back() {
+    // The developer's first pass also writes .maestro/ipad/extra.yaml.
+    let trial = ipad_trial("ipad-locked");
+    let (output, text) = trial.run("edits-an-ipad-flow", "approve");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("passed after 1 fix round(s)"), "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("at the `develop` step"), "{prompt}");
+    assert!(prompt.contains("locked-flows gate") && prompt.contains(".maestro/ipad/extra.yaml"), "{prompt}");
+    // The rejected pass was never committed, and no commit holds the flow.
+    assert_eq!(trial.commits(), vec!["feat(a): attempt 1"]);
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert_eq!(trial.git(&worktree, &["log", "--format=%s", "origin/dev..HEAD", "--", ".maestro"]), "");
 }
 
 /// Rounds run the issue's flows, and the full suite runs once after review.
@@ -2214,15 +2303,9 @@ fn full_workflow() -> String {
     "workflow:\n  - research: { module: agent/research, vendor: claude }\n  - develop:  { module: agent/dev, vendor: codex }\n  - verify:   { module: check/verify }\n  - review:   { module: agent/review, vendor: claude }\non_fail:\n  verify: develop\n  review: develop\ngithub:\n  review_check: review\nsummary: { module: agent/summary, vendor: claude }\njudgment: { module: judgment/stuck, vendor: claude }\nlimits:\n  fix_rounds: 0\n".to_string()
 }
 
-fn labelled(trial: &Trial, labels: &[&str]) {
-    let issue = serde_json::json!({ "number": 7, "state": "open", "title": "Add the file", "body": ISSUE_BODY, "labels": labels });
-    fs::write(trial.dir.join("stub/issue.json"), issue.to_string()).unwrap();
-}
-
 #[test]
 fn an_issue_that_asks_for_research_gets_notes_before_anyone_develops() {
-    let trial = Trial::build("research", &full_workflow(), ISSUE_BODY);
-    labelled(&trial, &["needs-research"]);
+    let trial = Trial::build("research", &full_workflow(), ISSUE_BODY).with_labels(&["needs-research"]);
     let (output, text) = trial.run_to_github("right-first-time", "green", &[]);
     assert!(output.status.success(), "{text}");
     assert_eq!(trial.pushed(), vec!["docs(research): notes for #7", "feat(a): attempt 1"]);
@@ -2264,8 +2347,7 @@ fn research_is_skipped_unless_asked_for_and_must_name_its_sources() {
     assert_eq!(trial.stub("claude.roles"), "review\nsummary");
     assert!(trial.stub("codex.prompt.1").contains("None was needed for this issue."));
 
-    let trial = Trial::build("research-bare", &full_workflow(), ISSUE_BODY);
-    labelled(&trial, &["needs-research"]);
+    let trial = Trial::build("research-bare", &full_workflow(), ISSUE_BODY).with_labels(&["needs-research"]);
     let (output, text) = trial.factory(&[], &[("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_RESEARCH", "no-sources"), ("STUB_JUDGE", "escalate")]);
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("must list its sources under `## Sources`"), "{text}");
