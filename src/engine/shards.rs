@@ -153,39 +153,23 @@ pub struct History {
     /// Files from before lending have none.
     #[serde(default)]
     pub outcomes: BTreeMap<String, Vec<Outcome>>,
+    /// Each lent Mac's extra times from before they were counted, in
+    /// seconds, by its name. This engine only reads them, and keeps them as
+    /// bare numbers so an older engine can still read the file.
+    #[serde(default)]
+    pub extra: BTreeMap<String, Vec<f64>>,
     /// Each lent Mac's last extra times, by its name: how much longer than
     /// this Mac's own simulators a share of it took beyond its flows, and
-    /// how many simulators it used. Files from before the extra time have
-    /// none.
+    /// how many simulators it used. An older engine ignores this field.
     #[serde(default)]
-    pub extra: BTreeMap<String, Vec<ExtraTime>>,
+    pub extra_counted: BTreeMap<String, Vec<ExtraTime>>,
 }
 
-/// One share's extra time, in seconds, and how many lent simulators the
-/// share used. Entries from before the count was kept are bare numbers,
-/// with no count.
+/// One share's extra time, in seconds, and how many lent simulators it used.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
-#[serde(from = "ExtraTimeFile")]
 pub struct ExtraTime {
     pub seconds: f64,
-    pub slots: Option<u32>,
-}
-
-/// The two shapes an extra time has in the history file.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ExtraTimeFile {
-    Bare(f64),
-    Counted { seconds: f64, slots: Option<u32> },
-}
-
-impl From<ExtraTimeFile> for ExtraTime {
-    fn from(file: ExtraTimeFile) -> ExtraTime {
-        match file {
-            ExtraTimeFile::Bare(seconds) => ExtraTime { seconds, slots: None },
-            ExtraTimeFile::Counted { seconds, slots } => ExtraTime { seconds, slots },
-        }
-    }
+    pub slots: u32,
 }
 
 /// Where a flow ran, `here` or the lent Mac's name, whether it passed, and
@@ -289,10 +273,10 @@ impl History {
     /// Adds a lent Mac's extra time from one share of `slots` simulators,
     /// keeping the last five of each count.
     pub fn record_extra(&mut self, host: &str, slots: u32, seconds: f64) {
-        let times = self.extra.entry(host.to_string()).or_default();
-        times.push(ExtraTime { seconds, slots: Some(slots) });
-        while times.iter().filter(|time| time.slots == Some(slots)).count() > KEPT {
-            if let Some(oldest) = times.iter().position(|time| time.slots == Some(slots)) {
+        let times = self.extra_counted.entry(host.to_string()).or_default();
+        times.push(ExtraTime { seconds, slots });
+        while times.iter().filter(|time| time.slots == slots).count() > KEPT {
+            if let Some(oldest) = times.iter().position(|time| time.slots == slots) {
                 times.remove(oldest);
             }
         }
@@ -301,12 +285,12 @@ impl History {
     /// How much later a lent Mac's simulators start than this Mac's, in
     /// seconds, for a share of `slots` simulators: the median of that
     /// count's kept extra times once it has three, else the median of all
-    /// the Mac's kept ones once there are three, else 0. Always between 0
-    /// and 180 s.
+    /// the Mac's kept ones, counted or from before, once there are three,
+    /// else 0. Always between 0 and 180 s.
     pub fn extra(&self, host: &str, slots: u32) -> f64 {
-        let Some(times) = self.extra.get(host) else { return 0.0 };
-        let counted: Vec<f64> = times.iter().filter(|time| time.slots == Some(slots)).map(|time| time.seconds).collect();
-        let all: Vec<f64> = times.iter().map(|time| time.seconds).collect();
+        let times = self.extra_counted.get(host).map(Vec::as_slice).unwrap_or(&[]);
+        let counted: Vec<f64> = times.iter().filter(|time| time.slots == slots).map(|time| time.seconds).collect();
+        let all: Vec<f64> = times.iter().map(|time| time.seconds).chain(self.extra.get(host).into_iter().flatten().copied()).collect();
         let median = if counted.len() >= EXTRA_SHARES {
             median(&counted)
         } else if all.len() >= EXTRA_SHARES {
@@ -1287,7 +1271,7 @@ mod tests {
             history.record_extra("m", 2, seconds);
         }
         history.record_extra("m", 3, 500.0);
-        let twos: Vec<f64> = history.extra["m"].iter().filter(|e| e.slots == Some(2)).map(|e| e.seconds).collect();
+        let twos: Vec<f64> = history.extra_counted["m"].iter().filter(|e| e.slots == 2).map(|e| e.seconds).collect();
         assert_eq!(twos, [400.0, 400.0, 10.0, 20.0, 30.0]);
         assert_eq!(history.extra("m", 2), 30.0);
         let mut quick = History::default();
@@ -1303,15 +1287,35 @@ mod tests {
     }
 
     #[test]
+    fn the_previous_engine_still_reads_a_file_this_one_wrote() {
+        // The History of the engine before counts, which an engine rolled back to would load.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Previous {
+            flows: BTreeMap<String, Vec<f64>>,
+            #[serde(default)]
+            outcomes: BTreeMap<String, Vec<Outcome>>,
+            #[serde(default)]
+            extra: BTreeMap<String, Vec<f64>>,
+        }
+        let mut history: History = serde_json::from_str(r#"{"flows":{"a":[10.0]},"extra":{"m":[54.0]}}"#).unwrap();
+        history.record_extra("m", 2, 50.0);
+        let text = serde_json::to_string(&history).unwrap();
+        let previous: Previous = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(previous.flows["a"], vec![10.0]);
+        assert_eq!(previous.extra["m"], vec![54.0]);
+    }
+
+    #[test]
     fn an_older_history_counts_for_every_count() {
         let history: History = serde_json::from_str(r#"{"flows":{},"extra":{"m":[54.0,48.5,90.9]}}"#).unwrap();
         assert_eq!(history.extra("m", 2), 54.0);
         assert_eq!(history.extra("m", 3), 54.0);
         let mut history = history;
         history.record_extra("m", 2, 50.0);
-        let text = serde_json::to_string(&history.extra["m"]).unwrap();
-        assert!(text.ends_with(r#"{"seconds":50.0,"slots":2}]"#), "{text}");
-        assert!(text.starts_with("[{\"seconds\":54.0"), "{text}");
+        // The old ones stay as they were, and the new one is counted beside them.
+        assert_eq!(history.extra["m"], vec![54.0, 48.5, 90.9]);
+        assert_eq!(serde_json::to_string(&history.extra_counted["m"]).unwrap(), r#"[{"seconds":50.0,"slots":2}]"#);
     }
 
     #[test]
