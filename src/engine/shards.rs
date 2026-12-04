@@ -788,7 +788,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     for (share, (result, clock, took)) in shares.iter().zip(sent) {
         let host = &share.lent.host.host;
         // Where the share's time went, kept in the engine's log.
-        note(opts, &remote::timing_line(label, host, took.as_secs_f64(), &clock, result.as_ref().ok()))?;
+        note(opts, &remote::timing_line(label, host, took.as_secs_f64(), &clock, result.as_ref().ok(), Some(here_took.as_secs_f64())))?;
         let status = match result {
             Ok(status) => status,
             Err(why) => {

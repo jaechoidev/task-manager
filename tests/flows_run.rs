@@ -435,7 +435,8 @@ fn a_lent_run_logs_its_share_timing() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     let out = stdout(&output);
     let line = out.lines().find(|line| line.starts_with("full: m's share took ")).unwrap_or_else(|| panic!("no timing line in {text}"));
-    for part in [": payload ", ", boot and install ", ", flows ", ", results back ", ", cleanup "] {
+    // The stub Mac's `top` says 82% idle.
+    for part in [": payload ", ", boot and install ", ", flows ", ", results back ", " KB over ", ", cleanup ", ", lowest CPU idle 82%", " after this Mac's own"] {
         assert!(line.contains(part), "{line}");
     }
 }

@@ -484,6 +484,10 @@ pub fn send_share(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Pat
 pub struct ShareClock {
     /// When the payload's `tar` had written all of it to `ssh`.
     pub payload_sent: Option<f64>,
+    /// When the first byte of the results came from `ssh`.
+    pub results_first_byte: Option<f64>,
+    /// How many bytes of results this Mac passed on to `tar`.
+    pub results_bytes: u64,
     /// When the results' `tar` had unpacked all of them. It stops at the
     /// archive's end, without waiting for `ssh`.
     pub results_unpacked: Option<f64>,
@@ -493,11 +497,15 @@ pub struct ShareClock {
 
 /// The share's timing line for the step's output, with the parts it can
 /// compute: `<label>: <host>'s share took <total> s: payload <a> s, boot
-/// and install <b> s, flows <c> s, results back <d> s, cleanup <e> s`,
-/// where cleanup is the end of results back. Each part's two
-/// ends come from one Mac's clock, except results back, which is this
-/// Mac's total less how long the lent Mac took to start sending them.
-pub fn timing_line(label: &str, host: &str, total: f64, clock: &ShareClock, status: Option<&Status>) -> String {
+/// and install <b> s, flows <c> s, results back <d> s (<size> over <g> s),
+/// cleanup <e> s, lowest CPU idle <i>%, ended <h> s after this Mac's own`,
+/// where cleanup is the end of results back, and `<g>` is from the
+/// results' first byte to their last unpacked. Each part's two ends come
+/// from one Mac's clock, except results back, which is this Mac's total
+/// less how long the lent Mac took to start sending them. The lowest CPU
+/// idle is the lent Mac's during its flows. The last part compares the
+/// share with this Mac's own simulators, which took `here_took`.
+pub fn timing_line(label: &str, host: &str, total: f64, clock: &ShareClock, status: Option<&Status>, here_took: Option<f64>) -> String {
     let secs = |seconds: f64| seconds.max(0.0).round() as u64;
     let mut parts: Vec<String> = clock.payload_sent.map(|sent| format!("payload {} s", secs(sent))).into_iter().collect();
     if let Some(status) = status {
@@ -511,16 +519,57 @@ pub fn timing_line(label: &str, host: &str, total: f64, clock: &ShareClock, stat
             parts.push(format!("flows {} s", secs(ended - first)));
         }
         if let Some(results) = status.results_started {
-            parts.push(format!("results back {} s", secs(total - results)));
+            let arrival = match (clock.results_first_byte, clock.results_unpacked) {
+                (Some(first), Some(unpacked)) => format!(" ({} over {} s)", size(clock.results_bytes), secs(unpacked - first)),
+                _ => String::new(),
+            };
+            parts.push(format!("results back {} s{arrival}", secs(total - results)));
         }
         // The end of results back: from the results arriving here to `ssh`
         // ending, while the lent Mac shuts its simulators down.
         if let Some(unpacked) = clock.results_unpacked {
             parts.push(format!("cleanup {} s", secs(clock.ssh_exited - unpacked)));
         }
+        parts.push(format!("lowest CPU idle {}%", status.min_idle));
+    }
+    if let Some(here) = here_took {
+        let (gap, when) = if total >= here { (total - here, "after") } else { (here - total, "before") };
+        parts.push(format!("ended {} s {when} this Mac's own", secs(gap)));
     }
     let parts = if parts.is_empty() { String::new() } else { format!(": {}", parts.join(", ")) };
     format!("{label}: {host}'s share took {} s{parts}", secs(total))
+}
+
+/// A size in bytes for the timing line: whole kilobytes of 1000 bytes
+/// under a megabyte, then megabytes of 1,000,000 bytes to one decimal.
+fn size(bytes: u64) -> String {
+    if bytes < 1_000_000 {
+        format!("{} KB", (bytes as f64 / 1000.0).round() as u64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    }
+}
+
+/// Copies `from` to `to` until `from` ends or either fails, and says when
+/// the first byte was read, in seconds since `began`, and how many bytes
+/// were passed on. Dropping `from` when done tells `ssh` nobody reads.
+fn pass_on<R: Read, W: Write>(mut from: R, mut to: W, began: Instant) -> (Option<f64>, u64) {
+    let (mut first, mut bytes) = (None, 0u64);
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        first.get_or_insert_with(|| since(began));
+        if to.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+        bytes += read as u64;
+    }
+    (first, bytes)
 }
 
 /// `send_share`'s work, until `ends`.
@@ -552,7 +601,13 @@ fn exchange(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flo
             .spawn()
             .map_err(|e| not_started("tar", e))?,
     );
-    let mut unpack = Ended(Command::new("/usr/bin/tar").arg("-xf").arg("-").arg("-C").arg(results_dir).stdin(from_ssh).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| not_started("tar", e))?);
+    let mut unpack = Ended(Command::new("/usr/bin/tar").arg("-xf").arg("-").arg("-C").arg(results_dir).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| not_started("tar", e))?);
+    let Some(to_tar) = unpack.0.stdin.take() else {
+        return Err("tar gave no pipe".to_string());
+    };
+    // The results pass through this Mac, so their size and first byte are known.
+    // It ends when `ssh`'s output ends or `tar` stops reading.
+    let passing = thread::spawn(move || pass_on(from_ssh, to_tar, began));
 
     let status = watch_until(&mut connection.0, ends, || {
         let ended = |child: &mut Ended, at: &mut Option<f64>| {
@@ -567,6 +622,11 @@ fn exchange(home: &Path, host: &RemoteHost, manifest: &Manifest, app: &Path, flo
     // Whatever came back before the end is unpacked, so a status that came is read.
     if wait_until(&mut unpack.0, Instant::now() + UNPACKING).is_some() && clock.results_unpacked.is_none() {
         clock.results_unpacked = Some(since(began));
+    }
+    // Both ends are done by now, so this can't wait long. A panicked copy leaves both unset.
+    if let Ok((first, bytes)) = passing.join() {
+        clock.results_first_byte = first;
+        clock.results_bytes = bytes;
     }
     let last = said.recv_timeout(AFTER_SSH).unwrap_or_default();
     let Some(status) = status else {
@@ -1630,14 +1690,34 @@ mod tests {
     fn the_timing_line_has_each_part_it_can_compute() {
         let slot = |slot, started: f64, ended| SlotStatus { slot, exit: "0".into(), report: true, booted: Some(started - 4.0), installed: Some(started - 1.0), maestro_started: Some(started), maestro_ended: Some(ended) };
         let status = Status { slots: vec![slot(1, 20.0, 450.0), slot(2, 26.0, 466.0)], busy_seconds: 0, min_idle: 80, unpacked: Some(2.0), results_started: Some(470.0) };
-        let clock = ShareClock { payload_sent: Some(9.0), results_unpacked: Some(481.0), ssh_exited: 482.0 };
-        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&status)), "full: m's share took 482 s: payload 9 s, boot and install 24 s, flows 446 s, results back 12 s, cleanup 1 s");
-        assert_eq!(timing_line("full", "m", 482.0, &clock, None), "full: m's share took 482 s: payload 9 s");
-        // A lent Mac on an older factory sends no phase times, so the line has the Studio's parts only.
+        let clock = ShareClock { payload_sent: Some(9.0), results_first_byte: Some(478.0), results_bytes: 2_100_000, results_unpacked: Some(481.0), ssh_exited: 482.0 };
+        assert_eq!(
+            timing_line("full", "m", 482.0, &clock, Some(&status), Some(444.0)),
+            "full: m's share took 482 s: payload 9 s, boot and install 24 s, flows 446 s, results back 12 s (2.1 MB over 3 s), cleanup 1 s, lowest CPU idle 80%, ended 38 s after this Mac's own"
+        );
+        assert_eq!(timing_line("full", "m", 482.0, &clock, None, None), "full: m's share took 482 s: payload 9 s");
+        // A lent Mac on an older factory sends no phase times, so the line has the Studio's parts and its load.
         let older: Status = serde_json::from_str(r#"{"slots":[{"slot":1,"exit":"0","report":true}],"busy_seconds":20,"min_idle":41}"#).unwrap();
-        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&older)), "full: m's share took 482 s: payload 9 s, cleanup 1 s");
-        let lost = ShareClock { payload_sent: None, results_unpacked: None, ssh_exited: 3.0 };
-        assert_eq!(timing_line("full", "m", 3.4, &lost, None), "full: m's share took 3 s");
+        assert_eq!(timing_line("full", "m", 482.0, &clock, Some(&older), None), "full: m's share took 482 s: payload 9 s, cleanup 1 s, lowest CPU idle 41%");
+        let lost = ShareClock { ssh_exited: 3.0, ..ShareClock::default() };
+        assert_eq!(timing_line("full", "m", 3.4, &lost, None, None), "full: m's share took 3 s");
+        assert_eq!(timing_line("full", "m", 3.4, &lost, None, Some(60.0)), "full: m's share took 3 s: ended 57 s before this Mac's own");
+    }
+
+    #[test]
+    fn results_are_passed_on_and_counted() {
+        let mut out = Vec::new();
+        let (first, bytes) = pass_on(&b"results"[..], &mut out, Instant::now());
+        assert_eq!((out.as_slice(), bytes), (&b"results"[..], 7));
+        assert!(first.is_some_and(|at| at >= 0.0));
+        assert_eq!(pass_on(&b""[..], Vec::new(), Instant::now()), (None, 0));
+    }
+
+    #[test]
+    fn a_size_is_in_kilobytes_or_megabytes() {
+        assert_eq!(size(10_240), "10 KB");
+        assert_eq!(size(2_100_000), "2.1 MB");
+        assert_eq!(size(0), "0 KB");
     }
 
     #[test]
