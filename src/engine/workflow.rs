@@ -807,8 +807,14 @@ fn profiles<'a>(devices: Option<&'a Devices>, errors: &mut Vec<String>) -> Vec<(
         let folder = match (&spec.folder, acceptance) {
             (Some(given), _) => {
                 let folder = given.trim_end_matches('/');
-                if folder.split('/').any(|part| matches!(part, "" | "." | "..")) {
-                    problem(format!("folder is '{given}': use a plain path inside the project, such as flows/ipad"));
+                match acceptance {
+                    AcceptanceKind::Maestro if !maestro_folder(folder) => problem(format!(
+                        "a maestro device's folder must be {MAESTRO_FOLDER} or under {MAESTRO_FOLDER}/, named with letters, digits, -, _ and . only, such as {MAESTRO_FOLDER}/ipad. It is '{given}'"
+                    )),
+                    AcceptanceKind::Xcuitest if folder.split('/').any(|part| matches!(part, "" | "." | "..")) => {
+                        problem(format!("folder is '{given}': use a plain path inside the project, such as {XCUITEST_FOLDER}"))
+                    }
+                    _ => {}
                 }
                 folder.to_string()
             }
@@ -820,6 +826,16 @@ fn profiles<'a>(devices: Option<&'a Devices>, errors: &mut Vec<String>) -> Vec<(
         found.push((DeviceInfo { name: name.clone(), acceptance, simulator, folder }, spec.workflow.as_deref()));
     }
     found
+}
+
+/// Whether a `maestro` device's folder, without its trailing slash, is
+/// `.maestro` or a folder under it. Only there do the developer's flow lock
+/// and the ID search's exclusion cover it. Its names are plain, so its paths
+/// are safe inside a shell command's single quotes.
+fn maestro_folder(folder: &str) -> bool {
+    let mut parts = folder.split('/');
+    parts.next() == Some(MAESTRO_FOLDER)
+        && parts.all(|part| !matches!(part, "" | "." | "..") && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
 }
 
 /// Loads a module the engine calls itself, outside the sequence of steps:
@@ -1204,7 +1220,7 @@ workflow:
   ipad:
     acceptance: maestro
     simulator: ipad
-    folder: flows/pad
+    folder: .maestro/pad
     workflow:
       - develop: {{ module: agent/dev, vendor: claude }}
       - verify:  {{ module: check/verify }}
@@ -1217,10 +1233,10 @@ workflow:
         let own = [("develop", "agent/dev", Some(Vendor::Claude)), ("verify", "check/verify", None), ("review", "agent/review", Some(Vendor::Codex)), ("full", "check/verify-full", None)];
         assert_eq!(chain(&workflow.devices[1].steps), own.map(|(name, module, vendor)| (name.to_string(), module.to_string(), vendor)));
         assert_eq!(chain(&workflow.devices[0].steps), chain(&workflow.steps));
-        assert_eq!(workflow.devices[1].info.folder, "flows/pad");
+        assert_eq!(workflow.devices[1].info.folder, ".maestro/pad");
         // A folder is kept without its trailing slash.
-        let slash = text.replace("folder: flows/pad", "folder: flows/pad/");
-        assert_eq!(device_list(&slash).unwrap()[1].folder, "flows/pad");
+        let slash = text.replace("folder: .maestro/pad", "folder: .maestro/pad/");
+        assert_eq!(device_list(&slash).unwrap()[1].folder, ".maestro/pad");
     }
 
     #[test]
@@ -1249,7 +1265,8 @@ workflow:
             ("  Big-Pad: { acceptance: maestro, simulator: ipad }\n", "devices.Big-Pad: a device name"),
             ("  ios: { acceptance: maestro, simulator: iphone, colour: red }\n", "unknown field"),
             ("  ios: { acceptance: espresso, simulator: iphone }\n", "devices.ios: acceptance is 'espresso'"),
-            ("  ios: { acceptance: maestro, simulator: iphone, folder: ../flows }\n", "devices.ios: folder"),
+            ("  ios: { acceptance: maestro, simulator: iphone, folder: ../flows }\n", "devices.ios: a maestro device's folder must be .maestro or under .maestro/"),
+            ("  mac: { acceptance: xcuitest, folder: ../UITests }\n", "devices.mac: folder is '../UITests': use a plain path inside the project, such as UITests/Acceptance"),
             ("  mac: { acceptance: xcuitest }\n  macmini: { acceptance: xcuitest }\n", "devices.macmini: with more than one xcuitest device, each needs its own folder"),
             ("  ios: { acceptance: maestro, simulator: iphone }\n  ios: { acceptance: maestro, simulator: ipad }\n", "devices.ios: the device is listed twice"),
             ("  ios: { simulator: iphone }\n", "devices.ios: missing field `acceptance`"),
@@ -1261,6 +1278,22 @@ workflow:
             // Plan checking reads the same rules, without the modules.
             let error = device_list(&text).unwrap_err().to_string();
             assert!(error.contains(wanted), "{devices}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_maestro_devices_folder_is_maestro_or_under_it() {
+        // The `.maestro/` lock and the ID search's exclusion cover every
+        // device's flows only there, and its names go inside single quotes.
+        let profile = |folder: &str| format!("{SCOPED}devices:\n  ios: {{ acceptance: maestro, simulator: iphone }}\n  pad: {{ acceptance: maestro, simulator: ipad, folder: \"{folder}\" }}\n");
+        for (folder, kept) in [(".maestro/pad", ".maestro/pad"), (".maestro", ".maestro"), (".maestro/pad/", ".maestro/pad"), (".maestro/i-pad_2.v", ".maestro/i-pad_2.v")] {
+            assert_eq!(device_list(&profile(folder)).unwrap()[1].folder, kept, "{folder}");
+            assert_eq!(parse(&profile(folder), &builtin).unwrap().devices[1].info.folder, kept, "{folder}");
+        }
+        for folder in ["flows/pad", ".maestro/it's", ".maestro/pad flows", ".maestrox/pad", "/.maestro/pad", ".maestro//pad", ".maestro/../flows", ".maestro/./pad"] {
+            let error = device_list(&profile(folder)).unwrap_err().to_string();
+            assert!(error.contains("devices.pad: a maestro device's folder must be .maestro or under .maestro/"), "{folder}: {error}");
+            assert!(error.contains(&format!("It is '{folder}'")), "{folder}: {error}");
         }
     }
 
