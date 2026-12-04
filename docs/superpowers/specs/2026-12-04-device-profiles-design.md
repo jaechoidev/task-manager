@@ -1,6 +1,6 @@
 # Device profiles: one workflow per Apple device
 
-Status: draft for Jae, 2026-12-04. Not built yet.
+Status: approved by Jae, 2026-12-04. Not built yet.
 
 ## Why
 
