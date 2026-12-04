@@ -153,11 +153,39 @@ pub struct History {
     /// Files from before lending have none.
     #[serde(default)]
     pub outcomes: BTreeMap<String, Vec<Outcome>>,
-    /// Each lent Mac's last extra times, in seconds, by its name: how much
-    /// longer than this Mac's own simulators a share of it took beyond its
-    /// flows. Files from before the extra time have none.
+    /// Each lent Mac's last extra times, by its name: how much longer than
+    /// this Mac's own simulators a share of it took beyond its flows, and
+    /// how many simulators it used. Files from before the extra time have
+    /// none.
     #[serde(default)]
-    pub extra: BTreeMap<String, Vec<f64>>,
+    pub extra: BTreeMap<String, Vec<ExtraTime>>,
+}
+
+/// One share's extra time, in seconds, and how many lent simulators the
+/// share used. Entries from before the count was kept are bare numbers,
+/// with no count.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(from = "ExtraTimeFile")]
+pub struct ExtraTime {
+    pub seconds: f64,
+    pub slots: Option<u32>,
+}
+
+/// The two shapes an extra time has in the history file.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExtraTimeFile {
+    Bare(f64),
+    Counted { seconds: f64, slots: Option<u32> },
+}
+
+impl From<ExtraTimeFile> for ExtraTime {
+    fn from(file: ExtraTimeFile) -> ExtraTime {
+        match file {
+            ExtraTimeFile::Bare(seconds) => ExtraTime { seconds, slots: None },
+            ExtraTimeFile::Counted { seconds, slots } => ExtraTime { seconds, slots },
+        }
+    }
 }
 
 /// Where a flow ran, `here` or the lent Mac's name, whether it passed, and
@@ -258,21 +286,35 @@ impl History {
         median(&ratios).clamp(0.5, 3.0)
     }
 
-    /// Adds a lent Mac's extra time from one share, keeping the last five.
-    pub fn record_extra(&mut self, host: &str, seconds: f64) {
+    /// Adds a lent Mac's extra time from one share of `slots` simulators,
+    /// keeping the last five of each count.
+    pub fn record_extra(&mut self, host: &str, slots: u32, seconds: f64) {
         let times = self.extra.entry(host.to_string()).or_default();
-        times.push(seconds);
-        keep_last(times);
+        times.push(ExtraTime { seconds, slots: Some(slots) });
+        while times.iter().filter(|time| time.slots == Some(slots)).count() > KEPT {
+            if let Some(oldest) = times.iter().position(|time| time.slots == Some(slots)) {
+                times.remove(oldest);
+            }
+        }
     }
 
     /// How much later a lent Mac's simulators start than this Mac's, in
-    /// seconds: the median of its kept extra times, between 0 and 180 s.
-    /// 0 until three shares have one.
-    pub fn extra(&self, host: &str) -> f64 {
-        match self.extra.get(host) {
-            Some(times) if times.len() >= EXTRA_SHARES => median(times).clamp(0.0, EXTRA_MAX),
-            _ => 0.0,
-        }
+    /// seconds, for a share of `slots` simulators: the median of that
+    /// count's kept extra times once it has three, else the median of all
+    /// the Mac's kept ones once there are three, else 0. Always between 0
+    /// and 180 s.
+    pub fn extra(&self, host: &str, slots: u32) -> f64 {
+        let Some(times) = self.extra.get(host) else { return 0.0 };
+        let counted: Vec<f64> = times.iter().filter(|time| time.slots == Some(slots)).map(|time| time.seconds).collect();
+        let all: Vec<f64> = times.iter().map(|time| time.seconds).collect();
+        let median = if counted.len() >= EXTRA_SHARES {
+            median(&counted)
+        } else if all.len() >= EXTRA_SHARES {
+            median(&all)
+        } else {
+            return 0.0;
+        };
+        median.clamp(0.0, EXTRA_MAX)
     }
 
     /// A flow's expected time on this Mac: the median of its passed times
@@ -711,7 +753,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let factors: Vec<f64> = lent.iter().map(|lent| history.factor(&lent.host.host)).collect();
     // And they start later by its learned extra time: booting, installing,
     // sending the results back and cleaning up, which this Mac's don't do.
-    let extras: Vec<f64> = lent.iter().map(|lent| history.extra(&lent.host.host)).collect();
+    let extras: Vec<f64> = lent.iter().map(|lent| history.extra(&lent.host.host, lent.slots)).collect();
     let speeds: Vec<f64> = places
         .iter()
         .map(|place| match place {
@@ -869,7 +911,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             let theirs: Vec<Option<&str>> = lent_reports.iter().map(|report| Some(report.as_str())).collect();
             let ours: Vec<Option<&str>> = here_reports.iter().map(Option::as_deref).collect();
             if let Some(extra) = run_extra(took.as_secs_f64(), &theirs, here_took.as_secs_f64(), &ours) {
-                history.record_extra(host, extra);
+                history.record_extra(host, share.manifest.slots.len() as u32, extra);
             }
         }
     }
@@ -1159,29 +1201,55 @@ mod tests {
     }
 
     #[test]
-    fn a_macs_extra_time_needs_three_shares_and_stays_between_0_and_180() {
+    fn each_count_learns_its_own_extra_time() {
         let mut history = History::default();
-        assert_eq!(history.extra("m"), 0.0);
-        history.record_extra("m", 70.0);
-        history.record_extra("m", 90.0);
-        assert_eq!(history.extra("m"), 0.0);
-        history.record_extra("m", 200.0);
-        assert_eq!(history.extra("m"), 90.0);
-        for seconds in [80.0, 60.0, 75.0] {
-            history.record_extra("m", seconds);
+        assert_eq!(history.extra("m", 2), 0.0);
+        for seconds in [54.0, 48.5, 50.0] {
+            history.record_extra("m", 2, seconds);
         }
-        // The last five are 90, 200, 80, 60 and 75.
-        assert_eq!(history.extra["m"], vec![90.0, 200.0, 80.0, 60.0, 75.0]);
-        assert_eq!(history.extra("m"), 80.0);
-        let mut slow = History::default();
+        assert_eq!(history.extra("m", 2), 50.0);
+        for seconds in [90.9, 93.5] {
+            history.record_extra("m", 3, seconds);
+        }
+        // Count 3 has only two, so it borrows the median of all five.
+        assert_eq!(history.extra("m", 3), 54.0);
+        history.record_extra("m", 3, 92.0);
+        assert_eq!(history.extra("m", 3), 92.0);
+        assert_eq!(history.extra("m", 2), 50.0);
+    }
+
+    #[test]
+    fn each_count_keeps_its_last_five_and_stays_between_0_and_180() {
+        let mut history = History::default();
+        for seconds in [400.0, 400.0, 400.0, 10.0, 20.0, 30.0] {
+            history.record_extra("m", 2, seconds);
+        }
+        history.record_extra("m", 3, 500.0);
+        let twos: Vec<f64> = history.extra["m"].iter().filter(|e| e.slots == Some(2)).map(|e| e.seconds).collect();
+        assert_eq!(twos, [400.0, 400.0, 10.0, 20.0, 30.0]);
+        assert_eq!(history.extra("m", 2), 30.0);
         let mut quick = History::default();
         for _ in 0..3 {
-            slow.record_extra("m", 400.0);
-            quick.record_extra("m", -20.0);
+            quick.record_extra("m", 1, -20.0);
         }
-        assert_eq!(slow.extra("m"), 180.0);
-        assert_eq!(quick.extra("m"), 0.0);
-        assert_eq!(quick.extra["m"], vec![-20.0, -20.0, -20.0]);
+        assert_eq!(quick.extra("m", 1), 0.0);
+        let mut slow = History::default();
+        for _ in 0..3 {
+            slow.record_extra("m", 1, 400.0);
+        }
+        assert_eq!(slow.extra("m", 1), 180.0);
+    }
+
+    #[test]
+    fn an_older_history_counts_for_every_count() {
+        let history: History = serde_json::from_str(r#"{"flows":{},"extra":{"m":[54.0,48.5,90.9]}}"#).unwrap();
+        assert_eq!(history.extra("m", 2), 54.0);
+        assert_eq!(history.extra("m", 3), 54.0);
+        let mut history = history;
+        history.record_extra("m", 2, 50.0);
+        let text = serde_json::to_string(&history.extra["m"]).unwrap();
+        assert!(text.ends_with(r#"{"seconds":50.0,"slots":2}]"#), "{text}");
+        assert!(text.starts_with("[{\"seconds\":54.0"), "{text}");
     }
 
     #[test]
@@ -1207,7 +1275,7 @@ mod tests {
     fn an_older_history_still_loads() {
         let history: History = serde_json::from_str(r#"{"flows":{"a":[10.0]},"outcomes":{"a":[{"host":"m","passed":true}]}}"#).unwrap();
         assert_eq!(history.factor("m"), 1.0);
-        assert_eq!(history.extra("m"), 0.0);
+        assert_eq!(history.extra("m", 2), 0.0);
         assert_eq!(history.expected_here("a"), 10.0);
     }
 
