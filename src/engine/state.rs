@@ -112,6 +112,9 @@ pub struct IssueRow {
     /// Set while the issue is parked: when to pick it up again, in seconds
     /// since 1970.
     pub wake_at: Option<u64>,
+    /// The device its last run picked, as `ipad`. None for a row from before
+    /// devices.
+    pub device: Option<String>,
 }
 
 /// A step that ran, as the database keeps it.
@@ -196,6 +199,26 @@ fn backfill_answered_model(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Adds a column to `issues` when the database is from before it.
+fn add_issue_column(db: &Connection, column: &str, kind: &str) -> Result<()> {
+    let has = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = ?1")?.exists([column])?;
+    if !has {
+        alter_issues(db, column, kind)?;
+    }
+    Ok(())
+}
+
+/// Two processes that open an older database at once, such as the
+/// `schedule` and `serve` agents after an upgrade, can both find a column
+/// missing. The second one's ALTER then finds it there, which is what both
+/// wanted.
+fn alter_issues(db: &Connection, column: &str, kind: &str) -> Result<()> {
+    match db.execute_batch(&format!("ALTER TABLE issues ADD COLUMN {column} {kind}")) {
+        Err(e) if e.to_string().starts_with("duplicate column name") => Ok(()),
+        other => Ok(other?),
+    }
+}
+
 pub struct Store {
     db: Connection,
     log: PathBuf,
@@ -234,11 +257,10 @@ impl Store {
             db.execute_batch("ALTER TABLE steps ADD COLUMN answered_model TEXT")?;
             backfill_answered_model(&db)?;
         }
-        // Databases from before parking have no `wake_at` column.
-        let has_wake = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = 'wake_at'")?.exists([])?;
-        if !has_wake {
-            db.execute_batch("ALTER TABLE issues ADD COLUMN wake_at INTEGER")?;
-        }
+        // Databases from before parking have no `wake_at` column, and those
+        // from before devices no `device` column.
+        add_issue_column(&db, "wake_at", "INTEGER")?;
+        add_issue_column(&db, "device", "TEXT")?;
         Ok(Store { db, log: home.join("requests.jsonl") })
     }
 
@@ -265,6 +287,12 @@ impl Store {
                  updated_at = excluded.updated_at",
             params![repo, number, plan, key, title, run_id, branch, worktree, base_sha, util::now()],
         )?;
+        Ok(())
+    }
+
+    /// Names the device a run picked, for the Schedule.
+    pub fn set_device(&self, repo: &str, number: u64, device: &str) -> Result<()> {
+        self.db.execute("UPDATE issues SET device = ?3 WHERE repo = ?1 AND number = ?2", params![repo, number, device])?;
         Ok(())
     }
 
@@ -347,7 +375,7 @@ impl Store {
 
     pub fn issues(&self) -> Result<Vec<IssueRow>> {
         let mut statement = self.db.prepare(
-            "SELECT repo, number, key, title, run_id, stage, status, head_sha, pr_url, failure, updated_at, wake_at
+            "SELECT repo, number, key, title, run_id, stage, status, head_sha, pr_url, failure, updated_at, wake_at, device
              FROM issues ORDER BY updated_at DESC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -364,6 +392,7 @@ impl Store {
                 failure: row.get(9)?,
                 updated_at: row.get(10)?,
                 wake_at: row.get(11)?,
+                device: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -426,6 +455,7 @@ mod tests {
         {
             let store = Store::open(&home).unwrap();
             store.start_issue("o/r", 4, "todo-v1", "shell", "Shell", "run1", "b", "/w", "abc").unwrap();
+            store.set_device("o/r", 4, "ipad").unwrap();
             store.set_stage("o/r", 4, "verify", "failed", Some("exit 65")).unwrap();
             let check = StepRecord {
                 ts: util::now(),
@@ -465,11 +495,30 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!((issues[0].stage.as_str(), issues[0].status.as_str()), ("verify", "failed"));
         assert_eq!(issues[0].failure.as_deref(), Some("exit 65"));
+        assert_eq!(issues[0].device.as_deref(), Some("ipad"));
         let steps = store.steps("o/r", 4, "run1").unwrap();
         assert_eq!((steps[0].verdict.as_str(), steps[0].round, steps[0].model.as_deref(), steps[0].answered_model.as_deref()), ("fail", 2, None, None));
         assert_eq!((steps[1].model.as_deref(), steps[1].answered_model.as_deref()), (Some("haiku"), Some("glm-5.3-flash")));
         let log = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
         assert!(log.contains("\"module\":\"check/verify\"") && log.contains("\"answered_model\":\"glm-5.3-flash\""));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_column_another_process_just_added_is_not_an_error() {
+        // Two processes open an older database at once. Both find no
+        // `device` column, and the second one's ALTER comes after the first.
+        let home = std::env::temp_dir().join(format!("factory-state-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let store = Store::open(&home).unwrap();
+        for (column, kind) in [("device", "TEXT"), ("wake_at", "INTEGER")] {
+            alter_issues(&store.db, column, kind).unwrap();
+        }
+        // Any other failure still counts.
+        let error = alter_issues(&store.db, "extra", "TEXT CHECK (").unwrap_err().to_string();
+        assert!(error.contains("incomplete input"), "{error}");
+        drop(store);
+        Store::open(&home).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 

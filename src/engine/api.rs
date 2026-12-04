@@ -100,6 +100,7 @@ fn issue_json(store: &Store, row: &IssueRow) -> Result<Value> {
         "status": row.status,
         "waits_on": waits_on,
         "pass": pass,
+        "device": row.device,
         "run_id": row.run_id,
         "head_sha": row.head_sha,
         "pr_url": row.pr_url,
@@ -250,7 +251,7 @@ fn schedule_json(home: &Path, store: &Store) -> Result<Value> {
         let number = entry.get("number").and_then(Value::as_u64).unwrap_or(0);
         if let (Some(row), Some(object)) = (rows.iter().find(|row| row.repo == repo && row.number == number), entry.as_object_mut()) {
             let issue = issue_json(store, row)?;
-            for field in ["state", "stage", "pass"] {
+            for field in ["state", "stage", "pass", "device"] {
                 object.insert(field.into(), issue[field].clone());
             }
             // A waiting issue's own reason is not replaced.
@@ -1009,6 +1010,7 @@ mod tests {
 
         // A scheduler with one issue running, one waiting and one parked.
         store.start_issue("o/r", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        store.set_device("o/r", 7, "ipad").unwrap();
         step(&store, 7, "develop", Some("chatgpt"), "replied", 0);
         store.set_stage("o/r", 7, "verify", "waiting", Some("a free simulator: all 2 are in use by other issues")).unwrap();
         store.start_issue("o/r", 9, "trial", "c", "Park it", "run1", "b", "/w", "abc").unwrap();
@@ -1042,6 +1044,8 @@ mod tests {
         let running = &project["running"][0];
         assert_eq!((running["number"].as_u64(), running["since"].as_u64(), running["stage"].as_str(), running["state"].as_str()), (Some(7), Some(1_000), Some("verify"), Some("waiting")));
         assert_eq!(running["waits_on"], "a free simulator: all 2 are in use by other issues");
+        // The device its run picked, and none for a row from before devices.
+        assert_eq!((running["device"].as_str(), &project["parked"][0]["device"]), (Some("ipad"), &Value::Null));
         // An issue that never ran has only the scheduler's word.
         assert_eq!(project["waiting"][0]["waits_on"], "this project's limit of 1 at once");
         assert_eq!(project["waiting"][0].get("stage"), None);

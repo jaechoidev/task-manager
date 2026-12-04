@@ -10,8 +10,10 @@
 
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+
+use super::workflow::{device_list, SimulatorKind};
 
 // The numbers below come from one measurement: the trial app's verify on a
 // 12-core, 96 GB M2 Max, run 1, 2 and 3 at once on separate simulators. See
@@ -264,10 +266,10 @@ pub fn pools_of(proposal: &Proposal, providers: &[String]) -> BTreeMap<String, u
     pools
 }
 
-/// The name of the simulator that belongs to a slot. A repository's
-/// `verify.sh` looks for this name.
+/// The name of the iPhone simulator that belongs to a slot. A repository's
+/// `verify.sh` looks for this name, and a lent Mac's pool is iPhones.
 pub fn simulator_name(slot: u32) -> String {
-    format!("factory-sim-{slot}")
+    SimulatorKind::Iphone.slot_name(slot)
 }
 
 /// `simctl`'s answer as JSON.
@@ -286,29 +288,107 @@ pub fn pick_runtime(keys: &[String]) -> Option<String> {
     keys.iter().filter(|key| runtime_version(key).as_ref() == Some(&newest)).min_by_key(|key| key.len()).cloned()
 }
 
-/// Makes sure the simulators for `count` slots exist and have been used
-/// once. A simulator's first boot indexes and migrates for minutes, which
-/// must not happen in the middle of a run. Returns what it did, per slot.
-pub fn prepare_simulators(count: u32) -> Result<Vec<String>> {
+/// The runtime to make `kind` simulators on. iPhones go on `pick_runtime`'s.
+/// iPads go on the iPhone pool's, so that both test the same iOS, or on
+/// `pick_runtime`'s when there is no pool yet. A pool on two iOS versions
+/// is refused: which one the iPads follow is for a person to settle.
+pub fn runtime_for(devices: &serde_json::Value, kind: SimulatorKind) -> Result<String> {
+    let lists = devices.get("devices").and_then(|d| d.as_object()).ok_or_else(|| anyhow!("simctl listed no devices"))?;
+    let keys: Vec<String> = lists.keys().cloned().collect();
+    let newest = || pick_runtime(&keys).ok_or_else(|| anyhow!("no iOS simulator runtime is installed"));
+    if kind == SimulatorKind::Iphone {
+        return newest();
+    }
+    let holds_pool = |list: &serde_json::Value| list.as_array().into_iter().flatten().any(|d| d.get("name").and_then(|n| n.as_str()).is_some_and(super::remote::is_pool));
+    let pool: Vec<String> = lists.iter().filter(|(key, list)| runtime_version(key).is_some() && holds_pool(list)).map(|(key, _)| key.clone()).collect();
+    let versions: BTreeSet<Vec<u64>> = pool.iter().filter_map(|key| runtime_version(key)).collect();
+    if versions.len() > 1 {
+        let named: Vec<String> = versions.iter().map(|v| format!("iOS {}", v.iter().map(u64::to_string).collect::<Vec<_>>().join("."))).collect();
+        bail!(
+            "the iPhone pool, factory-sim-N, is on {}, so the iPads can't follow it. Delete the ones on the older iOS, or all of them, with `xcrun simctl delete <UDID>`. `factory capacity --prepare` then makes them again, on the newest iOS",
+            named.join(" and ")
+        );
+    }
+    match pick_runtime(&pool) {
+        Some(runtime) => Ok(runtime),
+        None => newest(),
+    }
+}
+
+/// The device types in `types`, `simctl`'s list, that the runtime `runtime`
+/// supports, by its `supportedDeviceTypes` in `simctl`'s list of runtimes.
+/// Empty when that runtime isn't listed.
+pub fn supported_types(types: &[serde_json::Value], runtimes: &serde_json::Value, runtime: &str) -> Vec<serde_json::Value> {
+    let identifier = |t: &serde_json::Value| t.get("identifier").and_then(|i| i.as_str()).map(str::to_string);
+    let supported: BTreeSet<String> = runtimes
+        .get("runtimes")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+        .find(|r| r.get("identifier").and_then(|i| i.as_str()) == Some(runtime))
+        .and_then(|r| r.get("supportedDeviceTypes")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(identifier)
+        .collect();
+    types.iter().filter(|t| identifier(t).is_some_and(|id| supported.contains(&id))).cloned().collect()
+}
+
+/// What a `kind` simulator is: `iPhone` or `iPad`, as device types start.
+fn family(kind: SimulatorKind) -> &'static str {
+    match kind {
+        SimulatorKind::Iphone => "iPhone",
+        SimulatorKind::Ipad => "iPad",
+    }
+}
+
+/// The identifier of the device type to make a `kind` simulator of, from
+/// `simctl`'s list of device types: a plain current model, `iPhone 17` or
+/// `iPad Pro 11-inch (M5)`, or the newest of its kind when that model is
+/// not there. Newest is made for the latest iOS, its `minRuntimeVersion`,
+/// and of equals the last listed: Xcode has listed them newest first and
+/// oldest first. None when no device type is of that kind.
+pub fn device_type_for(types: &[serde_json::Value], kind: SimulatorKind) -> Option<String> {
+    let wanted = match kind {
+        SimulatorKind::Iphone => "iPhone 17",
+        SimulatorKind::Ipad => "iPad Pro 11-inch (M5)",
+    };
+    let name = |t: &serde_json::Value| t.get("name").and_then(|n| n.as_str()).map(str::to_string);
+    let made_for = |t: &&serde_json::Value| t.get("minRuntimeVersion").and_then(|v| v.as_u64()).unwrap_or(0);
+    types
+        .iter()
+        .find(|t| name(t).as_deref() == Some(wanted))
+        .or_else(|| types.iter().filter(|t| name(t).is_some_and(|n| n.starts_with(family(kind)))).max_by_key(made_for))
+        .and_then(|t| t.get("identifier")?.as_str().map(str::to_string))
+}
+
+/// Whether any of these `factory.yaml` texts lists a device on iPad
+/// simulators. A text that doesn't parse lists none.
+pub fn wants_ipad(texts: &[String]) -> bool {
+    texts.iter().any(|text| device_list(text).is_ok_and(|devices| devices.iter().any(|device| device.simulator == Some(SimulatorKind::Ipad))))
+}
+
+/// Makes sure the `kind` simulators for `count` slots exist and have been
+/// used once. A simulator's first boot indexes and migrates for minutes,
+/// which must not happen in the middle of a run. Returns what it did, per slot.
+pub fn prepare_simulators(count: u32, kind: SimulatorKind) -> Result<Vec<String>> {
     let devices = simctl_json("devices")?;
     let lists = devices.get("devices").and_then(|d| d.as_object()).ok_or_else(|| anyhow!("simctl listed no devices"))?;
     let existing = |name: &str| -> Option<String> {
         lists.values().filter_map(|list| list.as_array()).flatten().find(|d| d.get("name").and_then(|n| n.as_str()) == Some(name)).and_then(|d| d.get("udid")?.as_str().map(str::to_string))
     };
-    let keys: Vec<String> = lists.keys().cloned().collect();
-    let runtime = pick_runtime(&keys).ok_or_else(|| anyhow!("no iOS simulator runtime is installed"))?;
+    let runtime = runtime_for(&devices, kind)?;
     let types = simctl_json("devicetypes")?;
-    let type_list = types.get("devicetypes").and_then(|d| d.as_array()).cloned().unwrap_or_default();
-    let named = |wanted: &str| type_list.iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(wanted));
-    // A plain current iPhone. Any iPhone will do when that model is not there.
-    let device_type = named("iPhone 17")
-        .or_else(|| type_list.iter().rev().find(|t| t.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.starts_with("iPhone"))))
-        .and_then(|t| t.get("identifier")?.as_str().map(str::to_string))
-        .ok_or_else(|| anyhow!("no iPhone device type is installed"))?;
+    let mut type_list = types.get("devicetypes").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    // The iPhone pool's runtime may be older than the newest device types.
+    if kind == SimulatorKind::Ipad {
+        type_list = supported_types(&type_list, &simctl_json("runtimes")?, &runtime);
+    }
+    let device_type = device_type_for(&type_list, kind).ok_or_else(|| anyhow!("no {} device type for {runtime} is installed", family(kind)))?;
 
     let mut done = Vec::new();
     for slot in 1..=count {
-        let name = simulator_name(slot);
+        let name = kind.slot_name(slot);
         if existing(&name).is_some() {
             println!("  {name}: already there");
             done.push(format!("{name}: already there"));
@@ -550,6 +630,86 @@ mod tests {
             .collect();
         assert_eq!(pick_runtime(&keys).as_deref(), Some("com.apple.CoreSimulator.SimRuntime.iOS-27-2"));
         assert_eq!(pick_runtime(&["com.apple.CoreSimulator.SimRuntime.tvOS-27-2".to_string()]), None);
+    }
+
+    #[test]
+    fn each_kind_picks_its_device_type() {
+        let types = |names: &[&str]| -> Vec<serde_json::Value> { names.iter().map(|name| serde_json::json!({"name": name, "identifier": format!("id {name}")})).collect() };
+        let all = types(&["iPhone 16", "iPhone 17", "iPad mini (A17 Pro)", "iPad Pro 11-inch (M5)"]);
+        assert_eq!(device_type_for(&all, SimulatorKind::Iphone).as_deref(), Some("id iPhone 17"));
+        assert_eq!(device_type_for(&all, SimulatorKind::Ipad).as_deref(), Some("id iPad Pro 11-inch (M5)"));
+        // Without that model, and no versions to tell the newest, the last of its kind listed.
+        let older = types(&["iPad (A16)", "iPhone 16", "iPhone 16 Pro", "iPad mini (A17 Pro)"]);
+        assert_eq!(device_type_for(&older, SimulatorKind::Ipad).as_deref(), Some("id iPad mini (A17 Pro)"));
+        assert_eq!(device_type_for(&older, SimulatorKind::Iphone).as_deref(), Some("id iPhone 16 Pro"));
+        // With no iPad, none.
+        assert_eq!(device_type_for(&types(&["iPhone 16", "iPhone 17"]), SimulatorKind::Ipad), None);
+    }
+
+    #[test]
+    fn ipads_go_on_the_iphone_pools_runtime() {
+        const OLD: &str = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+        const NEW: &str = "com.apple.CoreSimulator.SimRuntime.iOS-27-2";
+        let devices = |lists: &[(&str, &str)]| -> serde_json::Value {
+            let lists: Vec<String> = lists.iter().map(|(key, names)| format!(r#""{key}":[{}]"#, names.split(',').filter(|n| !n.is_empty()).map(|n| format!(r#"{{"name":"{n}"}}"#)).collect::<Vec<_>>().join(","))).collect();
+            serde_json::from_str(&format!(r#"{{"devices":{{{}}}}}"#, lists.join(","))).unwrap()
+        };
+        // The iPhone pool kept on 26.5 with 27.2 installed: iPads go on 26.5.
+        // New iPhones still go on the newest, as before.
+        let kept = devices(&[(OLD, "factory-sim-1,factory-sim-2"), (NEW, "iPhone 17,factory-ipad-1")]);
+        assert_eq!(runtime_for(&kept, SimulatorKind::Ipad).unwrap(), OLD);
+        assert_eq!(runtime_for(&kept, SimulatorKind::Iphone).unwrap(), NEW);
+        // With no iPhone pool, the newest.
+        let none = devices(&[(OLD, "iPhone 16"), (NEW, "")]);
+        assert_eq!(runtime_for(&none, SimulatorKind::Ipad).unwrap(), NEW);
+        // On the plain and a device-specific runtime of one iOS, the plain one.
+        let one_ios = devices(&[(NEW, "factory-sim-1"), ("com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4", "factory-sim-2"), (OLD, "")]);
+        assert_eq!(runtime_for(&one_ios, SimulatorKind::Ipad).unwrap(), NEW);
+        // On two iOS versions, it's refused, naming both.
+        let mixed = devices(&[(OLD, "factory-sim-1"), (NEW, "factory-sim-2")]);
+        let error = runtime_for(&mixed, SimulatorKind::Ipad).unwrap_err().to_string();
+        // New iPhones go on the newest iOS, so deleting those would only
+        // bring them back there.
+        assert_eq!(
+            error,
+            "the iPhone pool, factory-sim-N, is on iOS 26.5 and iOS 27.2, so the iPads can't follow it. Delete the ones on the older iOS, or all of them, with `xcrun simctl delete <UDID>`. `factory capacity --prepare` then makes them again, on the newest iOS"
+        );
+        // No iOS runtime at all.
+        assert!(runtime_for(&devices(&[("com.apple.CoreSimulator.SimRuntime.tvOS-27-2", "")]), SimulatorKind::Ipad).is_err());
+    }
+
+    #[test]
+    fn an_ipad_is_of_a_type_its_runtime_supports() {
+        // Newest first, as Xcode 27.2 lists them. A version is major << 16 | minor << 8.
+        let types: Vec<serde_json::Value> = [("iPad Pro 11-inch (M5)", "M5", 26 << 16), ("iPad mini (A17 Pro)", "A17", 18 << 16 | 1 << 8), ("iPad Air 11-inch (M3)", "M3", 18 << 16 | 3 << 8), ("iPad (6th generation)", "6TH", 11 << 16 | 3 << 8), ("iPhone 16", "P16", 18 << 16)]
+            .iter()
+            .map(|(name, id, min)| serde_json::json!({"name": name, "identifier": id, "minRuntimeVersion": min}))
+            .collect();
+        let supports = |ids: &[&str]| ids.iter().map(|id| serde_json::json!({"identifier": id})).collect::<Vec<_>>();
+        let runtimes = serde_json::json!({"runtimes": [
+            {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-4", "supportedDeviceTypes": supports(&["A17", "M3", "6TH", "P16"])},
+            {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2", "supportedDeviceTypes": supports(&["M5", "A17", "M3", "P16"])}]});
+        // iOS 18.4 doesn't run the M5: the newest iPad it does, wherever it is listed.
+        let old = supported_types(&types, &runtimes, "com.apple.CoreSimulator.SimRuntime.iOS-18-4");
+        assert_eq!(old.iter().filter_map(|t| t["identifier"].as_str()).collect::<Vec<_>>(), ["A17", "M3", "6TH", "P16"]);
+        assert_eq!(device_type_for(&old, SimulatorKind::Ipad).as_deref(), Some("M3"));
+        let new = supported_types(&types, &runtimes, "com.apple.CoreSimulator.SimRuntime.iOS-27-2");
+        assert_eq!(device_type_for(&new, SimulatorKind::Ipad).as_deref(), Some("M5"));
+        // A runtime that isn't listed supports nothing.
+        assert!(supported_types(&types, &runtimes, "com.apple.CoreSimulator.SimRuntime.iOS-99-0").is_empty());
+    }
+
+    #[test]
+    fn only_a_project_listing_an_ipad_wants_ipads() {
+        let plain = "workflow:\n  - develop: { module: agent/develop }\n".to_string();
+        let ios = "devices:\n  ios: { acceptance: maestro, simulator: iphone }\n".to_string();
+        let ipad = "devices:\n  ios: { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n".to_string();
+        assert!(!wants_ipad(&[plain.clone(), ios.clone()]));
+        assert!(wants_ipad(&[plain, ios, ipad]));
+        // A file that doesn't parse, even one naming an iPad, wants none.
+        let broken = "devices: [\n".to_string();
+        let invalid = "devices:\n  iPad: { acceptance: maestro, simulator: ipad }\n".to_string();
+        assert!(!wants_ipad(&[broken, invalid]));
     }
 
     #[test]

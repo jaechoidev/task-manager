@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{Config, RemoteHost};
 use super::remote::{self, Manifest, Probe, ShareClock, SlotFlows, Status};
+use super::workflow::SimulatorKind;
 use super::{flows, lock, state, util};
 
 /// How many past times and outcomes of a flow the history keeps.
@@ -483,6 +484,13 @@ impl Lent {
     }
 }
 
+/// Whether a run on this kind of simulator, `FACTORY_SIMULATOR`, may
+/// borrow a lent Mac's, which are iPhones. A run that names none is an
+/// iPhone run, as every run was before devices.
+fn may_lend(simulator: Option<&str>) -> bool {
+    simulator.is_none_or(|kind| kind == SimulatorKind::Iphone.as_str())
+}
+
 /// The Macs in this machine's config that can take a share of this run,
 /// each checked as "When a host is lent" says. Each that can't says why,
 /// and its lock is let go. Nothing about lending fails the run.
@@ -693,7 +701,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let timed: Vec<(String, f64)> = flows.iter().map(|flow| (flow.clone(), history.expected_here(flow))).collect();
     let label = opts.step.as_deref().unwrap_or("flows");
     // With no more flows than devices here, every flow goes to one of them.
-    let mut lent = if flows.len() > opts.devices.len() { lend(&home, opts, label)? } else { Vec::new() };
+    // A lent Mac's simulators are iPhones, so it is asked only for an iPhone run.
+    let wanted = flows.len() > opts.devices.len() && may_lend(std::env::var("FACTORY_SIMULATOR").ok().as_deref());
+    let mut lent = if wanted { lend(&home, opts, label)? } else { Vec::new() };
 
     // This Mac's devices come first, so ties go to them, then each lent Mac's slots.
     let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
@@ -1038,6 +1048,13 @@ mod tests {
         // Busy, but every flow there passed or was the Mac's own failure.
         assert_eq!(busy_note("full", "m", &status(70), false), None);
         assert_eq!(busy_note("full", "m", &status(0), true), None);
+    }
+
+    #[test]
+    fn only_an_iphone_run_borrows_a_lent_mac() {
+        // A run for no simulator in particular is an iPhone run, as before devices.
+        assert!(may_lend(None) && may_lend(Some("iphone")));
+        assert!(!may_lend(Some("ipad")));
     }
 
     #[test]

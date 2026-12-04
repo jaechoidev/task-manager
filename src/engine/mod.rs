@@ -46,13 +46,16 @@ use state::{StepRecord, Store};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use workflow::{Access, Kind, Role, Step, Vendor, VerifyPlan, Workflow};
+use workflow::{Access, DeviceInfo, Kind, Role, SimulatorKind, Step, Vendor, VerifyPlan, Workflow};
 
 /// Longest diff handed to a reviewer inline. The reviewer can read the rest.
 const MAX_DIFF_CHARS: usize = 150_000;
 /// How much of a failed check's output the developer is shown.
 const LOG_TAIL_LINES: usize = 120;
 const LOG_TAIL_CHARS: usize = 12_000;
+/// What a check exits with when it couldn't run, as when a simulator is
+/// missing. That says nothing about the code, so no fix round follows.
+const COULD_NOT_RUN: i32 = 75;
 
 pub struct RunOptions {
     /// A checkout of the project repository.
@@ -308,6 +311,11 @@ struct Run<'a> {
     /// Whether a check runs only the issue's flows, so a full run's failed
     /// flows have rounds to join.
     scoped_rounds: bool,
+    /// The device the issue's label picked: its kind of acceptance test, its
+    /// simulators and the folder its flows are in.
+    device: DeviceInfo,
+    /// Every device the project lists, by name, in the file's order.
+    devices: Vec<String>,
     repo: String,
     issue: &'a Issue,
     run_id: String,
@@ -496,6 +504,18 @@ fn tail(path: &Path) -> String {
     out.trim().to_string()
 }
 
+/// The last line with something on it in the first of these logs that has
+/// one, as a check's own word on why it couldn't run.
+fn last_line(logs: &[&Path]) -> String {
+    for log in logs {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+            return first_line(line);
+        }
+    }
+    "no reason given".to_string()
+}
+
 pub(crate) fn first_line(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     let mut out: String = line.chars().take(160).collect();
@@ -507,6 +527,16 @@ pub(crate) fn first_line(text: &str) -> String {
 
 fn seconds(duration: Duration) -> String {
     format!("{:.0} s", duration.as_secs_f64())
+}
+
+/// How the run's log names a device, as `ipad (maestro, iPad simulators)`.
+fn device_line(device: &DeviceInfo) -> String {
+    let runs_on = match device.simulator {
+        Some(SimulatorKind::Iphone) => "iPhone simulators",
+        Some(SimulatorKind::Ipad) => "iPad simulators",
+        None => "no simulator",
+    };
+    format!("{} ({}, {runs_on})", device.name, device.acceptance.as_str())
 }
 
 impl Run<'_> {
@@ -920,9 +950,10 @@ impl Run<'_> {
         Ok(Err(format!("two unusable replies in a row. Last problem: {last_error}")))
     }
 
-    /// The issue's flows as repo paths: those it adds, and those it keeps.
+    /// The issue's flows as repo paths in its device's folder: those it
+    /// adds, and those it keeps.
     fn flow_paths(&self, new: bool) -> Vec<String> {
-        self.issue.marker.flows.iter().filter(|f| f.new == new).map(|f| flows::path(&f.file)).collect()
+        self.issue.marker.flows.iter().filter(|f| f.new == new).map(|f| flows::path_in(&self.device.folder, &f.file)).collect()
     }
 
     /// The flows a scoped verify round runs, as repo paths: the issue's new
@@ -948,6 +979,12 @@ impl Run<'_> {
         let (verify_plan, verify_plan_for_review) = self.verify_plan_text();
         vec![
             ("number", self.issue.number.to_string()),
+            // From factory.yaml, so before any text the issue wrote.
+            ("device", self.device.name.clone()),
+            // Not `acceptance`, which the review and the summary already use
+            // for the acceptance writer's note.
+            ("acceptance_kind", self.device.acceptance.as_str().to_string()),
+            ("acceptance_dir", format!("{}/", self.device.folder)),
             ("title", self.issue.title.clone()),
             ("summary", self.issue.summary.clone()),
             ("scope", bullets(&marker.scope, true)),
@@ -985,25 +1022,25 @@ impl Run<'_> {
     /// it, then as the reviewer is.
     fn verify_plan_text(&self) -> (String, String) {
         let carried = if self.carried.is_empty() { "" } else { " and those a failed full run carried" };
-        let (dev, review) = match self.verify_plan {
+        let folder = &self.device.folder;
+        match self.verify_plan {
             VerifyPlan::EveryFlow => (
-                "After you finish, the engine builds, runs the unit tests, and runs every flow in `.maestro/` each round.",
-                "This round ran every flow in `.maestro/`.".to_string(),
+                format!("After you finish, the engine builds, runs the unit tests, and runs every flow in `{folder}/` each round."),
+                format!("This round ran every flow in `{folder}/`."),
             ),
             VerifyPlan::IssueFlowsThenAll => (
-                "After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. After the review approves, the whole suite runs once, and a failure comes back to you.",
+                "After you finish, the engine builds, runs the unit tests, and runs this issue's flows each round. After the review approves, the whole suite runs once, and a failure comes back to you.".to_string(),
                 format!("This round ran the issue's flows{carried}, and the whole suite runs once after this review."),
             ),
             VerifyPlan::AllAfterReview => (
-                "No step runs the flows on your work before the review. After the review approves, the whole suite runs once, and a failure comes back to you.",
+                "No step runs the flows on your work before the review. After the review approves, the whole suite runs once, and a failure comes back to you.".to_string(),
                 "No flow ran before this review, and the whole suite runs once after it.".to_string(),
             ),
             VerifyPlan::NoFlows => (
-                "No step of this workflow runs the flows on your work.",
+                "No step of this workflow runs the flows on your work.".to_string(),
                 "No step of this workflow runs the flows on the code.".to_string(),
             ),
-        };
-        (dev.to_string(), review)
+        }
     }
 
     fn research_file(&self) -> String {
@@ -1389,7 +1426,7 @@ impl Run<'_> {
                 Ok(Outcome::Rework(told))
             }
             "accept" => {
-                let allowed: Vec<String> = self.issue.marker.flows.iter().map(|f| flows::path(&f.file)).collect();
+                let allowed: Vec<String> = self.flow_paths(true).into_iter().chain(self.flow_paths(false)).collect();
                 let changed = git::changed_files(&self.worktree, &self.expected)?;
                 let extra: Vec<&String> = changed.iter().filter(|f| !allowed.contains(f)).collect();
                 if changed.is_empty() || !extra.is_empty() {
@@ -1499,7 +1536,7 @@ impl Run<'_> {
         wanted.sort();
         wanted.dedup();
         let mut held = Vec::new();
-        let mut env: Vec<(String, String)> = Vec::new();
+        let mut env: Vec<(String, String)> = self.device_env();
         for name in &wanted {
             let size = self.config.pool(name);
             let who = self.holding(&step.name);
@@ -1574,7 +1611,8 @@ impl Run<'_> {
             stderr: &stderr,
             timeout: Duration::from_secs(step.def.timeout_minutes.unwrap_or(20) * 60),
             env,
-            unset: Vec::new(),
+            // Only `device_env` sets it, so a device without simulators runs with none.
+            unset: vec!["FACTORY_SIMULATOR".to_string()],
         })?;
         drop(held);
         if let Ok(lines) = std::fs::read_to_string(&summary) {
@@ -1592,14 +1630,20 @@ impl Run<'_> {
                 Some(code) => format!("exit code {code}"),
                 None => "killed by a signal".to_string(),
             };
+            let could_not_run = !outcome.timed_out && outcome.exit_code == Some(COULD_NOT_RUN);
+            let state = if could_not_run { "couldn't run" } else { "failed" };
             if judges_code {
-                self.verify = Some(format!("failed ({why})"));
+                self.verify = Some(format!("{state} ({why})"));
             }
-            println!("  {}: failed, {why}", step.name);
+            println!("  {}: {state}, {why}", step.name);
             let logs = format!("Full logs: {} and {}", stdout.display(), stderr.display());
             if outcome.timed_out {
                 // A hang is rarely something a code change fixes.
                 return Ok(Outcome::Stop(format!("`{command}` timed out. {logs}")));
+            }
+            if could_not_run {
+                // The check says it couldn't run, so a code change can't fix it.
+                return Ok(Outcome::Stop(format!("`{command}` couldn't run: {}. {logs}", last_line(&[&stdout, &stderr]))));
             }
             let mut shown = tail(&stdout);
             let errors = tail(&stderr);
@@ -1632,12 +1676,27 @@ impl Run<'_> {
         Ok(Outcome::Pass)
     }
 
+    /// What every check is told about the issue's device, whatever it locks.
+    fn device_env(&self) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("FACTORY_DEVICE".to_string(), self.device.name.clone()),
+            ("FACTORY_ACCEPTANCE".to_string(), self.device.acceptance.as_str().to_string()),
+            ("FACTORY_DEVICES".to_string(), self.devices.join(",")),
+            ("FACTORY_ACCEPTANCE_DIR".to_string(), self.device.folder.clone()),
+        ];
+        if let Some(simulator) = self.device.simulator {
+            env.push(("FACTORY_SIMULATOR".to_string(), simulator.as_str().to_string()));
+        }
+        env
+    }
+
     /// After a failed full run, the flows its report names join every later
     /// round until a full run passes. No report, as when the build failed,
-    /// names none. Returns what the developer is told about them.
+    /// names none. Only flows in the device's folder count. Returns what the
+    /// developer is told about them.
     fn carry_failed_flows(&mut self) -> String {
         let report = std::fs::read_to_string(self.worktree.join(flows::REPORT)).unwrap_or_default();
-        let (paths, unmatched) = flows::files_named(&self.worktree, &flows::failed_in_report(&report));
+        let (paths, unmatched) = flows::files_named(&self.worktree, &self.device.folder, &flows::failed_in_report(&report));
         for path in &paths {
             if !self.carried.contains(path) {
                 self.carried.push(path.clone());
@@ -2034,7 +2093,9 @@ impl Run<'_> {
     fn propose_split(&self, issues: &[judgment::SplitIssue], reason: &str) -> Result<std::result::Result<String, String>> {
         let plan_id = format!("{}-split-{}", self.issue.plan, self.issue.number);
         let milestone = self.issue.milestone.as_ref().map(|m| m.title.as_str());
-        let text = match judgment::split_plan(&plan_id, self.issue.number, &self.issue.title, reason, issues, milestone) {
+        // The smaller issues run on the device this one runs on.
+        let device = self.issue.labels.iter().find(|label| label.starts_with(workflow::DEVICE_LABEL)).map(String::as_str);
+        let text = match judgment::split_plan(&plan_id, self.issue.number, &self.issue.title, reason, issues, milestone, device) {
             Ok(text) => text,
             Err(problem) => return Ok(Err(problem)),
         };
@@ -2052,10 +2113,17 @@ impl Run<'_> {
             result
         };
         std::fs::create_dir_all(dir.join("plans"))?;
-        std::fs::write(dir.join("plans").join(format!("{plan_id}.yaml")), &text)?;
-        // The same checks a plan written by a person goes through.
+        let file = dir.join("plans").join(format!("{plan_id}.yaml"));
+        std::fs::write(&file, &text)?;
+        // The same checks a plan written by a person goes through, against
+        // the devices main's factory.yaml lists. Only the new plan counts as
+        // changed, as in its pull request.
         let set = crate::plan::model::load(&[dir.join("plans")])?;
-        let report = crate::plan::validate::validate(&set, &crate::plan::validate::Options { flows_dir: dir.join(".maestro") });
+        let opts = match crate::plan::validate::Options::read(dir.join(".maestro"), &dir.join("factory.yaml")) {
+            Ok(opts) => crate::plan::validate::Options { changed: Some([file.display().to_string()].into()), ..opts },
+            Err(e) => return finish(Err(e)),
+        };
+        let report = crate::plan::validate::validate(&set, &opts);
         let mut problems: Vec<String> = report.file_errors.iter().map(|d| format!("{}: {}", d.subject, d.message)).collect();
         problems.extend(report.plans.iter().flat_map(|p| p.errors.iter().map(|d| format!("{}: {}", d.subject, d.message))));
         if !problems.is_empty() {
@@ -2123,6 +2191,7 @@ impl Run<'_> {
         }
         out.push_str("## Verification\n\n");
         out.push_str(&format!("- Commit verified: `{head}`\n"));
+        out.push_str(&format!("- Device: {}, flows in `{}/`\n", self.device.name, self.device.folder));
         out.push_str("- Scope gate: passed, every changed file is inside the issue's scope\n");
         out.push_str("- Locked flows: the developer's change touches no file in `.maestro/`\n");
         out.push_str(&format!("- `./verify.sh`, run by the engine on this commit: {}\n", self.verify.as_deref().unwrap_or("not run")));
@@ -2240,7 +2309,22 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     let read_module = |module: &str, file: &str| {
         read_base(&format!("modules/{module}/{file}")).or_else(|| workflow::builtin(module, file))
     };
-    let Workflow { mut steps, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary } = workflow::parse(&workflow_text, &read_module)?;
+    let workflow = workflow::parse(&workflow_text, &read_module)?;
+    // The issue's device label picks the steps it runs and where its flows
+    // are. A label the project can't follow stops it before anything is made.
+    let picked = match workflow.device_for(&issue.labels) {
+        Ok(device) => device.clone(),
+        Err(reason) => {
+            println!("FAILED before any step: {reason}");
+            label(&repo, issue.number, Some("blocked"), Some("in-progress"));
+            return Ok(false);
+        }
+    };
+    let devices: Vec<String> = workflow.devices.iter().map(|device| device.info.name.clone()).collect();
+    // The device's steps stand in for the workflow's.
+    let Workflow { steps: _, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, devices: _ } = workflow;
+    let workflow::Device { info: device, mut steps } = picked;
+    println!("  device: {}", device_line(&device));
     let can_research = steps.iter().any(|s| s.def.role == Some(Role::Research));
     let has_acceptance = steps.iter().any(|s| s.def.role == Some(Role::Acceptance));
 
@@ -2250,12 +2334,13 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     }
     if has_acceptance {
         for flow in &issue.marker.flows {
-            let exists = read_base(&flows::path(&flow.file)).is_some();
+            let path = flows::path_in(&device.folder, &flow.file);
+            let exists = read_base(&path).is_some();
             if flow.new && exists {
-                bail!("issue #{} says it adds {}, but {base_ref} already has that file", issue.number, flows::path(&flow.file));
+                bail!("issue #{} says it adds {path}, but {base_ref} already has that file", issue.number);
             }
             if !flow.new && !exists {
-                bail!("issue #{} relies on {}, but {base_ref} does not have that file", issue.number, flows::path(&flow.file));
+                bail!("issue #{} relies on {path}, but {base_ref} does not have that file", issue.number);
             }
         }
     }
@@ -2297,11 +2382,21 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         Some(row) if attempt == 1 && !opts.restart && matches!(row.status.as_str(), "running" | "waiting" | "stopped") => {
             let dir = runs.join(&row.run_id);
             let saved = std::fs::read_to_string(dir.join("progress.json")).ok().and_then(|text| serde_json::from_str::<Progress>(&text).ok());
-            saved.filter(|_| worktree.exists()).map(|progress| (row.run_id, dir, progress))
+            saved.filter(|_| worktree.exists()).map(|progress| (row.run_id, dir, progress, row.device))
         }
         _ => None,
     };
-    if let Some((run_id, _, progress)) = &interrupted {
+    if let Some((run_id, _, progress, started_on)) = &interrupted {
+        // Its work was done for the device it started on, with that device's
+        // flows. A row from before devices names none, and resumes.
+        if let Some(started_on) = started_on.as_deref().filter(|name| *name != device.name) {
+            println!(
+                "FAILED before any step: issue #{} was started on device {started_on} and its labels now pick {}. Restart it with factory retry, or put the label back",
+                issue.number, device.name
+            );
+            label(&repo, issue.number, Some("blocked"), Some("in-progress"));
+            return Ok(false);
+        }
         if progress.names != names {
             bail!("run {run_id} of issue #{} was interrupted, and the workflow's steps have changed since. Use --restart to start over", issue.number);
         }
@@ -2311,7 +2406,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         None => lock::acquire(&home, &format!("git-{name}"), &|| {})?,
     };
     let (run_id, run_dir) = match &interrupted {
-        Some((run_id, dir, _)) => (run_id.clone(), dir.clone()),
+        Some((run_id, dir, _, _)) => (run_id.clone(), dir.clone()),
         None => {
             if git::remote_branch_exists(&repo_dir, &branch)? {
                 if attempt == 1 && !opts.take_over {
@@ -2343,6 +2438,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         }
     };
     drop(held);
+    store.set_device(&repo, issue.number, &device.name)?;
     label(&repo, issue.number, Some("in-progress"), Some("blocked"));
     let acceptance_step = steps.iter().find(|s| s.def.role == Some(Role::Acceptance));
 
@@ -2356,6 +2452,8 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         dev_step: steps.get(dev_index).cloned(),
         verify_plan: workflow::verify_plan(&steps),
         scoped_rounds: steps.iter().any(|s| s.def.runs_issue_flows()),
+        device: device.clone(),
+        devices: devices.clone(),
         repo: repo.clone(),
         issue: &issue,
         run_id: run_id.clone(),
@@ -2402,7 +2500,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     };
 
     let start = match interrupted {
-        Some((_, _, progress)) => {
+        Some((_, _, progress, _)) => {
             let start = run.restore(progress)?;
             println!(
                 "  resuming run {run_id} at '{}', on commit {}",
@@ -2816,6 +2914,22 @@ mod tests {
 
         assert_eq!(first_line("\n\n  scope gate: x\nmore"), "scope gate: x");
         assert_eq!(first_line(&"a".repeat(200)).chars().count(), 163);
+    }
+
+    #[test]
+    fn a_check_that_could_not_run_is_known_by_its_last_line() {
+        let dir = std::env::temp_dir().join(format!("factory-last-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stdout, stderr) = (dir.join("stdout.log"), dir.join("stderr.log"));
+        std::fs::write(&stdout, "building\n  no iPad simulator  \n\n").unwrap();
+        std::fs::write(&stderr, "from stderr\n").unwrap();
+        assert_eq!(last_line(&[&stdout, &stderr]), "no iPad simulator");
+        // Nothing on stdout: stderr's last line, then a stand-in.
+        std::fs::write(&stdout, "\n  \n").unwrap();
+        assert_eq!(last_line(&[&stdout, &stderr]), "from stderr");
+        std::fs::write(&stderr, "").unwrap();
+        assert_eq!(last_line(&[&stdout, &dir.join("missing.log")]), "no reason given");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

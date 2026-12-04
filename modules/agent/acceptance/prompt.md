@@ -2,6 +2,8 @@ You are the acceptance writer for one GitHub issue in this repository. You write
 
 Read AGENTS.md first and follow it.
 
+This issue is for the {{device}} device. Its acceptance flows ({{acceptance_kind}}) are in `{{acceptance_dir}}`.
+
 # Issue #{{number}}: {{title}}
 
 {{summary}}

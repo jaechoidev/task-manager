@@ -74,7 +74,7 @@ All GitHub access goes through `gh api`, so `gh` must be installed and logged in
 
 ## Plan files
 
-The format, the rules for splitting work and the list of checks are in [docs/plan-format.md](docs/plan-format.md).
+The format, the rules for splitting work and the list of checks are in [docs/plan-format.md](docs/plan-format.md). In a project whose `factory.yaml` lists two or more devices, every issue needs one `device:` label: see [Devices](#devices).
 
 A plan may name the milestone it targets in `milestone:`, and each entry may name the person-made issues it came from in `from:`, as in `from: [12, 15]`. `plan create` puts every issue it makes in that milestone, creating the milestone when needed, and writes "From #12, #15" in the body. It closes each issue named in `from:` once every entry that names it has an issue, with a comment naming the new issues. It never closes a factory issue. The engine copies an issue's milestone to its pull request, and a split plan keeps the split issue's milestone. The [`factory-collect`](#skills) skill writes these plans from a milestone's open issues.
 
@@ -108,7 +108,7 @@ The rest of the body repeats the same data as markdown for people.
 `factory run <issue>` works on an issue that `plan create` made. It refuses an issue that is closed, is a plan's parent, or is blocked by an issue that is still open.
 
 1. A fresh git worktree on the branch `factory/issue-<n>-<key>`, cut from the default branch.
-2. Each step of `factory.yaml`, read from the default branch:
+2. Each step of `factory.yaml`, read from the default branch, or of the issue's [device](#devices) when it has steps of its own:
    - **research**: only for an issue labelled `needs-research`, or when a judgment asks for it. One agent call that writes `research/issue-<n>.md` with its sources. The engine commits it, and the acceptance writer and the developer are pointed at it.
    - **acceptance**: one agent call, by a different vendor from the developer, that writes the Maestro flows the issue adds. The engine commits them as their own commit.
    - **red**: `./verify.sh --red <new flows>`. It passes only when each new flow is valid Maestro and fails on the app as it is, which shows the flow tests something new.
@@ -155,6 +155,49 @@ What the engine does itself, and no workflow file can turn off:
 - The reviewer must name the commit it judged, and it must be that commit.
 - Agent output must match its JSON schema. One retry, then the step fails.
 
+### Devices
+
+A project that builds for more than one device lists them in `factory.yaml`, and an issue's `device:<name>` label picks the one it runs on. A project without `devices` has one device, `ios`, whose Maestro flows in `.maestro/` run on iPhone simulators. It runs as before, and its prompts and pull request name `ios`.
+
+```yaml
+devices:
+  ios:  { acceptance: maestro, simulator: iphone }
+  ipad: { acceptance: maestro, simulator: ipad }
+```
+
+| Field | Means | Without it |
+| --- | --- | --- |
+| `acceptance` | The kind of acceptance test: `maestro`. `xcuitest`, for the Mac, is refused until stage 2 of [the design](docs/superpowers/specs/2026-12-04-device-profiles-design.md) | Required |
+| `simulator` | Which simulators its slots of the `simulator` pool are: `iphone` is `factory-sim-N`, `ipad` is `factory-ipad-N` | Required for `maestro` |
+| `folder` | Where its flows live: `.maestro`, or a plain path under it such as `.maestro/ipad`, whose parts use only ASCII letters, digits, `-`, `_` and `.` | `.maestro` for the first device listed, `.maestro/<name>` for each other |
+| `workflow` | Its own steps, checked like the top-level `workflow` | The top-level `workflow` |
+
+- **Device names** are lowercase letters and digits, starting with a letter, such as `ipad`.
+- **Every device's flows are under `.maestro/`,** so the developer's lock on `.maestro/` covers them all, and the accessibility ID check never counts an ID that only a flow uses.
+- **`on_fail`, `limits`, `github`, `judgment` and `summary` stay top level** and apply to every device. A device's own `workflow` must have the steps `on_fail` names.
+- **No `device:` label** runs the issue on the first device listed.
+- **A label for a device the file doesn't list, or two `device:` labels,** stop the issue before any step. The run prints `FAILED before any step:` and the reason, as in `device:watchos isn't in factory.yaml's devices (ios, ipad)`, labels the issue `blocked` and makes no worktree. In a project without `devices`, only `device:ios` passes.
+- **Plans carry the labels.** With two or more devices listed, plan checking wants exactly one `device:` label, naming a listed device, on every issue of a plan it treats as changed: the plans the diff since `--changed-since` touches, or every plan without it. In the other plans, an issue with no `device:` label is only a warning, since the engine runs it on the first device, so plans merged before the second device was listed keep passing. Two labels, or one naming an unlisted device, fail in any plan. With one device, or none, the label is optional and must name that device, which is `ios` when there are none. Plan checking reads `devices` from `factory.yaml` in the folder it runs in, the same checkout it reads `.maestro/` from, or from the file `--factory-file` names. It looks for each issue's `flows` in its device's folder. `plan create` makes each `device:<name>` label on GitHub the first time a plan uses it. The [`factory-plan`](#skills) skill teaches splitting a feature into one issue per device.
+- **`factory.yaml` is a person's file.** Plan checking refuses a scope that covers it, as it refuses `.claude/` and `.github/`, so no issue can change the workflow that judges it.
+- **A split keeps the device.** When the judgment splits a stuck issue, each smaller issue keeps the stuck issue's `device:` label.
+- **Where it shows.** The run's log says `device: ipad (maestro, iPad simulators)`. The developer, the acceptance writer and the reviewer are told `This issue is for the ipad device. Its acceptance flows (maestro) are in .maestro/ipad/.` The pull request's Verification list has a `- Device:` line with the device and its flow folder. The app's Schedule shows the device on a running issue's row, and the API gives it as `device`.
+
+Every check, such as `verify.sh`, gets the issue's device in its environment:
+
+| Variable | Holds |
+| --- | --- |
+| `FACTORY_DEVICE` | The device, as `ipad` |
+| `FACTORY_ACCEPTANCE` | Its kind of acceptance test: `maestro` |
+| `FACTORY_DEVICES` | Every device listed, comma-separated, in the file's order, as `ios,ipad` |
+| `FACTORY_ACCEPTANCE_DIR` | Its flow folder, as `.maestro/ipad` |
+| `FACTORY_SIMULATOR` | Its `simulator`: `iphone` or `ipad` |
+
+A project without `devices` gets `ios`, `maestro`, `ios`, `.maestro` and `iphone`. A `verify.sh` for a project with devices should run only the flows directly in `FACTORY_ACCEPTANCE_DIR`, so an iPhone full run leaves `.maestro/ipad/` alone, and use `factory-ipad-<slot>` when `FACTORY_SIMULATOR` is `ipad`. When it can't run at all, as when a simulator is missing, it should exit 75, and the issue stops without a fix round: see [What a repo's `verify.sh` must do](#what-a-repos-verifysh-must-do).
+
+`factory capacity --prepare` makes the iPad simulators: see [Pools](#pools). Only an iPhone full run borrows a lent Mac, whose pool is iPhones: see [Lending a Mac's simulators](#lending-a-macs-simulators).
+
+**Adding a device to a project.** First sync the project to the template that knows devices, with the [`factory-update-project`](#skills) skill: its `verify.sh` must read the `FACTORY_*` variables above. An older one runs iPad issues on iPhones, and its full run reads `.maestro/` while the pull request says `Device: ipad`. Then list the devices in `factory.yaml` on `dev`, and promote to `main`, since plan checking reads `factory.yaml` there and plans can use the labels only after that. Plans already merged keep working: their issues have no `device:` label, which is only a warning, and run on the first device. Last, run `factory capacity --prepare` on the Studio to make the iPads. Until then, an iPad check finds no `factory-ipad-<slot>`, exits 75 and stops its issue.
+
 ### Fix rounds
 
 A failure the developer can fix sends the issue back to the dev step. The developer continues its own session, so it keeps what it learned, and is told what failed. Every step after it then runs again on the new commit: verify first, then a fresh review, then the full run where the workflow has one. No verdict carries over from an earlier commit, except a review of a change that is still the same after a clean merge of the base branch.
@@ -171,7 +214,7 @@ A failure the developer can fix sends the issue back to the dev step. The develo
 
 The rounds are limited: 3 by default, set with `limits.fix_rounds` in `factory.yaml`, 5 at most. The limit is shared by every failure before the pull request. Failures found on GitHub have their own limit. When the rounds run out, the run stops and the issue is labelled `blocked`.
 
-Some failures are never retried, because another attempt would not help: an agent whose reply is unusable twice, a developer who changes no files, a check that times out, a reviewer who names the wrong commit, and any change to git history.
+Some failures are never retried, because another attempt would not help: an agent whose reply is unusable twice, a developer who changes no files, a check that times out or exits 75 to say it couldn't run, a reviewer who names the wrong commit, and any change to git history.
 
 Later reviews see what the earlier review asked for, and are told not to raise new matters of taste.
 
@@ -301,7 +344,7 @@ It is generated from the state database and the run files, with no LLM call, and
 | Route | Answers |
 | --- | --- |
 | `GET /v1/health` | The version, the commit the server was built from, its process id, and the repositories it may act on |
-| `GET /v1/issues` | Every issue run so far: its state, its stage, what it waits on, which pass it is on |
+| `GET /v1/issues` | Every issue run so far: its state, its stage, what it waits on, which pass it is on, its device |
 | `GET /v1/issues/<owner>/<repo>/<n>` | One issue: every step with who answered and on which model, the summary, what failed, the judgment, the run's files |
 | `GET /v1/issues/<owner>/<repo>/<n>/log` | The end of the newest output of that run |
 | `GET /v1/blocked` | The issues waiting for a person |
@@ -461,9 +504,10 @@ factory capacity --prepare    # create the simulators the simulator pool needs
 ```
 
 - **`--write`** replaces `pools` with the proposal and keeps the file's other settings. Agent calls get one entry per provider this machine lists, or `codex` and `claude` when it lists none. Edit the file by hand to choose other numbers.
-- **`--prepare`** creates `factory-sim-1` to `factory-sim-N` on the newest iOS, boots each once, waits for the machine to calm down and shuts it down. A simulator's first boot keeps the machine busy for minutes, and that should not happen in the middle of a run.
+- **`--prepare`** creates `factory-sim-1` to `factory-sim-N` on the newest iOS, boots each once, waits for the machine to calm down and shuts it down. A simulator's first boot keeps the machine busy for minutes, and that should not happen in the middle of a run. One that is there already is kept.
+- **iPads, when a project lists one.** When a registered project's `factory.yaml` on `origin/HEAD` lists an `ipad` device, `--prepare` also makes `factory-ipad-1` to `factory-ipad-N` the same way, one per slot of the `simulator` pool. They go on the iOS of the `factory-sim-N` already there, or the newest when there are none, so both kinds test the same iOS. Each is an `iPad Pro 11-inch (M5)` when that iOS supports it, and otherwise the newest iPad it does. A project whose file can't be read gets no iPads, with a line that says so. When the `factory-sim-N` are on two iOS versions, it stops before the iPads and says to delete the ones on the older iOS, or all of them. The next `--prepare` makes them again on the newest iOS.
 
-A check is told its slot in the environment, as `FACTORY_SLOT_<POOL>`, for example `FACTORY_SLOT_SIMULATOR=2`. What the slot means is the project's business. The template's `verify.sh` uses the simulator named `factory-sim-<slot>`. Slot 1 falls back to the `SIMULATOR` it names when that simulator does not exist. Any other slot fails with a message to run `--prepare`, because two verifies on one simulator would break each other. The full run can hold several simulator slots at once: see [What a repo's `verify.sh` must do](#what-a-repos-verifysh-must-do).
+A check is told its slot in the environment, as `FACTORY_SLOT_<POOL>`, for example `FACTORY_SLOT_SIMULATOR=2`. What the slot means is the project's business. The template's `verify.sh` uses the simulator named `factory-sim-<slot>`. An `ipad` device's slots are `factory-ipad-<slot>` instead: see [Devices](#devices). Slot 1 falls back to the `SIMULATOR` it names when that simulator does not exist. Any other slot fails with a message to run `--prepare`, because two verifies on one simulator would break each other. The full run can hold several simulator slots at once: see [What a repo's `verify.sh` must do](#what-a-repos-verifysh-must-do).
 
 Slots are lock files, `~/.factory/locks/<pool>-<slot>.lock`. A run that crashes gives its slot back, as with every lock.
 
@@ -493,6 +537,7 @@ Before each step the engine writes what the run knows to `progress.json` in the 
 - Steps that finished are not repeated. A run cut off while waiting on GitHub goes back to waiting, with the same pull request.
 - `--restart` starts over, when nothing was pushed yet.
 - A workflow whose steps changed since can't be picked up.
+- A run whose labels now pick another device than the one it started on isn't picked up either. It stops before any step and is labelled `blocked`, as for an unlisted device. `factory retry` starts it over on the new device, or putting the label back lets it pick up. A run from before devices recorded none, and picks up as before.
 
 The queue needs nothing special for this: the issue is still open and labelled, so it is picked, and its run resumes.
 
@@ -642,9 +687,13 @@ Before a run, and before a change to the file is proposed, the engine checks tha
 
 | Call | Passes (exit 0) when |
 | --- | --- |
-| `./verify.sh` | The build, every unit test in `Tests/` and every flow in `.maestro/` pass |
+| `./verify.sh` | The build, every unit test in `Tests/` and every flow in `.maestro/`, or the device's folder, pass |
 | `./verify.sh --only [FLOW...]` | The build, every unit test in `Tests/` and each named flow pass. With no flow named, it runs no flows |
 | `./verify.sh --red FLOW...` | Each named flow is valid Maestro, runs, and fails |
+
+Exit code 75 means `verify.sh` couldn't run, as when a simulator is missing, so the engine stops the issue and spends no fix round. The reason it gives is the last line `verify.sh` printed on stdout, so print the reason there. A reason printed only to stderr is used only when stdout is empty.
+
+Every check is also told the issue's device, its flow folder and its kind of simulator: see [Devices](#devices).
 
 `check/verify-flows` calls `--only` each round, with the issue's flows. `check/verify-full` calls plain `./verify.sh` once after the review. An older `verify.sh` from the template ignores `--only` and runs every flow, which is slow but not wrong.
 
@@ -674,7 +723,7 @@ The service takes its `PATH` from the shell that installs it, so this line is al
 
 ## Lending a Mac's simulators
 
-The full run can also use another Mac's simulators, such as a MacBook's while the Mac Studio runs the engine. The Studio logs in to it over SSH as a user that exists only for this, sends it a share of the flows with the app the Studio built, and merges what comes back into one report. Only the full run of a scoped workflow lends (`check/verify-full`, through `FACTORY_FLOWS_RUNNER`). The rounds stay on the Studio.
+The full run can also use another Mac's simulators, such as a MacBook's while the Mac Studio runs the engine. The Studio logs in to it over SSH as a user that exists only for this, sends it a share of the flows with the app the Studio built, and merges what comes back into one report. Only the full run of a scoped workflow lends (`check/verify-full`, through `FACTORY_FLOWS_RUNNER`), and only for an iPhone device: a lent Mac's pool is iPhones, so an `ipad` full run uses only the Studio's simulators and never contacts it. The rounds stay on the Studio.
 
 - **Two switches.**
   - **Lend, for "don't use it for now":** the Lend switch on the Mac's row in Factory.app's Schedule screen, or `factory remote pause <host>` and `factory remote resume <host>`. Paused, full runs leave the Mac alone without contacting it, and their log says `full: <host> not lent: paused`. It takes effect from the next full run. A share already running finishes.
@@ -920,7 +969,7 @@ cargo install --path .
 | `src/engine/github.rs` | Checks, the review verdict and the merge, each tied to one commit |
 | `tests/fix_loop.rs` | The real engine run against stand-ins for `gh`, `codex` and `claude` |
 | `src/engine/flows.rs` | What the engine checks in a flow file without running it |
-| `src/engine/workflow.rs` | `factory.yaml` and `module.yaml` loading and checks |
+| `src/engine/workflow.rs` | `factory.yaml` and `module.yaml` loading and checks, and the device profiles |
 | `src/engine/agent.rs` | Headless calls to `codex exec` and `claude -p` |
 | `src/engine/state.rs` | The SQLite state and the request log |
 | `src/engine/proc.rs` | Child processes with a time limit and group kill |

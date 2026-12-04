@@ -139,7 +139,7 @@ final class ModelTests: XCTestCase {
      "schedulers":[{"pid":4242,"started_at":900,"updated_at":1290,"places":3,"in_order":false,"watch":true,"held_back":null,
        "projects":[
         {"repo":"o/todo","label":"today","max_parallel":null,
-         "running":[{"number":45,"key":"stats","title":"Stats","since":1000,"until":null,"waits_on":"","state":"running","stage":"verify","pass":2},
+         "running":[{"number":45,"key":"stats","title":"Stats","since":1000,"until":null,"waits_on":"","state":"running","stage":"verify","pass":2,"device":"ipad"},
                     {"number":46,"key":"build","title":"Build","since":1240,"until":null,"waits_on":"a free claude call: all 2 are in use","state":"waiting","stage":"review","pass":1}],
          "waiting":[{"number":47,"key":"later","title":"Later","since":null,"until":null,"waits_on":"a free place"}],
          "parked":[{"number":48,"key":"parked","title":"Parked","since":null,"until":4000,"waits_on":"everyone who may develop is out of quota","state":"waiting","stage":"develop","pass":1}],
@@ -162,6 +162,10 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(runningLine(todo.running[1], now: schedule.now), "waiting at review for a free claude call: all 2 are in use · 60 s")
         // One the database has not heard of yet has only just been started.
         XCTAssertEqual(runningLine(board.projects[1].running[0], now: schedule.now), "starting · 10 s")
+        // Beside its step, the Schedule names the device its run picked.
+        XCTAssertEqual(runningDetail(todo.running[0]), "device: ipad · pass 2")
+        XCTAssertEqual(runningDetail(todo.running[1]), "waiting for a free claude call: all 2 are in use")
+        XCTAssertEqual(runningDetail(board.projects[1].running[0]), "")
         XCTAssertEqual(todo.waiting[0].waitsOn, "a free place")
         XCTAssertNil(todo.waiting[0].stage)
         XCTAssertEqual(todo.parked[0].until, 4000)

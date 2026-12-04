@@ -5,14 +5,40 @@
 //! computes the parallel batches.
 
 use super::model::{is_key, is_plan_id, Dep, PlanSet};
+use crate::engine::workflow::{device_list, DeviceInfo, DEVICE_LABEL};
 use crate::labels;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Options {
-    /// Where existing Maestro flows live, relative to the working directory.
+    /// The repository's `.maestro`, relative to the working directory. Its
+    /// parent is the repository root each device's folder is read from.
     pub flows_dir: PathBuf,
+    /// The devices `factory.yaml` lists, in its order. Empty when there is no
+    /// `factory.yaml`, which checks plans as for the one implicit `ios` device.
+    pub devices: Vec<DeviceInfo>,
+    /// The plans this check treats as changed, by their path as loaded. None
+    /// counts every plan. With two or more devices, an issue with no device
+    /// label is an error in a changed plan and a warning in the others: a
+    /// plan merged before its project listed a second device runs on the
+    /// first one.
+    pub changed: Option<BTreeSet<String>>,
+}
+
+impl Options {
+    /// Options with the devices of the `factory.yaml` at `factory_file`. A
+    /// missing file lists none. One that can't be read or parsed is an error.
+    /// Every plan counts as changed.
+    pub fn read(flows_dir: PathBuf, factory_file: &Path) -> Result<Options> {
+        let devices = match std::fs::read_to_string(factory_file) {
+            Ok(text) => device_list(&text).with_context(|| format!("reading the devices in {}", factory_file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", factory_file.display())),
+        };
+        Ok(Options { flows_dir, devices, changed: None })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -62,13 +88,18 @@ struct Node {
     plan: usize,
     issue: usize,
     key: String,
+    /// The device the issue runs on, as an index into the devices checked
+    /// against. None when its labels name no device it can run on.
+    device: Option<usize>,
 }
 
-/// Top-level folders that belong to people, and why. An issue's scope is
-/// what its developer may change, so neither may be in one.
-const PEOPLES_FOLDERS: &[(&str, &str)] = &[
-    (".claude", "it holds the skills people's sessions follow"),
-    (".github", "it holds the workflows that check and review every pull request"),
+/// Top-level paths that belong to people, and why, with a folder's trailing
+/// slash. An issue's scope is what its developer may change, so none of
+/// them may be in one.
+const PEOPLES_PATHS: &[(&str, &str)] = &[
+    (".claude/", "it holds the skills people's sessions follow"),
+    (".github/", "it holds the workflows that check and review every pull request"),
+    ("factory.yaml", "it holds the workflow that judges every issue"),
 ];
 
 /// A scope path split into components, plus the text as written.
@@ -136,6 +167,10 @@ fn valid_accessibility_id(id: &str) -> bool {
 }
 
 pub fn validate(set: &PlanSet, opts: &Options) -> Report {
+    let implicit = [DeviceInfo::implicit()];
+    let devices: &[DeviceInfo] = if opts.devices.is_empty() { &implicit } else { &opts.devices };
+    let root = opts.flows_dir.parent().unwrap_or(Path::new(""));
+
     let file_errors: Vec<Diag> = set
         .file_errors
         .iter()
@@ -154,6 +189,8 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
         let path = loaded.path.display().to_string();
         let id = file.plan.clone().unwrap_or_default().trim().to_string();
         let label = if id.is_empty() { path.clone() } else { id.clone() };
+        let changed = opts.changed.as_ref().is_none_or(|set| set.contains(&path));
+        let mut warnings = Vec::new();
         let mut errors = Vec::new();
         let mut err = |subject: &str, message: String| {
             errors.push(Diag { subject: subject.to_string(), message });
@@ -225,8 +262,8 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             for raw in &issue.scope {
                 match parse_scope(raw) {
                     Ok(s) => {
-                        if let Some(why) = PEOPLES_FOLDERS.iter().find(|(folder, _)| s.parts[0] == *folder).map(|(_, why)| why) {
-                            err(&subject, format!("scope '{}' is under {}/, which no issue may change: {why}", s.shown, s.parts[0]));
+                        if let Some((path, why)) = PEOPLES_PATHS.iter().find(|(path, _)| s.parts[0] == path.trim_end_matches('/')) {
+                            err(&subject, format!("scope '{}' is under {path}, which no issue may change: {why}", s.shown));
                         }
                         parsed_scopes.push(s);
                     }
@@ -253,6 +290,20 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             if sizes > 1 {
                 err(&subject, "more than one size label".into());
             }
+            let unlabelled = !issue.labels.iter().any(|label| label.starts_with(DEVICE_LABEL));
+            let device = match device_of(&issue.labels, devices) {
+                Ok(index) => Some(index),
+                // The engine runs it on the first device, as it always has.
+                Err(_) if unlabelled && !changed => {
+                    let message = format!("has no device label, so it runs on the first device, {}", devices[0].name);
+                    warnings.push(Diag { subject: subject.clone(), message });
+                    Some(0)
+                }
+                Err(message) => {
+                    err(&subject, message);
+                    None
+                }
+            };
             for id in &issue.accessibility_ids {
                 if !valid_accessibility_id(id) {
                     err(&subject, format!("accessibility ID '{id}' must be non-empty with no spaces"));
@@ -274,7 +325,7 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
 
             if is_node {
                 let ni = nodes.len();
-                nodes.push(Node { plan: pi, issue: ii, key: key.clone() });
+                nodes.push(Node { plan: pi, issue: ii, key: key.clone(), device });
                 by_key.insert((pi, key), ni);
                 scopes.insert(ni, parsed_scopes);
             }
@@ -286,7 +337,7 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             title: file.title.clone().unwrap_or_default().trim().to_string(),
             issue_count: file.issues.len(),
             errors,
-            warnings: Vec::new(),
+            warnings,
             batches: Vec::new(),
             nodes: Vec::new(),
         });
@@ -403,17 +454,20 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
         }
     }
 
-    // Pass 6: flows. A flow must exist already, or be created by this issue
-    // or by one it depends on.
-    let mut creators: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Pass 6: flows. A flow is a file in its issue's device folder. It must
+    // exist already, or be created there by this issue or by one it depends
+    // on. An issue whose device isn't known has its flows left unchecked.
+    let folder_of = |node: &Node| node.device.map(|d| devices[d].folder.as_str());
+    let mut creators: BTreeMap<(&str, String), Vec<usize>> = BTreeMap::new();
     for (ni, node) in nodes.iter().enumerate() {
+        let Some(folder) = folder_of(node) else { continue };
         for flow in &set.plans[node.plan].file.issues[node.issue].flows {
             if flow.is_new() && valid_flow_name(flow.file()) {
-                creators.entry(flow.file().trim().to_string()).or_default().push(ni);
+                creators.entry((folder, flow.file().trim().to_string())).or_default().push(ni);
             }
         }
     }
-    for (name, made_by) in &creators {
+    for ((_, name), made_by) in &creators {
         if made_by.len() > 1 {
             let who: Vec<&str> = made_by.iter().map(|&n| subjects[n].as_str()).collect();
             for &pi in &made_by.iter().map(|&n| nodes[n].plan).collect::<BTreeSet<_>>() {
@@ -427,12 +481,13 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
     }
     for (ni, node) in nodes.iter().enumerate() {
         let pi = node.plan;
+        let Some(folder) = folder_of(node) else { continue };
         for flow in &set.plans[pi].file.issues[node.issue].flows {
             let name = flow.file().trim();
             if !valid_flow_name(name) {
                 continue;
             }
-            let on_disk = opts.flows_dir.join(name).is_file();
+            let on_disk = root.join(folder).join(name).is_file();
             if flow.is_new() {
                 if on_disk {
                     reports[pi].warnings.push(Diag {
@@ -445,16 +500,13 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             if on_disk {
                 continue;
             }
-            let message = match creators.get(name).and_then(|c| c.first()) {
+            let message = match creators.get(&(folder, name.to_string())).and_then(|c| c.first()) {
                 Some(&creator) if ancestors[ni].contains(&creator) => continue,
                 Some(&creator) => format!(
                     "flow '{name}' is created by {}; add it to depends_on",
                     subjects[creator]
                 ),
-                None => format!(
-                    "flow '{name}' does not exist in {} and is not marked new",
-                    opts.flows_dir.display()
-                ),
+                None => format!("flow '{name}' does not exist in {folder} and is not marked new"),
             };
             reports[pi].errors.push(Diag { subject: subjects[ni].clone(), message });
         }
@@ -503,6 +555,33 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
 
     let ok = file_errors.is_empty() && reports.iter().all(|r| r.errors.is_empty());
     Report { ok, file_errors, plans: reports }
+}
+
+/// The device an issue's labels pick, as an index into `devices`, which is
+/// never empty: the one its `device:` label names, or the first when it has
+/// none. With two or more devices an issue must name one. An Err is the
+/// problem, for a person to read.
+fn device_of(labels: &[String], devices: &[DeviceInfo]) -> Result<usize, String> {
+    let named: Vec<&str> = labels.iter().map(String::as_str).filter(|label| label.starts_with(DEVICE_LABEL)).collect();
+    match named.as_slice() {
+        [] if devices.len() > 1 => {
+            let labels: Vec<String> = devices.iter().map(|device| format!("{DEVICE_LABEL}{}", device.name)).collect();
+            let (rest, last) = labels.split_at(labels.len() - 1);
+            Err(format!("needs one device label ({} or {})", rest.join(", "), last[0]))
+        }
+        [] => Ok(0),
+        [label] => match devices.iter().position(|device| device.name == label[DEVICE_LABEL.len()..]) {
+            Some(index) => Ok(index),
+            None => {
+                let listed: Vec<&str> = devices.iter().map(|device| device.name.as_str()).collect();
+                Err(format!("{label} isn't in factory.yaml's devices ({})", listed.join(", ")))
+            }
+        },
+        [first @ .., last] => {
+            let count = if named.len() == 2 { "two".to_string() } else { named.len().to_string() };
+            Err(format!("has {count} device labels ({} and {last}), but an issue runs on one device", first.join(", ")))
+        }
+    }
 }
 
 /// Each cycle is returned once, as the list of nodes on it.
@@ -573,7 +652,7 @@ mod tests {
     }
 
     fn check(files: &[(&str, &str)]) -> Report {
-        validate(&set(files), &Options { flows_dir: PathBuf::from("/nonexistent") })
+        validate(&set(files), &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None })
     }
 
     fn messages(report: &Report) -> Vec<String> {
@@ -749,7 +828,7 @@ issues:
 "#;
         let mut plans = set(&[("label-v1", text)]);
         plans.plans[0].path = PathBuf::from("plans/other.yaml");
-        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent") });
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None });
         let found = messages(&report);
         assert!(found.iter().any(|m| m.contains("file must be named label-v1.yaml")), "{found:?}");
         assert!(found.iter().any(|m| m.contains("more than one size label")), "{found:?}");
@@ -787,7 +866,7 @@ issues:
   - {key: b, title: B, scope: [b/], accept: [x], from: [12]}
 "#;
         let plans = set(&[("collect-v1", text)]);
-        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent") });
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None });
         assert!(report.ok, "{:?} {:?}", report.file_errors, messages(&report));
         let file = &plans.plans[0].file;
         assert_eq!(file.milestone.as_deref(), Some("v0.3.0"));
@@ -829,11 +908,167 @@ issues:
     #[test]
     fn a_plan_without_the_new_fields_still_validates() {
         let plans = set(&[("water-v1", WATER)]);
-        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent") });
+        let report = validate(&plans, &Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None });
         assert!(report.ok, "{:?} {:?}", report.file_errors, messages(&report));
         let file = &plans.plans[0].file;
         assert_eq!(file.milestone, None);
         assert!(file.issues.iter().all(|i| i.from.is_empty()));
+    }
+
+    /// A scratch repository with an empty `.maestro/ipad/`, and options that
+    /// check plans against it and the devices `ios` (`.maestro`) and `ipad`
+    /// (`.maestro/ipad`).
+    fn two_devices(name: &str) -> (PathBuf, Options) {
+        let root = std::env::temp_dir().join(format!("factory-validate-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".maestro/ipad")).unwrap();
+        let devices = device_list("devices:\n  ios: { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n").unwrap();
+        let folders: Vec<&str> = devices.iter().map(|d| d.folder.as_str()).collect();
+        assert_eq!(folders, [".maestro", ".maestro/ipad"]);
+        (root.clone(), Options { flows_dir: root.join(".maestro"), devices, changed: None })
+    }
+
+    #[test]
+    fn each_issue_needs_one_device_label_when_there_are_several() {
+        let text = r#"
+plan: device-v1
+title: Devices
+issues:
+  - {key: none, title: A, scope: [a/], accept: [x]}
+  - {key: both, title: B, scope: [b/], accept: [x], labels: ["device:ios", "device:ipad"]}
+  - {key: watch, title: C, scope: [c/], accept: [x], labels: ["device:watchos"]}
+  - {key: pad, title: D, scope: [d/], accept: [x], labels: ["device:ipad", "size:S"]}
+"#;
+        let (_, opts) = two_devices("several");
+        assert_eq!(
+            messages(&validate(&set(&[("device-v1", text)]), &opts)),
+            vec![
+                "device-v1/none: needs one device label (device:ios or device:ipad)",
+                "device-v1/both: has two device labels (device:ios and device:ipad), but an issue runs on one device",
+                "device-v1/watch: device:watchos isn't in factory.yaml's devices (ios, ipad)",
+            ]
+        );
+    }
+
+    fn warnings(report: &Report) -> Vec<String> {
+        report.plans.iter().flat_map(|p| p.warnings.iter().map(|d| format!("{}: {}", d.subject, d.message))).collect()
+    }
+
+    #[test]
+    fn a_missing_device_label_is_only_a_warning_in_an_unchanged_plan() {
+        // old-v1 was merged before the project listed the iPad. new-v1 is
+        // the plan this check treats as changed.
+        let old = r#"
+plan: old-v1
+title: Old
+issues:
+  - {key: list, title: A, scope: [a/], accept: [x], flows: [a.yaml]}
+  - {key: both, title: B, scope: [b/], accept: [x], labels: ["device:ios", "device:ipad"]}
+  - {key: watch, title: C, scope: [c/], accept: [x], labels: ["device:watchos"]}
+"#;
+        let new = r#"
+plan: new-v1
+title: New
+issues:
+  - {key: none, title: A, scope: [d/], accept: [x]}
+"#;
+        let (root, mut opts) = two_devices("unchanged");
+        std::fs::write(root.join(".maestro/a.yaml"), "appId: x\n").unwrap();
+        opts.changed = Some(BTreeSet::from(["plans/new-v1.yaml".to_string()]));
+        let report = validate(&set(&[("old-v1", old), ("new-v1", new)]), &opts);
+        // Two labels, or an unlisted device, stay errors in any plan.
+        assert_eq!(
+            messages(&report),
+            vec![
+                "old-v1/both: has two device labels (device:ios and device:ipad), but an issue runs on one device",
+                "old-v1/watch: device:watchos isn't in factory.yaml's devices (ios, ipad)",
+                "new-v1/none: needs one device label (device:ios or device:ipad)",
+            ]
+        );
+        // The unlabelled issue runs on the first device, so its flow is
+        // looked for in .maestro, where it is.
+        assert_eq!(warnings(&report), vec!["old-v1/list: has no device label, so it runs on the first device, ios"]);
+
+        // With only the unlabelled plan, nothing fails.
+        let list_only = "plan: old-v1\ntitle: Old\nissues:\n  - {key: list, title: A, scope: [a/], accept: [x], flows: [a.yaml]}\n";
+        let report = validate(&set(&[("old-v1", list_only), ("new-v1", &new.replace("issues:\n  - {key: none,", "issues:\n  - {labels: [\"device:ipad\"], key: none,"))]), &opts);
+        assert!(report.ok, "{:?}", messages(&report));
+
+        // Without a changed set, every plan counts as changed, as before.
+        opts.changed = None;
+        let found = messages(&validate(&set(&[("old-v1", list_only)]), &opts));
+        assert_eq!(found, vec!["old-v1/list: needs one device label (device:ios or device:ipad)"]);
+    }
+
+    #[test]
+    fn one_device_makes_the_label_optional() {
+        let text = r#"
+plan: one-v1
+title: One
+issues:
+  - {key: none, title: A, scope: [a/], accept: [x]}
+  - {key: phone, title: B, scope: [b/], accept: [x], labels: ["device:ios"]}
+  - {key: pad, title: C, scope: [c/], accept: [x], labels: ["device:ipad"]}
+"#;
+        let only_ios = device_list("devices:\n  ios: { acceptance: maestro, simulator: iphone }\n").unwrap();
+        // With no devices at all, the project is the one implicit ios device.
+        for devices in [only_ios, Vec::new()] {
+            let opts = Options { flows_dir: PathBuf::from("/nonexistent"), devices, changed: None };
+            assert_eq!(
+                messages(&validate(&set(&[("one-v1", text)]), &opts)),
+                vec!["one-v1/pad: device:ipad isn't in factory.yaml's devices (ios)"]
+            );
+        }
+    }
+
+    #[test]
+    fn an_ipad_flow_is_looked_for_in_its_own_folder() {
+        let (root, opts) = two_devices("ipad-flow");
+        std::fs::write(root.join(".maestro/a.yaml"), "appId: x\n").unwrap();
+        let text = r#"
+plan: flow-v1
+title: Flows
+issues:
+  - {key: pad, title: A, scope: [a/], accept: [x], labels: ["device:ipad"], flows: [a.yaml]}
+  - {key: phone, title: B, scope: [b/], accept: [x], labels: ["device:ios"], flows: [a.yaml]}
+  - {key: pad-new, title: C, scope: [c/], accept: [x], labels: ["device:ipad"], flows: [{file: b.yaml, new: true}]}
+  - {key: phone-new, title: D, scope: [d/], accept: [x], labels: ["device:ios"], flows: [{file: b.yaml, new: true}]}
+"#;
+        // Each device's b.yaml is its own file, so two issues may both add one.
+        assert_eq!(
+            messages(&validate(&set(&[("flow-v1", text)]), &opts)),
+            vec!["flow-v1/pad: flow 'a.yaml' does not exist in .maestro/ipad and is not marked new"]
+        );
+    }
+
+    #[test]
+    fn a_scope_on_factory_yaml_is_refused() {
+        let text = r#"
+plan: own-v1
+title: Own
+issues:
+  - {key: a, title: A, scope: [factory.yaml], accept: [x]}
+  - {key: b, title: B, scope: [Sources/factory.yaml], accept: [x]}
+"#;
+        assert_eq!(
+            messages(&check(&[("own-v1", text)])),
+            vec!["own-v1/a: scope 'factory.yaml' is under factory.yaml, which no issue may change: it holds the workflow that judges every issue"]
+        );
+    }
+
+    #[test]
+    fn the_devices_come_from_the_factory_file_when_there_is_one() {
+        let (root, _) = two_devices("factory-file");
+        let flows = root.join(".maestro");
+        assert!(Options::read(flows.clone(), &root.join("factory.yaml")).unwrap().devices.is_empty());
+        std::fs::write(root.join("factory.yaml"), "devices:\n  ipad: { acceptance: maestro, simulator: ipad }\n").unwrap();
+        let names: Vec<String> = Options::read(flows.clone(), &root.join("factory.yaml")).unwrap().devices.into_iter().map(|d| d.name).collect();
+        assert_eq!(names, ["ipad"]);
+        // A file that is there but can't be read or parsed is an error, not "no devices".
+        std::fs::write(root.join("factory.yaml"), "devices:\n  ipad: { acceptance: maestro }\n").unwrap();
+        let error = format!("{:#}", Options::read(flows.clone(), &root.join("factory.yaml")).err().expect("an error"));
+        assert!(error.contains("a maestro device needs simulator"), "{error}");
+        assert!(Options::read(flows, &root.join(".maestro")).is_err());
     }
 
     #[test]

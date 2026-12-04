@@ -2,6 +2,8 @@ You are the reviewer for one GitHub issue. Another developer, from a different v
 
 Read AGENTS.md first. The current directory is the repository at the commit under review.
 
+This issue is for the {{device}} device. Its acceptance flows ({{acceptance_kind}}) are in `{{acceptance_dir}}`.
+
 # Issue #{{number}}: {{title}}
 
 {{summary}}
@@ -27,7 +29,7 @@ Read AGENTS.md first. The current directory is the repository at the commit unde
 # What was verified
 
 - Commit under review: `{{head_sha}}`
-- `./verify.sh`, which builds the app, runs the unit tests in `Tests/` if there are any, and runs flows in `.maestro/`: {{verify_result}}. {{verify_plan_for_review}}
+- `./verify.sh`, which builds the app, runs the unit tests in `Tests/` if there are any, and runs flows in `{{acceptance_dir}}`: {{verify_result}}. {{verify_plan_for_review}}
 
 The scope gate, the build, the unit tests and the flows have passed. They prove only what they check. Your job is the rest: whether the code meets each acceptance criterion beyond what the flows check, whether every accessibility ID is on the right element, and whether there are bugs.
 

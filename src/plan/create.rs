@@ -8,8 +8,9 @@
 
 use super::model::{Dep, IssueSpec, PlanSet};
 use super::validate::Report;
+use crate::engine::workflow::DEVICE_LABEL;
 use crate::gh;
-use crate::labels::{FACTORY, LABELS};
+use crate::labels::{device_description, DEVICE_COLOR, FACTORY, LABELS};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -446,19 +447,21 @@ fn issue_list(numbers: &[u64]) -> String {
 }
 
 /// Creates issues with the `factory` label and their plan's milestone. The
-/// label and each milestone are looked up at the first issue that needs them,
-/// so a run that creates nothing leaves them alone.
+/// labels and each milestone are looked up at the first issue that needs
+/// them, so a run that creates nothing leaves them alone.
 struct IssueMaker<'a> {
     github: &'a dyn Github,
     /// Whether new issues get `factory`, once the label has been checked.
     labelled: Option<bool>,
+    /// The `device:` labels already made, or tried, in this run.
+    devices: BTreeSet<String>,
     /// Milestone numbers by title.
     milestones: HashMap<String, u64>,
 }
 
 impl<'a> IssueMaker<'a> {
     fn new(github: &'a dyn Github) -> Self {
-        IssueMaker { github, labelled: None, milestones: HashMap::new() }
+        IssueMaker { github, labelled: None, devices: BTreeSet::new(), milestones: HashMap::new() }
     }
 
     /// `labels` are the plan's own. `factory` goes after them.
@@ -483,6 +486,16 @@ impl<'a> IssueMaker<'a> {
             }
             made.is_ok()
         });
+        // A device label stays on its issue even when it can't be made here,
+        // since it picks what the issue runs on.
+        for label in labels.iter().filter(|label| label.starts_with(DEVICE_LABEL)) {
+            if self.devices.insert(label.clone()) {
+                let device = &label[DEVICE_LABEL.len()..];
+                if let Err(e) = github.ensure_label(label, DEVICE_COLOR, &device_description(device)) {
+                    warnings.push(format!("the {label} label could not be made: {e}"));
+                }
+            }
+        }
         let mut labels = labels.to_vec();
         if labelled {
             labels.push(FACTORY.to_string());
@@ -881,6 +894,7 @@ impl Github for GhIssues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::workflow::{device_list, DeviceInfo};
     use crate::plan::model::{parse_str, LoadedPlan};
     use crate::plan::validate::{validate, Options};
     use std::cell::RefCell;
@@ -1024,12 +1038,17 @@ issues:
 "#;
 
     fn load(files: &[(&str, &str)]) -> (PlanSet, Report) {
+        load_for(files, Vec::new())
+    }
+
+    /// Loads plans for a project that lists `devices`.
+    fn load_for(files: &[(&str, &str)], devices: Vec<DeviceInfo>) -> (PlanSet, Report) {
         let mut set = PlanSet::default();
         for (name, text) in files {
             let file = parse_str(text).expect("plan parses");
             set.plans.push(LoadedPlan { path: PathBuf::from(format!("plans/{name}.yaml")), file });
         }
-        let report = validate(&set, &Options { flows_dir: PathBuf::from("/nonexistent") });
+        let report = validate(&set, &Options { flows_dir: PathBuf::from("/nonexistent"), devices, changed: None });
         assert!(report.ok, "{:?}", report.plans.iter().map(|p| &p.errors).collect::<Vec<_>>());
         (set, report)
     }
@@ -1227,6 +1246,56 @@ issues:
         assert_eq!(fake.created_with.borrow()[&2].labels, vec!["size:S"]);
         assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
         assert!(outcome.warnings[0].contains("factory label"), "{:?}", outcome.warnings);
+    }
+
+    /// Two iPad issues and one iPhone issue, in a project that lists both.
+    const DEVICES: &str = r#"
+plan: pad-v1
+title: Both devices
+issues:
+  - {key: pad-a, title: Pad A, scope: [a/], accept: [x], labels: ["device:ipad"]}
+  - {key: pad-b, title: Pad B, scope: [b/], accept: [x], labels: ["device:ipad", "size:S"]}
+  - {key: phone, title: Phone, scope: [c/], accept: [x], labels: ["device:ios"]}
+"#;
+
+    fn ios_and_ipad() -> Vec<DeviceInfo> {
+        device_list("devices:\n  ios: { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n").unwrap()
+    }
+
+    #[test]
+    fn a_device_label_is_made_once_before_its_first_issue() {
+        let (set, report) = load_for(&[("pad-v1", DEVICES)], ios_and_ipad());
+        let fake = Fake::default();
+        let outcome = create(&set, &report, &[0], &fake, false).unwrap();
+
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let made = fake.created_with.borrow();
+        assert_eq!(made[&2].labels, vec!["device:ipad", "factory"]);
+        assert_eq!(made[&3].labels, vec!["device:ipad", "size:S", "factory"]);
+        assert_eq!(made[&4].labels, vec!["device:ios", "factory"]);
+        let calls = fake.label_calls.borrow();
+        let calls: Vec<(&str, &str, &str)> = calls.iter().map(|(n, c, d)| (n.as_str(), c.as_str(), d.as_str())).collect();
+        assert_eq!(calls[0].0, "factory");
+        assert_eq!(
+            calls[1..],
+            [("device:ipad", "0052cc", "Runs the ipad device's workflow"), ("device:ios", "0052cc", "Runs the ios device's workflow")]
+        );
+    }
+
+    #[test]
+    fn a_device_label_that_cant_be_made_is_a_warning() {
+        let (set, report) = load_for(&[("pad-v1", DEVICES)], ios_and_ipad());
+        let fake = Fake { label_fails: true, ..Fake::default() };
+        let outcome = create(&set, &report, &[0], &fake, false).unwrap();
+
+        assert_eq!(counts(&outcome.plans[0]), (4, 0));
+        // Each label is tried once, and its issues still name their device.
+        let tried: Vec<String> = fake.label_calls.borrow().iter().map(|(n, _, _)| n.clone()).collect();
+        assert_eq!(tried, ["factory", "device:ipad", "device:ios"]);
+        assert_eq!(fake.created_with.borrow()[&3].labels, vec!["device:ipad", "size:S"]);
+        assert_eq!(outcome.warnings.len(), 3, "{:?}", outcome.warnings);
+        assert!(outcome.warnings[1].starts_with("the device:ipad label could not be made: "), "{:?}", outcome.warnings);
+        assert!(outcome.warnings[2].starts_with("the device:ios label could not be made: "), "{:?}", outcome.warnings);
     }
 
     /// Two entries collected from person-made #12.

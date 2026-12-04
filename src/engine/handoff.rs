@@ -244,6 +244,7 @@ mod tests {
             failure: failure.map(str::to_string),
             wake_at: None,
             updated_at: "2026-11-24T10:05:00Z".into(),
+            device: None,
         }
     }
 

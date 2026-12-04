@@ -219,10 +219,15 @@ struct StepSpec {
     model: Option<String>,
 }
 
+/// One entry of a list of steps: `name: { module: ... }`.
+type StepEntry = BTreeMap<String, StepSpec>;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FactoryFile {
-    workflow: Vec<BTreeMap<String, StepSpec>>,
+    workflow: Vec<StepEntry>,
+    /// The devices an issue's label picks from. Absent, one iPhone device.
+    devices: Option<Devices>,
     #[serde(default)]
     on_fail: BTreeMap<String, String>,
     #[serde(default)]
@@ -259,6 +264,50 @@ struct Limits {
     judgments: Option<u32>,
 }
 
+/// One device of the `devices` block, checked by `profiles`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceSpec {
+    acceptance: String,
+    simulator: Option<String>,
+    folder: Option<String>,
+    /// Its own steps. Absent, it runs the top-level `workflow`.
+    workflow: Option<Vec<StepEntry>>,
+}
+
+/// The `devices` block in the file's order, since the first device listed
+/// is the one an issue without a device label runs on.
+#[derive(Debug)]
+struct Devices(Vec<(String, DeviceSpec)>);
+
+impl<'de> Deserialize<'de> for Devices {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Devices, D::Error> {
+        struct InOrder;
+        impl<'de> serde::de::Visitor<'de> for InOrder {
+            type Value = Devices;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map from device names to profiles")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Devices, A::Error> {
+                let mut devices = Vec::new();
+                while let Some(device) = map.next_entry::<String, DeviceSpec>()? {
+                    devices.push(device);
+                }
+                Ok(Devices(devices))
+            }
+        }
+        deserializer.deserialize_map(InOrder)
+    }
+}
+
+/// Only the `devices` block of a `factory.yaml`, the rest left unread.
+#[derive(Deserialize)]
+struct DevicesBlock {
+    devices: Option<Devices>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Step {
     pub name: String,
@@ -289,24 +338,128 @@ pub struct Workflow {
     pub judgments: u32,
     /// The module that writes the pull request's summary.
     pub summary: Option<Step>,
+    /// The devices an issue may run on, in the file's order. Never empty.
+    pub devices: Vec<Device>,
 }
 
-/// `read(module, file)` returns a module file's text, or `None` when the
-/// module or file does not exist.
-pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<Workflow> {
-    let file: FactoryFile = match crate::yaml::from_str(text) {
-        Ok(file) => file,
-        Err(e) => bail!("factory.yaml: {e}"),
-    };
-    let mut errors: Vec<String> = Vec::new();
+/// What a label naming a device starts with, as in `device:ipad`.
+pub const DEVICE_LABEL: &str = "device:";
+
+/// Where the first `maestro` device keeps its flows, as every project did
+/// before devices.
+const MAESTRO_FOLDER: &str = ".maestro";
+
+/// Where an `xcuitest` device keeps its tests unless it sets `folder`.
+const XCUITEST_FOLDER: &str = "UITests/Acceptance";
+
+/// The kind of acceptance test a device runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptanceKind {
+    Maestro,
+    Xcuitest,
+}
+
+impl AcceptanceKind {
+    fn parse(name: &str) -> Option<AcceptanceKind> {
+        [AcceptanceKind::Maestro, AcceptanceKind::Xcuitest].into_iter().find(|kind| kind.as_str() == name)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AcceptanceKind::Maestro => "maestro",
+            AcceptanceKind::Xcuitest => "xcuitest",
+        }
+    }
+}
+
+/// Which simulators a device's slots of the `simulator` pool are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulatorKind {
+    Iphone,
+    Ipad,
+}
+
+impl SimulatorKind {
+    fn parse(name: &str) -> Option<SimulatorKind> {
+        [SimulatorKind::Iphone, SimulatorKind::Ipad].into_iter().find(|kind| kind.as_str() == name)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SimulatorKind::Iphone => "iphone",
+            SimulatorKind::Ipad => "ipad",
+        }
+    }
+
+    /// The simulator that holds pool slot `slot`, as `factory-ipad-2`.
+    pub fn slot_name(&self, slot: u32) -> String {
+        match self {
+            SimulatorKind::Iphone => format!("factory-sim-{slot}"),
+            SimulatorKind::Ipad => format!("factory-ipad-{slot}"),
+        }
+    }
+}
+
+/// A device's profile from `factory.yaml`, without its steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// What its label names, as `ipad` in `device:ipad`.
+    pub name: String,
+    pub acceptance: AcceptanceKind,
+    /// None for a device that runs on no simulator.
+    pub simulator: Option<SimulatorKind>,
+    /// Where its acceptance files live, without a trailing slash.
+    pub folder: String,
+}
+
+impl DeviceInfo {
+    /// The one profile of a project that lists no devices: `ios`, running
+    /// the Maestro flows in `.maestro` on iPhone simulators.
+    pub fn implicit() -> DeviceInfo {
+        DeviceInfo { name: "ios".into(), acceptance: AcceptanceKind::Maestro, simulator: Some(SimulatorKind::Iphone), folder: MAESTRO_FOLDER.into() }
+    }
+}
+
+/// A device and the steps an issue for it runs.
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub info: DeviceInfo,
+    pub steps: Vec<Step>,
+}
+
+impl Workflow {
+    /// The device an issue's labels pick: the one its `device:` label names,
+    /// or the first device listed when it has none. An Err is the reason the
+    /// issue can't run, for a person to read.
+    pub fn device_for(&self, labels: &[String]) -> std::result::Result<&Device, String> {
+        let named: Vec<&str> = labels.iter().map(String::as_str).filter(|label| label.starts_with(DEVICE_LABEL)).collect();
+        match named.as_slice() {
+            [] => Ok(&self.devices[0]),
+            [label] => self.devices.iter().find(|device| device.info.name == label[DEVICE_LABEL.len()..]).ok_or_else(|| {
+                let listed: Vec<&str> = self.devices.iter().map(|device| device.info.name.as_str()).collect();
+                format!("{label} isn't in factory.yaml's devices ({})", listed.join(", "))
+            }),
+            [first @ .., last] => {
+                let count = if named.len() == 2 { "two".to_string() } else { named.len().to_string() };
+                Err(format!("the issue has {count} device labels, {} and {last}", first.join(", ")))
+            }
+        }
+    }
+}
+
+/// Reads one list of steps, the workflow's or a device's own, and checks it
+/// as a chain: each module is sound, each need is met by an earlier step,
+/// `on_fail` sends each failure back to an earlier step of this list, and
+/// the roles come in order. Problems go to `errors`.
+fn chain(entries: &[StepEntry], on_fail: &BTreeMap<String, String>, read: &dyn Fn(&str, &str) -> Option<String>, errors: &mut Vec<String>) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut available: BTreeSet<String> = PROVIDED.iter().map(|s| s.to_string()).collect();
 
-    if file.workflow.is_empty() {
+    if entries.is_empty() {
         errors.push("workflow has no steps".into());
     }
-    for entry in &file.workflow {
+    for entry in entries {
         let Some((name, spec)) = entry.iter().next().filter(|_| entry.len() == 1) else {
             errors.push("each workflow entry must be one `name: { module: ... }` pair".into());
             continue;
@@ -427,8 +580,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
         });
     }
 
-    let position_of = |name: &String| file.workflow.iter().position(|entry| entry.keys().next() == Some(name));
-    for (from, to) in &file.on_fail {
+    let position_of = |name: &String| entries.iter().position(|entry| entry.keys().next() == Some(name));
+    for (from, to) in on_fail {
         for step in [from, to] {
             if !names.contains(step) {
                 errors.push(format!("on_fail refers to '{step}', which is not a step"));
@@ -445,7 +598,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
     // with no on_fail could only ever stop the run.
     for step in &steps {
         let can_fail = step.def.kind == Kind::Check || step.def.role == Some(Role::Review);
-        if can_fail && !file.on_fail.contains_key(&step.name) {
+        if can_fail && !on_fail.contains_key(&step.name) {
             errors.push(format!("step '{}' can fail and has no on_fail: say which earlier step its failure goes back to", step.name));
         }
     }
@@ -454,7 +607,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
     // to a full run after it. Without one, an issue would merge without the
     // whole suite ever passing on its code. Checked once every step could be
     // read, since any later step may be that full run.
-    if steps.len() == file.workflow.len() {
+    if steps.len() == entries.len() {
         if let Some(last) = steps.iter().rposition(|s| s.def.runs_issue_flows()) {
             if !steps[last + 1..].iter().any(|s| s.def.runs_every_flow()) {
                 let step = &steps[last];
@@ -474,7 +627,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
     };
     // Checked whenever every step could be read, so that one mistake does
     // not hide the others from someone editing the file.
-    if steps.len() == file.workflow.len() {
+    if steps.len() == entries.len() {
         match position(Role::Dev).as_slice() {
             [dev] => {
                 let dev_step = &steps[*dev];
@@ -509,6 +662,39 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
         }
     }
 
+    steps
+}
+
+/// `read(module, file)` returns a module file's text, or `None` when the
+/// module or file does not exist.
+pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<Workflow> {
+    let file: FactoryFile = match crate::yaml::from_str(text) {
+        Ok(file) => file,
+        Err(e) => bail!("factory.yaml: {e}"),
+    };
+    let mut errors: Vec<String> = Vec::new();
+    let steps = chain(&file.workflow, &file.on_fail, read, &mut errors);
+
+    // Each device runs its own steps, checked like the workflow's, or else
+    // the workflow's. `lists` keeps every list of steps with what its
+    // problems start with, for the reserved names below.
+    let mut lists: Vec<(String, &[StepEntry])> = vec![(String::new(), file.workflow.as_slice())];
+    let mut devices = Vec::new();
+    for (info, own) in profiles(file.devices.as_ref(), &mut errors) {
+        let steps = match own {
+            None => steps.clone(),
+            Some(entries) => {
+                let at = format!("devices.{}.workflow: ", info.name);
+                let mut problems = Vec::new();
+                let steps = chain(entries, &file.on_fail, read, &mut problems);
+                errors.extend(problems.iter().map(|problem| format!("{at}{problem}")));
+                lists.push((at, entries));
+                steps
+            }
+        };
+        devices.push(Device { info, steps });
+    }
+
     let fix_rounds = file.limits.fix_rounds.unwrap_or(DEFAULT_FIX_ROUNDS);
     if fix_rounds > MAX_FIX_ROUNDS {
         errors.push(format!("limits.fix_rounds is {fix_rounds}, and the most the engine allows is {MAX_FIX_ROUNDS}"));
@@ -531,9 +717,11 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
         if settings.wait_minutes == 0 || settings.wait_minutes > 180 {
             errors.push("github.wait_minutes must be between 1 and 180".to_string());
         }
-        for reserved in ["sync", "pr", "github", "merge"] {
-            if names.contains(reserved) {
-                errors.push(format!("'{reserved}' is a step the engine adds itself and can't be a step name"));
+        for (at, entries) in &lists {
+            for reserved in ["sync", "pr", "github", "merge"] {
+                if entries.iter().any(|entry| entry.contains_key(reserved)) {
+                    errors.push(format!("{at}'{reserved}' is a step the engine adds itself and can't be a step name"));
+                }
             }
         }
     }
@@ -558,7 +746,99 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
     if !errors.is_empty() {
         bail!("factory.yaml is not valid:\n  - {}", errors.join("\n  - "));
     }
-    Ok(Workflow { steps, on_fail: file.on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary })
+    Ok(Workflow { steps, on_fail: file.on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, devices })
+}
+
+/// The device profiles of a `factory.yaml` text, read without the modules
+/// its steps name, for plan checking.
+pub fn device_list(text: &str) -> Result<Vec<DeviceInfo>> {
+    let block: DevicesBlock = match crate::yaml::from_str(text) {
+        Ok(block) => block,
+        Err(e) => bail!("factory.yaml: {e}"),
+    };
+    let mut errors = Vec::new();
+    let devices = profiles(block.devices.as_ref(), &mut errors);
+    if !errors.is_empty() {
+        bail!("factory.yaml is not valid:\n  - {}", errors.join("\n  - "));
+    }
+    Ok(devices.into_iter().map(|(info, _)| info).collect())
+}
+
+/// The profiles of the `devices` block in its order, each with its own steps
+/// when it gives them. Without `devices`, the one implicit `ios` profile.
+/// Problems go to `errors`.
+fn profiles<'a>(devices: Option<&'a Devices>, errors: &mut Vec<String>) -> Vec<(DeviceInfo, Option<&'a [StepEntry]>)> {
+    let Some(Devices(devices)) = devices else {
+        return vec![(DeviceInfo::implicit(), None)];
+    };
+    if devices.is_empty() {
+        errors.push("devices lists no device: list one, or leave devices out to run every issue on an iPhone".into());
+    }
+    let xcuitests = devices.iter().filter(|(_, spec)| spec.acceptance == AcceptanceKind::Xcuitest.as_str()).count();
+    let mut names = BTreeSet::new();
+    let mut maestro_listed = false;
+    let mut found = Vec::new();
+    for (name, spec) in devices {
+        let mut problem = |message: String| errors.push(format!("devices.{name}: {message}"));
+        if !name.starts_with(|c: char| c.is_ascii_lowercase()) || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+            problem("a device name is lowercase letters and digits, starting with a letter, such as ipad".into());
+        }
+        if !names.insert(name) {
+            problem("the device is listed twice".into());
+        }
+        let simulator = match spec.simulator.as_deref() {
+            None => None,
+            Some(given) => SimulatorKind::parse(given).or_else(|| {
+                problem(format!("simulator is '{given}' (use iphone or ipad)"));
+                None
+            }),
+        };
+        let Some(acceptance) = AcceptanceKind::parse(&spec.acceptance) else {
+            problem(format!("acceptance is '{}' (use maestro or xcuitest)", spec.acceptance));
+            continue;
+        };
+        match acceptance {
+            AcceptanceKind::Maestro if spec.simulator.is_none() => problem("a maestro device needs simulator: iphone or ipad".into()),
+            AcceptanceKind::Maestro => {}
+            AcceptanceKind::Xcuitest => {
+                problem("acceptance: xcuitest comes in stage 2".into());
+                if xcuitests > 1 && spec.folder.is_none() {
+                    problem("with more than one xcuitest device, each needs its own folder".into());
+                }
+            }
+        }
+        let folder = match (&spec.folder, acceptance) {
+            (Some(given), _) => {
+                let folder = given.trim_end_matches('/');
+                match acceptance {
+                    AcceptanceKind::Maestro if !maestro_folder(folder) => problem(format!(
+                        "a maestro device's folder must be {MAESTRO_FOLDER} or under {MAESTRO_FOLDER}/, named with letters, digits, -, _ and . only, such as {MAESTRO_FOLDER}/ipad. It is '{given}'"
+                    )),
+                    AcceptanceKind::Xcuitest if folder.split('/').any(|part| matches!(part, "" | "." | "..")) => {
+                        problem(format!("folder is '{given}': use a plain path inside the project, such as {XCUITEST_FOLDER}"))
+                    }
+                    _ => {}
+                }
+                folder.to_string()
+            }
+            (None, AcceptanceKind::Maestro) if !maestro_listed => MAESTRO_FOLDER.to_string(),
+            (None, AcceptanceKind::Maestro) => format!("{MAESTRO_FOLDER}/{name}"),
+            (None, AcceptanceKind::Xcuitest) => XCUITEST_FOLDER.to_string(),
+        };
+        maestro_listed |= acceptance == AcceptanceKind::Maestro;
+        found.push((DeviceInfo { name: name.clone(), acceptance, simulator, folder }, spec.workflow.as_deref()));
+    }
+    found
+}
+
+/// Whether a `maestro` device's folder, without its trailing slash, is
+/// `.maestro` or a folder under it. Only there do the developer's flow lock
+/// and the ID search's exclusion cover it. Its names are plain, so its paths
+/// are safe inside a shell command's single quotes.
+fn maestro_folder(folder: &str) -> bool {
+    let mut parts = folder.split('/');
+    parts.next() == Some(MAESTRO_FOLDER)
+        && parts.all(|part| !matches!(part, "" | "." | "..") && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
 }
 
 /// Loads a module the engine calls itself, outside the sequence of steps:
@@ -914,5 +1194,143 @@ workflow:
   - develop: { module: agent/dev, vendor: codex }
 ";
         assert!(errors(text).contains("needs 'head_sha'"));
+    }
+
+    #[test]
+    fn a_file_without_devices_is_one_ios_profile() {
+        let workflow = parse(SCOPED, &builtin).unwrap();
+        assert_eq!(workflow.devices.len(), 1);
+        let ios = &workflow.devices[0].info;
+        assert_eq!((ios.name.as_str(), ios.acceptance, ios.simulator, ios.folder.as_str()), ("ios", AcceptanceKind::Maestro, Some(SimulatorKind::Iphone), ".maestro"));
+        assert_eq!(workflow.devices[0].steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), workflow.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(device_list(SCOPED).unwrap(), vec![ios.clone()]);
+    }
+
+    #[test]
+    fn devices_keep_their_order_and_folders() {
+        let text = format!("{SCOPED}devices:\n  ipad: {{ acceptance: maestro, simulator: ipad }}\n  ios: {{ acceptance: maestro, simulator: iphone }}\n");
+        let workflow = parse(&text, &builtin).unwrap();
+        let names: Vec<(&str, &str)> = workflow.devices.iter().map(|d| (d.info.name.as_str(), d.info.folder.as_str())).collect();
+        assert_eq!(names, [("ipad", ".maestro"), ("ios", ".maestro/ios")]);
+        assert_eq!(device_list(&text).unwrap()[1].simulator, Some(SimulatorKind::Iphone));
+    }
+
+    #[test]
+    fn a_device_may_have_its_own_steps_and_folder() {
+        let text = format!(
+            "{SCOPED}devices:
+  ios: {{ acceptance: maestro, simulator: iphone }}
+  ipad:
+    acceptance: maestro
+    simulator: ipad
+    folder: .maestro/pad
+    workflow:
+      - develop: {{ module: agent/dev, vendor: claude }}
+      - verify:  {{ module: check/verify }}
+      - review:  {{ module: agent/review, vendor: codex }}
+      - full:    {{ module: check/verify-full }}
+"
+        );
+        let workflow = parse(&text, &builtin).unwrap();
+        let chain = |steps: &[Step]| steps.iter().map(|s| (s.name.clone(), s.module.clone(), s.vendor)).collect::<Vec<_>>();
+        let own = [("develop", "agent/dev", Some(Vendor::Claude)), ("verify", "check/verify", None), ("review", "agent/review", Some(Vendor::Codex)), ("full", "check/verify-full", None)];
+        assert_eq!(chain(&workflow.devices[1].steps), own.map(|(name, module, vendor)| (name.to_string(), module.to_string(), vendor)));
+        assert_eq!(chain(&workflow.devices[0].steps), chain(&workflow.steps));
+        assert_eq!(workflow.devices[1].info.folder, ".maestro/pad");
+        // A folder is kept without its trailing slash.
+        let slash = text.replace("folder: .maestro/pad", "folder: .maestro/pad/");
+        assert_eq!(device_list(&slash).unwrap()[1].folder, ".maestro/pad");
+    }
+
+    #[test]
+    fn a_devices_own_steps_are_checked_like_the_workflow() {
+        let own = |steps: &str| format!("{SCOPED}devices:\n  ios: {{ acceptance: maestro, simulator: iphone }}\n  ipad:\n    acceptance: maestro\n    simulator: ipad\n    workflow:\n{steps}");
+        // A scoped verify with no full run after it.
+        let unscoped = own("      - develop: { module: agent/dev, vendor: codex }\n      - verify:  { module: check/verify-flows }\n      - review:  { module: agent/review, vendor: claude }\n");
+        let found = errors(&unscoped);
+        assert!(found.contains("devices.ipad.workflow: step 'verify' (check/verify-flows) runs only the issue's flows"), "{found}");
+        // on_fail names `full`, which this device's steps don't have.
+        assert!(found.contains("devices.ipad.workflow: on_fail refers to 'full', which is not a step"), "{found}");
+        // The top-level workflow is still fine, so nothing else is reported.
+        assert_eq!(found.lines().count(), 3, "{found}");
+        let same_vendor = own("      - develop: { module: agent/dev, vendor: claude }\n      - verify:  { module: check/verify-flows }\n      - review:  { module: agent/review, vendor: claude }\n      - full:    { module: check/verify-full }\n");
+        assert!(errors(&same_vendor).contains("devices.ipad.workflow: step 'review' must use a different vendor"), "{}", errors(&same_vendor));
+        let github = format!("{}github: {{}}\n", own("      - develop: { module: agent/dev, vendor: codex }\n      - merge:   { module: check/verify }\n      - review:  { module: agent/review, vendor: claude }\n      - full:    { module: check/verify-full }\n"));
+        assert!(errors(&github).contains("devices.ipad.workflow: 'merge' is a step the engine adds itself"), "{}", errors(&github));
+    }
+
+    #[test]
+    fn bad_profiles_are_refused() {
+        for (devices, wanted) in [
+            ("  mac: { acceptance: xcuitest }\n", "devices.mac: acceptance: xcuitest comes in stage 2"),
+            ("  ios: { acceptance: maestro }\n", "devices.ios: a maestro device needs simulator: iphone or ipad"),
+            ("  ios: { acceptance: maestro, simulator: watch }\n", "devices.ios: simulator"),
+            ("  Big-Pad: { acceptance: maestro, simulator: ipad }\n", "devices.Big-Pad: a device name"),
+            ("  ios: { acceptance: maestro, simulator: iphone, colour: red }\n", "unknown field"),
+            ("  ios: { acceptance: espresso, simulator: iphone }\n", "devices.ios: acceptance is 'espresso'"),
+            ("  ios: { acceptance: maestro, simulator: iphone, folder: ../flows }\n", "devices.ios: a maestro device's folder must be .maestro or under .maestro/"),
+            ("  mac: { acceptance: xcuitest, folder: ../UITests }\n", "devices.mac: folder is '../UITests': use a plain path inside the project, such as UITests/Acceptance"),
+            ("  mac: { acceptance: xcuitest }\n  macmini: { acceptance: xcuitest }\n", "devices.macmini: with more than one xcuitest device, each needs its own folder"),
+            ("  ios: { acceptance: maestro, simulator: iphone }\n  ios: { acceptance: maestro, simulator: ipad }\n", "devices.ios: the device is listed twice"),
+            ("  ios: { simulator: iphone }\n", "devices.ios: missing field `acceptance`"),
+            ("  {}\n", "devices lists no device"),
+        ] {
+            let text = format!("{SCOPED}devices:\n{devices}");
+            let error = parse(&text, &builtin).unwrap_err().to_string();
+            assert!(error.contains(wanted), "{devices}: {error}");
+            // Plan checking reads the same rules, without the modules.
+            let error = device_list(&text).unwrap_err().to_string();
+            assert!(error.contains(wanted), "{devices}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_maestro_devices_folder_is_maestro_or_under_it() {
+        // The `.maestro/` lock and the ID search's exclusion cover every
+        // device's flows only there, and its names go inside single quotes.
+        let profile = |folder: &str| format!("{SCOPED}devices:\n  ios: {{ acceptance: maestro, simulator: iphone }}\n  pad: {{ acceptance: maestro, simulator: ipad, folder: \"{folder}\" }}\n");
+        for (folder, kept) in [(".maestro/pad", ".maestro/pad"), (".maestro", ".maestro"), (".maestro/pad/", ".maestro/pad"), (".maestro/i-pad_2.v", ".maestro/i-pad_2.v")] {
+            assert_eq!(device_list(&profile(folder)).unwrap()[1].folder, kept, "{folder}");
+            assert_eq!(parse(&profile(folder), &builtin).unwrap().devices[1].info.folder, kept, "{folder}");
+        }
+        for folder in ["flows/pad", ".maestro/it's", ".maestro/pad flows", ".maestrox/pad", "/.maestro/pad", ".maestro//pad", ".maestro/../flows", ".maestro/./pad"] {
+            let error = device_list(&profile(folder)).unwrap_err().to_string();
+            assert!(error.contains("devices.pad: a maestro device's folder must be .maestro or under .maestro/"), "{folder}: {error}");
+            assert!(error.contains(&format!("It is '{folder}'")), "{folder}: {error}");
+        }
+    }
+
+    #[test]
+    fn device_list_reads_only_the_devices() {
+        // The steps name a module that doesn't exist, which only parse reads.
+        let text = "workflow:\n  - develop: { module: agent/nothing }\ndevices:\n  ipad: { acceptance: maestro, simulator: ipad }\n";
+        assert!(errors(text).contains("module 'agent/nothing' does not exist"));
+        let devices = device_list(text).unwrap();
+        assert_eq!((devices[0].name.as_str(), devices[0].simulator), ("ipad", Some(SimulatorKind::Ipad)));
+    }
+
+    #[test]
+    fn kinds_have_names_and_simulator_slots() {
+        assert_eq!((AcceptanceKind::Maestro.as_str(), AcceptanceKind::Xcuitest.as_str()), ("maestro", "xcuitest"));
+        assert_eq!((SimulatorKind::Iphone.as_str(), SimulatorKind::Ipad.as_str()), ("iphone", "ipad"));
+        assert_eq!((SimulatorKind::Iphone.slot_name(2), SimulatorKind::Ipad.slot_name(1)), ("factory-sim-2".to_string(), "factory-ipad-1".to_string()));
+    }
+
+    #[test]
+    fn a_label_picks_the_device() {
+        let workflow = parse(&format!("{SCOPED}devices:\n  ios: {{ acceptance: maestro, simulator: iphone }}\n  ipad: {{ acceptance: maestro, simulator: ipad }}\n"), &builtin).unwrap();
+        let pick = |labels: &[&str]| workflow.device_for(&labels.iter().map(|l| l.to_string()).collect::<Vec<_>>()).map(|d| d.info.name.clone());
+        assert_eq!(pick(&["today"]), Ok("ios".into()));
+        assert_eq!(pick(&["device:ipad", "size:S"]), Ok("ipad".into()));
+        assert_eq!(pick(&["device:ios", "device:ipad"]), Err("the issue has two device labels, device:ios and device:ipad".into()));
+        assert_eq!(pick(&["device:ios", "device:ipad", "device:ios"]), Err("the issue has 3 device labels, device:ios, device:ipad and device:ios".into()));
+    }
+
+    #[test]
+    fn a_label_for_an_unlisted_device_is_refused() {
+        let workflow = parse(SCOPED, &builtin).unwrap();
+        let labels = |l: &str| vec![l.to_string()];
+        assert_eq!(workflow.device_for(&labels("device:ios")).map(|d| d.info.name.clone()), Ok("ios".into()));
+        assert_eq!(workflow.device_for(&labels("device:watchos")).map(|d| d.info.name.clone()), Err("device:watchos isn't in factory.yaml's devices (ios)".into()));
     }
 }

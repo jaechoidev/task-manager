@@ -256,6 +256,8 @@ struct BoardEntry: Codable, Equatable, Identifiable {
     var state: String?
     var stage: String?
     var pass: Int?
+    /// The device its run picked, as `ipad`.
+    var device: String?
 
     var id: Int { number }
 }
@@ -324,6 +326,14 @@ func runningLine(_ entry: BoardEntry, now: Int) -> String {
     if let pass = entry.pass, pass > 1 { parts.append("pass \(pass)") }
     if let since = entry.since { parts.append(duration(Double(max(0, now - since)))) }
     return parts.joined(separator: " · ")
+}
+
+/// What the Schedule says beside a running issue's step: its device, then
+/// what it waits for inside its place, or which pass it is on.
+func runningDetail(_ entry: BoardEntry) -> String {
+    let waiting = entry.state == "waiting" && !(entry.waitsOn ?? "").isEmpty
+    let doing = waiting ? "waiting for \(entry.waitsOn ?? "")" : ((entry.pass ?? 1) > 1 ? "pass \(entry.pass ?? 1)" : "")
+    return [entry.device.map { "device: \($0)" } ?? "", doing].filter { !$0.isEmpty }.joined(separator: " · ")
 }
 
 /// Who answered a step: `glm · haiku`, `codex`, or the engine itself.

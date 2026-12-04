@@ -433,6 +433,16 @@ fn a_lent_host_runs_its_share_and_one_report_comes_back() {
 }
 
 #[test]
+fn an_ipad_run_lends_nothing() {
+    // The lent Mac's simulators are iPhones, so it isn't even asked.
+    let bench = lent_bench("ipad");
+    let (output, text) = bench.run(FULL, &[("FACTORY_SIMULATOR", "ipad")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert!(bench.log("log/ssh").is_empty(), "{:?}", bench.log("log/ssh"));
+}
+
+#[test]
 fn a_lent_run_logs_its_share_timing() {
     let bench = lent_bench("timing");
     let (output, text) = bench.run(FULL, &[]);
