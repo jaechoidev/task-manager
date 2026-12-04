@@ -846,9 +846,28 @@ fn run() -> Result<bool> {
                 println!("wrote the pools to {}", home.join("config.yaml").display());
             }
             if prepare {
-                let size = engine::config::Config::load(&home)?.pool("simulator");
-                println!("preparing {size} simulator(s)");
-                engine::capacity::prepare_simulators(size)?;
+                let config = engine::config::Config::load(&home)?;
+                let size = config.pool("simulator");
+                println!("preparing {size} iPhone simulator(s)");
+                engine::capacity::prepare_simulators(size, engine::workflow::SimulatorKind::Iphone)?;
+                // iPads only for a project whose factory.yaml lists one. A
+                // project whose file can't be read is taken to want none.
+                let files: Vec<String> = config
+                    .projects
+                    .iter()
+                    .filter_map(|project| match engine::git::git(&project.path(), &["show", "origin/HEAD:factory.yaml"]) {
+                        Ok(text) => Some(text),
+                        Err(e) => {
+                            let why = format!("{e:#}");
+                            println!("  {}: factory.yaml not read, so no iPads for it: {}", project.dir, why.lines().next().unwrap_or_default());
+                            None
+                        }
+                    })
+                    .collect();
+                if engine::capacity::wants_ipad(&files) {
+                    println!("preparing {size} iPad simulator(s)");
+                    engine::capacity::prepare_simulators(size, engine::workflow::SimulatorKind::Ipad)?;
+                }
             }
             let report = engine::capacity::read();
             match format {

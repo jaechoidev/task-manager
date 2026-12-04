@@ -392,8 +392,6 @@ impl SimulatorKind {
     }
 
     /// The simulator that holds pool slot `slot`, as `factory-ipad-2`.
-    // Part of the device contract before the simulator pool makes iPads.
-    #[allow(dead_code)]
     pub fn slot_name(&self, slot: u32) -> String {
         match self {
             SimulatorKind::Iphone => format!("factory-sim-{slot}"),

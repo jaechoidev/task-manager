@@ -13,6 +13,8 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::process::Command;
 
+use super::workflow::{device_list, SimulatorKind};
+
 // The numbers below come from one measurement: the trial app's verify on a
 // 12-core, 96 GB M2 Max, run 1, 2 and 3 at once on separate simulators. See
 // docs/findings/2026-11-24-capacity.md. The trial app builds in seconds. A
@@ -264,10 +266,10 @@ pub fn pools_of(proposal: &Proposal, providers: &[String]) -> BTreeMap<String, u
     pools
 }
 
-/// The name of the simulator that belongs to a slot. A repository's
-/// `verify.sh` looks for this name.
+/// The name of the iPhone simulator that belongs to a slot. A repository's
+/// `verify.sh` looks for this name, and a lent Mac's pool is iPhones.
 pub fn simulator_name(slot: u32) -> String {
-    format!("factory-sim-{slot}")
+    SimulatorKind::Iphone.slot_name(slot)
 }
 
 /// `simctl`'s answer as JSON.
@@ -286,10 +288,41 @@ pub fn pick_runtime(keys: &[String]) -> Option<String> {
     keys.iter().filter(|key| runtime_version(key).as_ref() == Some(&newest)).min_by_key(|key| key.len()).cloned()
 }
 
-/// Makes sure the simulators for `count` slots exist and have been used
-/// once. A simulator's first boot indexes and migrates for minutes, which
-/// must not happen in the middle of a run. Returns what it did, per slot.
-pub fn prepare_simulators(count: u32) -> Result<Vec<String>> {
+/// What a `kind` simulator is: `iPhone` or `iPad`, as device types start.
+fn family(kind: SimulatorKind) -> &'static str {
+    match kind {
+        SimulatorKind::Iphone => "iPhone",
+        SimulatorKind::Ipad => "iPad",
+    }
+}
+
+/// The identifier of the device type to make a `kind` simulator of, from
+/// `simctl`'s list of device types: a plain current model, `iPhone 17` or
+/// `iPad Pro 11-inch (M5)`, or the last of its kind listed when that model
+/// is not there. None when no device type is of that kind.
+pub fn device_type_for(types: &[serde_json::Value], kind: SimulatorKind) -> Option<String> {
+    let wanted = match kind {
+        SimulatorKind::Iphone => "iPhone 17",
+        SimulatorKind::Ipad => "iPad Pro 11-inch (M5)",
+    };
+    let name = |t: &serde_json::Value| t.get("name").and_then(|n| n.as_str()).map(str::to_string);
+    types
+        .iter()
+        .find(|t| name(t).as_deref() == Some(wanted))
+        .or_else(|| types.iter().rev().find(|t| name(t).is_some_and(|n| n.starts_with(family(kind)))))
+        .and_then(|t| t.get("identifier")?.as_str().map(str::to_string))
+}
+
+/// Whether any of these `factory.yaml` texts lists a device on iPad
+/// simulators. A text that doesn't parse lists none.
+pub fn wants_ipad(texts: &[String]) -> bool {
+    texts.iter().any(|text| device_list(text).is_ok_and(|devices| devices.iter().any(|device| device.simulator == Some(SimulatorKind::Ipad))))
+}
+
+/// Makes sure the `kind` simulators for `count` slots exist and have been
+/// used once. A simulator's first boot indexes and migrates for minutes,
+/// which must not happen in the middle of a run. Returns what it did, per slot.
+pub fn prepare_simulators(count: u32, kind: SimulatorKind) -> Result<Vec<String>> {
     let devices = simctl_json("devices")?;
     let lists = devices.get("devices").and_then(|d| d.as_object()).ok_or_else(|| anyhow!("simctl listed no devices"))?;
     let existing = |name: &str| -> Option<String> {
@@ -299,16 +332,11 @@ pub fn prepare_simulators(count: u32) -> Result<Vec<String>> {
     let runtime = pick_runtime(&keys).ok_or_else(|| anyhow!("no iOS simulator runtime is installed"))?;
     let types = simctl_json("devicetypes")?;
     let type_list = types.get("devicetypes").and_then(|d| d.as_array()).cloned().unwrap_or_default();
-    let named = |wanted: &str| type_list.iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(wanted));
-    // A plain current iPhone. Any iPhone will do when that model is not there.
-    let device_type = named("iPhone 17")
-        .or_else(|| type_list.iter().rev().find(|t| t.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.starts_with("iPhone"))))
-        .and_then(|t| t.get("identifier")?.as_str().map(str::to_string))
-        .ok_or_else(|| anyhow!("no iPhone device type is installed"))?;
+    let device_type = device_type_for(&type_list, kind).ok_or_else(|| anyhow!("no {} device type is installed", family(kind)))?;
 
     let mut done = Vec::new();
     for slot in 1..=count {
-        let name = simulator_name(slot);
+        let name = kind.slot_name(slot);
         if existing(&name).is_some() {
             println!("  {name}: already there");
             done.push(format!("{name}: already there"));
@@ -550,6 +578,33 @@ mod tests {
             .collect();
         assert_eq!(pick_runtime(&keys).as_deref(), Some("com.apple.CoreSimulator.SimRuntime.iOS-27-2"));
         assert_eq!(pick_runtime(&["com.apple.CoreSimulator.SimRuntime.tvOS-27-2".to_string()]), None);
+    }
+
+    #[test]
+    fn each_kind_picks_its_device_type() {
+        let types = |names: &[&str]| -> Vec<serde_json::Value> { names.iter().map(|name| serde_json::json!({"name": name, "identifier": format!("id {name}")})).collect() };
+        let all = types(&["iPhone 16", "iPhone 17", "iPad mini (A17 Pro)", "iPad Pro 11-inch (M5)"]);
+        assert_eq!(device_type_for(&all, SimulatorKind::Iphone).as_deref(), Some("id iPhone 17"));
+        assert_eq!(device_type_for(&all, SimulatorKind::Ipad).as_deref(), Some("id iPad Pro 11-inch (M5)"));
+        // Without that model, the last of its kind in the list.
+        let older = types(&["iPad (A16)", "iPhone 16", "iPhone 16 Pro", "iPad mini (A17 Pro)"]);
+        assert_eq!(device_type_for(&older, SimulatorKind::Ipad).as_deref(), Some("id iPad mini (A17 Pro)"));
+        assert_eq!(device_type_for(&older, SimulatorKind::Iphone).as_deref(), Some("id iPhone 16 Pro"));
+        // With no iPad, none.
+        assert_eq!(device_type_for(&types(&["iPhone 16", "iPhone 17"]), SimulatorKind::Ipad), None);
+    }
+
+    #[test]
+    fn only_a_project_listing_an_ipad_wants_ipads() {
+        let plain = "workflow:\n  - develop: { module: agent/develop }\n".to_string();
+        let ios = "devices:\n  ios: { acceptance: maestro, simulator: iphone }\n".to_string();
+        let ipad = "devices:\n  ios: { acceptance: maestro, simulator: iphone }\n  ipad: { acceptance: maestro, simulator: ipad }\n".to_string();
+        assert!(!wants_ipad(&[plain.clone(), ios.clone()]));
+        assert!(wants_ipad(&[plain, ios, ipad]));
+        // A file that doesn't parse, even one naming an iPad, wants none.
+        let broken = "devices: [\n".to_string();
+        let invalid = "devices:\n  iPad: { acceptance: maestro, simulator: ipad }\n".to_string();
+        assert!(!wants_ipad(&[broken, invalid]));
     }
 
     #[test]
