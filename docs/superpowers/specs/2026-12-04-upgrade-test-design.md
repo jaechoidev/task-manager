@@ -1,6 +1,6 @@
 # The upgrade test at promote
 
-Status: draft for Jae, 2026-12-04. Not built yet.
+Status: approved by Jae, 2026-12-04. Not built yet.
 
 ## Why
 
