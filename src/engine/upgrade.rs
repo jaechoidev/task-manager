@@ -10,6 +10,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::capacity;
+use super::util;
 use super::workflow::SimulatorKind;
 
 /// Where each version's seed and check flows are, relative to the repository.
@@ -59,6 +60,28 @@ pub fn clears_state(flow: &str) -> bool {
         match value {
             Value::Array(items) => items.iter().any(|item| matches!(item, Value::String(command) if CLEARS.contains(&command.as_str())) || walk(item)),
             Value::Object(map) => map.iter().any(|(key, value)| (CLEARS.contains(&key.as_str()) && value != &Value::Bool(false)) || walk(value)),
+            _ => false,
+        }
+    }
+    crate::yaml::documents(flow).map(|documents| documents.iter().any(walk)).unwrap_or(false)
+}
+
+/// Whether a flow launches the app with arguments, as a test mode such as
+/// fixtures or an in-memory store does. A check flow launched that way may
+/// not read what the release saved.
+pub fn launches_with_arguments(flow: &str) -> bool {
+    fn given(arguments: &Value) -> bool {
+        match arguments {
+            Value::Null => false,
+            Value::Object(map) => !map.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => true,
+        }
+    }
+    fn walk(value: &Value) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(walk),
+            Value::Object(map) => map.iter().any(|(key, value)| (key == "launchApp" && value.get("arguments").is_some_and(given)) || walk(value)),
             _ => false,
         }
     }
@@ -154,6 +177,32 @@ impl Drop for Leftovers {
     }
 }
 
+/// Takes away what an earlier check left when it was stopped before it could
+/// clean up, once its process is gone: its simulator and its temporary
+/// folder, both named `factory-upgrade-<pid>`. Then forgets the worktrees
+/// that were in those folders.
+fn sweep(repo_dir: &Path) {
+    let gone = |name: &str| name.strip_prefix("factory-upgrade-").and_then(|pid| pid.parse::<u32>().ok()).is_some_and(|pid| pid != std::process::id() && !util::alive(pid));
+    if let Ok(devices) = capacity::simctl_json("devices") {
+        let lists = devices.get("devices").and_then(Value::as_object).into_iter().flat_map(|lists| lists.values());
+        for device in lists.filter_map(Value::as_array).flatten() {
+            let (Some(name), Some(udid)) = (device.get("name").and_then(Value::as_str), device.get("udid").and_then(Value::as_str)) else {
+                continue;
+            };
+            if gone(name) {
+                let _ = run(repo_dir, "xcrun", &["simctl", "shutdown", udid]);
+                let _ = run(repo_dir, "xcrun", &["simctl", "delete", udid]);
+            }
+        }
+    }
+    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(gone) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    let _ = run(repo_dir, "git", &["worktree", "prune"]);
+}
+
 /// The app a simulator build made, in its derived data folder.
 fn built_app(derived: &Path) -> Option<PathBuf> {
     let products = derived.join("Build/Products");
@@ -196,6 +245,9 @@ pub fn check(repo_dir: &Path, from: Option<&str>, to: Option<&str>) -> Result<Ve
     if clears_state(&check_flow) {
         return Ok(Verdict::Failed { step: "the check flow", reason: "it clears the app's state".to_string() });
     }
+    if launches_with_arguments(&check_flow) {
+        return Ok(Verdict::Failed { step: "the check flow", reason: "it launches the app with arguments, so it may not read the app's real data".to_string() });
+    }
     let Some(seed) = seed_from(show(&from, SEED).is_some(), show(to_ref, SEED).is_some()) else {
         return Ok(Verdict::Skipped(format!("neither {from} nor {to_name} has {SEED}")));
     };
@@ -203,7 +255,12 @@ pub fn check(repo_dir: &Path, from: Option<&str>, to: Option<&str>) -> Result<Ve
         return Ok(Verdict::CouldNotRun("maestro isn't installed".to_string()));
     }
 
-    // From here on, whatever is made is taken away by `leftovers` however this ends.
+    // From here on, whatever is made is taken away by `leftovers` when this
+    // returns, and by a later check's sweep when it is stopped first.
+    sweep(repo_dir);
+    let reports = repo_dir.join("build/upgrade");
+    let _ = std::fs::remove_dir_all(&reports);
+    let _ = std::fs::create_dir_all(&reports);
     let folder = std::env::temp_dir().join(format!("factory-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder)?;
@@ -221,10 +278,17 @@ pub fn check(repo_dir: &Path, from: Option<&str>, to: Option<&str>) -> Result<Ve
         };
         let derived = folder.join(format!("build-{name}"));
         let built = run(&worktree, "xcodebuild", &["-project", &project, "-scheme", &scheme, "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", &derived.display().to_string(), "-quiet", "CODE_SIGNING_ALLOWED=NO", "build"]);
+        let log = format!("build/upgrade/build-{name}.log");
+        if let Some((_, said)) = &built {
+            let _ = std::fs::write(repo_dir.join(&log), said);
+        }
         match (built, built_app(&derived)) {
             (Some((true, _)), Some(app)) => apps.push(app),
-            (Some((true, _)), None) => return Ok(Verdict::CouldNotRun(format!("the {reference} build made no simulator app"))),
-            (Some((false, said)), _) => return Ok(Verdict::CouldNotRun(format!("the {reference} build failed: {}", last_said(&said)))),
+            (Some((true, _)), None) => return Ok(Verdict::CouldNotRun(format!("the {reference} build made no simulator app. Log: {log}"))),
+            (Some((false, said)), _) => {
+                let error = said.lines().map(str::trim).find(|line| line.contains("error:")).map_or_else(|| last_said(&said), str::to_string);
+                return Ok(Verdict::CouldNotRun(format!("the {reference} build failed: {error}. Log: {log}")));
+            }
             (None, _) => return Ok(Verdict::CouldNotRun("xcodebuild isn't installed".to_string())),
         }
     }
@@ -249,9 +313,10 @@ pub fn check(repo_dir: &Path, from: Option<&str>, to: Option<&str>) -> Result<Ve
     leftovers.simulator = Some(udid.clone());
     let _ = run(repo_dir, "xcrun", &["simctl", "boot", &udid]);
     let _ = run(repo_dir, "xcrun", &["simctl", "bootstatus", &udid]);
+    // Maestro installs its driver on first contact, which can fail a first
+    // flow on a new simulator. Do that now, so the seed doesn't pay for it.
+    let _ = run(repo_dir, "maestro", &["--device", &udid, "hierarchy"]);
 
-    let reports = repo_dir.join("build/upgrade");
-    let _ = std::fs::remove_dir_all(&reports);
     let install = |app: &Path| run(repo_dir, "xcrun", &["simctl", "install", &udid, &app.display().to_string()]);
     let flow = |worktree: &str, path: &str, step: &str| {
         let report = reports.join(step);
@@ -331,6 +396,15 @@ mod tests {
         assert!(clears_state("appId: a\n---\n- clearState\n"));
         assert!(!clears_state("appId: a\n---\n- launchApp:\n    clearState: false\n"));
         assert!(!clears_state("appId: a\n---\n- launchApp\n- assertVisible: \"clearState\"\n"));
+    }
+
+    #[test]
+    fn a_check_flow_that_launches_with_arguments_is_refused() {
+        assert!(launches_with_arguments("appId: a\n---\n- launchApp:\n    arguments:\n      store: memory\n"));
+        assert!(launches_with_arguments("appId: a\n---\n- repeat:\n    times: 1\n    commands:\n      - launchApp:\n          arguments:\n            fixtures: true\n"));
+        assert!(!launches_with_arguments("appId: a\n---\n- launchApp\n"));
+        assert!(!launches_with_arguments("appId: a\n---\n- launchApp:\n    stopApp: false\n"));
+        assert!(!launches_with_arguments("appId: a\n---\n- launchApp:\n    arguments: {}\n"));
     }
 
     #[test]

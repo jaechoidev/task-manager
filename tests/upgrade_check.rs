@@ -14,6 +14,8 @@ const XCODEBUILD: &str = r#"#!/bin/sh
 version=$(cat version.txt)
 echo "xcodebuild $version" >> "$STUB_LOG/calls"
 if [ "$version" = "${STUB_BUILD_FAIL:-}" ]; then
+  echo "note: building App"
+  echo "/src/App.swift:3:1: error: cannot find 'Foo' in scope"
   echo "** BUILD FAILED **"
   exit 65
 fi
@@ -29,12 +31,17 @@ mkdir -p "$app"
 echo "$version" > "$app/version.txt"
 "#;
 
-/// One iPhone 17 on iOS 27.2, and no simulators yet. `simctl create`
-/// prints a UDID, and `simctl install` logs which version it installs.
+/// One iPhone 17 on iOS 27.2, and the simulators in `STUB_DEVICES`, none
+/// when it isn't set. `simctl create` prints a UDID, and `simctl install`
+/// logs which version it installs.
 const XCRUN: &str = r#"#!/bin/sh
 case "$*" in
   "simctl list devices -j"|"simctl list devices available -j")
-    echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[]}}' ;;
+    if [ -n "${STUB_DEVICES:-}" ]; then
+      printf '%s\n' "$STUB_DEVICES"
+    else
+      echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[]}}'
+    fi ;;
   "simctl list devicetypes -j")
     echo '{"devicetypes":[{"name":"iPhone 17","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17","minRuntimeVersion":1703936}]}' ;;
   "simctl list runtimes -j")
@@ -52,11 +59,16 @@ exit 0
 
 /// Logs the flow it runs with the version of the folder the flow is in,
 /// and fails when the flow's file name contains `STUB_MAESTRO_FAIL`.
+/// `hierarchy` is logged as it is.
 const MAESTRO: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
   echo 2.12.1
   exit 0
 fi
+case " $* " in *" hierarchy "*)
+  echo "maestro hierarchy" >> "$STUB_LOG/calls"
+  exit 0 ;;
+esac
 flow=""
 for arg; do flow="$arg"; done
 root="${flow%/.maestro/upgrade/*}"
@@ -169,7 +181,7 @@ fn a_passing_check_runs_in_order() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert_eq!(Bench::last_line(&output), format!("upgrade check: passed, v0.1.0 to dev ({})", bench.dev_sha()));
     let calls = bench.calls();
-    let expected = ["xcodebuild v0.1.0", "xcodebuild dev", "simctl create factory-upgrade-", "simctl boot UDID-UP", "simctl install v0.1.0", "maestro seed.yaml v0.1.0", "simctl install dev", "maestro check.yaml dev", "simctl delete UDID-UP"];
+    let expected = ["xcodebuild v0.1.0", "xcodebuild dev", "simctl create factory-upgrade-", "simctl boot UDID-UP", "maestro hierarchy", "simctl install v0.1.0", "maestro seed.yaml v0.1.0", "simctl install dev", "maestro check.yaml dev", "simctl delete UDID-UP"];
     let mut at = 0;
     for call in &calls {
         if at < expected.len() && call.starts_with(expected[at]) {
@@ -248,4 +260,52 @@ fn no_release_skips() {
     let (output, text) = bench.run(&[]);
     assert_eq!(output.status.code(), Some(3), "{text}");
     assert!(Bench::last_line(&output).starts_with("upgrade check: skipped:"), "{}", Bench::last_line(&output));
+}
+
+#[test]
+fn a_check_flow_with_launch_arguments_fails() {
+    let bench = Bench::new("arguments", true, Some("appId: com.example.app\n---\n- launchApp:\n    arguments:\n      store: memory\n- assertVisible: \"Saved\"\n"));
+    let (output, text) = bench.run(&[]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(Bench::last_line(&output), "upgrade check: failed at the check flow: it launches the app with arguments, so it may not read the app's real data");
+    assert!(!bench.calls().iter().any(|call| call.starts_with("xcodebuild")), "{:#?}", bench.calls());
+}
+
+#[test]
+fn a_failed_build_keeps_its_log() {
+    let bench = Bench::new("build-log", true, Some(CHECK));
+    let (output, text) = bench.run(&[("STUB_BUILD_FAIL", "dev")]);
+    assert_eq!(output.status.code(), Some(75), "{text}");
+    let line = Bench::last_line(&output);
+    assert!(line.contains("error: cannot find 'Foo' in scope"), "{line}");
+    assert!(line.contains("build/upgrade/build-to.log"), "{line}");
+    let log = fs::read_to_string(bench.dir.join("repo/build/upgrade/build-to.log")).unwrap_or_default();
+    assert!(log.contains("** BUILD FAILED **"), "{log}");
+}
+
+#[test]
+fn an_interrupted_run_is_swept_up() {
+    let bench = Bench::new("sweep", true, Some(CHECK));
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    let live = std::process::id();
+    let tmp = bench.dir.join("tmp");
+    let left = tmp.join(format!("factory-upgrade-{dead}"));
+    fs::create_dir_all(left.join("build-from")).unwrap();
+    bench.git(&bench.dir.join("repo"), &["worktree", "add", "--quiet", "--detach", left.join("from").to_str().unwrap(), "v0.1.0"]);
+    for keep in [format!("factory-upgrade-{live}"), "factory-upgrade-notes".to_string()] {
+        fs::create_dir_all(tmp.join(keep)).unwrap();
+    }
+    let devices = format!(
+        r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{{"name":"factory-upgrade-{dead}","udid":"UDID-OLD","state":"Booted"}},{{"name":"factory-upgrade-{live}","udid":"UDID-LIVE","state":"Booted"}}]}}}}"#
+    );
+    let (output, text) = bench.run(&[("STUB_DEVICES", devices.as_str())]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let calls = bench.calls();
+    assert!(calls.iter().any(|call| call == "simctl delete UDID-OLD"), "{calls:#?}");
+    assert!(!calls.iter().any(|call| call.contains("UDID-LIVE")), "{calls:#?}");
+    assert!(!left.exists(), "{text}");
+    assert!(tmp.join(format!("factory-upgrade-{live}")).exists() && tmp.join("factory-upgrade-notes").exists(), "{text}");
+    assert!(bench.worktrees_cleaned(), "{text}");
 }
