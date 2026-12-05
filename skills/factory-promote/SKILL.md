@@ -7,7 +7,7 @@ description: Promote what factory merged into dev to main, through the promote p
 
 Issues merge into `dev`, the default branch. `main` gets work only through the promote pull request, and merging that is the person's decision. Think of `main` as what would be released.
 
-A promotion can finish a release: the version set on `dev` before it, and the tag and GitHub release after it. Each of those steps waits for the person's word, like the merge. When the person only wants `dev` on `main`, skip steps 2, 6 and 7.
+A promotion can finish a release: the version set on `dev` before it, and the tag and GitHub release after it. Each of those steps waits for the person's word, like the merge. When the person only wants `dev` on `main`, skip steps 2, 7 and 8.
 
 1. Find the `factory` program: `command -v factory`, or `~/code/task-manager/target/release/factory`.
 2. **The version.** Ask the person which version this promotion releases. Suggest the open milestone with the lowest version (`gh api repos/{owner}/{repo}/milestones --jq '.[].title'`), and the plans named after it on `main` (`git ls-tree --name-only origin/main plans/`, version first, as in `0.2.0-albums.yaml`). The tag must not exist yet: `git ls-remote --tags origin v<version>` answers nothing.
@@ -43,15 +43,32 @@ A promotion can finish a release: the version set on `dev` before it, and the ta
    ```
 
    It lists every change merged since the last promotion. Tell the person the link and how many changes it holds.
-4. **The person merges it.** In GitHub, as a merge commit, ticking the box that bypasses the approval rule. Not a squash: a merge commit keeps `dev`'s history, so the next promotion lists only newer changes. Merge it yourself only when the person says so in this conversation, for this pull request:
+4. **The upgrade test.** Check that the data the last release saved still loads in `dev`'s build:
+
+   ```bash
+   factory upgrade check --repo-dir .
+   ```
+
+   It takes a few minutes: it builds the last release tag and `dev`, and uses a temporary simulator of its own. Tell the person its last line, then:
+
+   - **Passed:** go on.
+   - **Failed:** advise against merging, and show where its report is, the folder its line names. Offer to file an issue for the fix, with the result line and the step that failed, and **ask** first.
+   - **Skipped** because the flows are missing: the person decides whether to promote without the check this time. Offer to write them in this session, on a branch with a pull request into `dev`:
+     - `.maestro/upgrade/seed.yaml` saves data through the app's real on-disk store, never a fixture or in-memory mode. It may drive the app's screens, or launch it with a test-only switch that writes through the app's own storage code.
+     - `.maestro/upgrade/check.yaml` finds what the seed saved, and never uses `clearState` or `clearKeychain`.
+
+     **Ask** before pushing. Before that pull request merges into `dev`, check the project's merge queue, as for any merge into `dev`.
+   - **Skipped** for another reason, such as no release tag yet: say so, and go on.
+   - **Couldn't run:** say why and what would fix it. The person decides.
+5. **The person merges it.** In GitHub, as a merge commit, ticking the box that bypasses the approval rule. Not a squash: a merge commit keeps `dev`'s history, so the next promotion lists only newer changes. Merge it yourself only when the person says so in this conversation, for this pull request:
 
    ```bash
    gh pr merge <number> --merge --admin --match-head-commit <head sha>
    ```
 
    Then check that `main` holds everything on `dev`: `gh api repos/<owner>/<name>/compare/main...dev --jq .ahead_by` answers 0.
-5. A plan's parent issue is not closed by factory. When the person asks, close each one whose sub-issues are all closed: `gh api repos/<owner>/<name>/issues/<parent>/sub_issues --jq 'map(.state)'` shows them, then `gh issue close <parent> --reason completed`.
-6. **The tag.** When the project has a check of the release on a device (`docs/<version>-check.md`), ask the person whether it passed. Fixes it found ship in this release, as `<version>-fixes`, before the tag. Then **ask** before tagging the promote pull request's merge commit:
+6. A plan's parent issue is not closed by factory. When the person asks, close each one whose sub-issues are all closed: `gh api repos/<owner>/<name>/issues/<parent>/sub_issues --jq 'map(.state)'` shows them, then `gh issue close <parent> --reason completed`.
+7. **The tag.** When the project has a check of the release on a device (`docs/<version>-check.md`), ask the person whether it passed. Fixes it found ship in this release, as `<version>-fixes`, before the tag. Then **ask** before tagging the promote pull request's merge commit:
 
    ```bash
    git fetch origin
@@ -62,7 +79,7 @@ A promotion can finish a release: the version set on `dev` before it, and the ta
    ```
 
    Every `MARKETING_VERSION` line must say `<version>` before the tag. A tag is never moved or deleted: a fix after it is the next patch version.
-7. **The GitHub release.** Draft the notes from the promote pull request's list of changes, and the release's document (`docs/<version>.md`) when the project has one. Show the person the notes, and **ask** before publishing:
+8. **The GitHub release.** Draft the notes from the promote pull request's list of changes, and the release's document (`docs/<version>.md`) when the project has one. Show the person the notes, and **ask** before publishing:
 
    ```bash
    gh release create v<version> --verify-tag --title "v<version>" --notes-file <notes file>
