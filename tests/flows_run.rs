@@ -428,8 +428,9 @@ fn a_lent_host_runs_its_share_and_one_report_comes_back() {
     let host = |flow: &str| history["outcomes"][flow][0]["host"].as_str().unwrap_or_default().to_string();
     assert_eq!([host(".maestro/a.yaml"), host(".maestro/c.yaml")], ["here", "m"], "{history}");
     assert_eq!(history["outcomes"][".maestro/c.yaml"][0]["passed"], true, "{history}");
-    // A whole share records one extra time for the Mac.
-    assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 1, "{history}");
+    // A whole share records one extra time for the Mac, with the 2 simulators it used of the 3 offered.
+    assert_eq!(history["extra_counted"]["m"].as_array().map_or(0, Vec::len), 1, "{history}");
+    assert_eq!(history["extra_counted"]["m"][0]["slots"], 2, "{history}");
 }
 
 #[test]
@@ -500,7 +501,7 @@ fn a_dropped_share_reruns_here() {
     assert!(bench.path("repo/build/verify/shards/rerun-1.xml").is_file(), "{text}");
     // A lost share records no extra time.
     let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
-    assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
+    assert_eq!(history["extra_counted"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
 }
 
 #[test]
@@ -570,7 +571,7 @@ fn a_lent_slot_missing_a_flow_reruns_it_here() {
     assert!(report.contains("file=\".maestro/d.yaml\" time=\"7.5\" status=\"SUCCESS\""), "{report}");
     // A share that left a flow out took longer than its report says, so it records no extra time.
     let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
-    assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
+    assert_eq!(history["extra_counted"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
 }
 
 #[test]
@@ -604,6 +605,11 @@ fn a_slower_mac_gets_fewer_flows() {
 }
 
 /// PAST with these extra times for `m`.
+/// PAST with these counted extra times for `m`.
+fn past_with_counted(entries: &str) -> String {
+    format!(r#"{{"flows":{{".maestro/a.yaml":[60.0],".maestro/b.yaml":[50.0],".maestro/c.yaml":[40.0],".maestro/d.yaml":[30.0]}},"extra_counted":{{"m":{entries}}}}}"#)
+}
+
 fn past_with_extra(extra: &str) -> String {
     format!(r#"{{"flows":{{".maestro/a.yaml":[60.0],".maestro/b.yaml":[50.0],".maestro/c.yaml":[40.0],".maestro/d.yaml":[30.0]}},"extra":{{"m":{extra}}}}}"#)
 }
@@ -629,6 +635,33 @@ fn a_large_extra_time_sends_no_share() {
     bench.lend_slots(1);
     let (output, text) = bench.run(FULL, &[]);
     assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 90 s each on 2 simulators\n"), "{text}");
+    assert!(stdout(&output).contains("full: m not used: the run ends sooner here\n"), "{text}");
+    assert!(!bench.log("log/ssh").iter().any(|call| call.ends_with(" run")), "{text}");
+}
+
+#[test]
+fn each_count_starts_at_its_own_extra_time() {
+    // Two lent simulators start 5 s late and three start 100 s late, so the split uses two.
+    let bench = Bench::new("extra-per-count");
+    let two = r#"{"seconds":5.0,"slots":2}"#;
+    let three = r#"{"seconds":100.0,"slots":3}"#;
+    bench.history(&past_with_counted(&format!("[{two},{two},{two},{three},{three},{three}]")));
+    bench.lend_slots(3);
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 60 s each on 4 simulators (2 here, 2 lent by m, plus 5 s)\n"), "{text}");
+    assert!(!text.contains("not used"), "{text}");
+}
+
+#[test]
+fn a_mac_that_would_end_the_run_later_is_not_used() {
+    let bench = Bench::new("extra-counted");
+    bench.history(&past_with_counted(r#"[{"seconds":180.0,"slots":1},{"seconds":180.0,"slots":1},{"seconds":180.0,"slots":1}]"#));
+    bench.lend_slots(1);
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: m not used: the run ends sooner here\n"), "{text}");
     assert!(stdout(&output).contains("full: 4 flows, about 90 s each on 2 simulators\n"), "{text}");
     assert!(!bench.log("log/ssh").iter().any(|call| call.ends_with(" run")), "{text}");
 }
