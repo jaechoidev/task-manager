@@ -191,6 +191,20 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(schedule.lent[0].last?.lendable, true)
     }
 
+    func testScheduleDecodesHerePaused() throws {
+        let json = """
+        {"now": 1000, "schedulers": [], "pools": [], "out": [], "quota": [], "lent": [], "here_paused": true}
+        """
+        let schedule = try JSONDecoder.api.decode(Schedule.self, from: Data(json.utf8))
+        XCTAssertTrue(schedule.herePaused)
+    }
+
+    func testScheduleWithoutHerePausedIsNotPaused() throws {
+        // An engine from before the Studio's pause answers without the key.
+        let schedule = try JSONDecoder.api.decode(Schedule.self, from: Data(scheduleJSON.utf8))
+        XCTAssertFalse(schedule.herePaused)
+    }
+
     func testScheduleWithoutLentDecodesEmpty() throws {
         // An engine from before lending answers without the key.
         let schedule = try JSONDecoder.api.decode(Schedule.self, from: Data(scheduleJSON.utf8))

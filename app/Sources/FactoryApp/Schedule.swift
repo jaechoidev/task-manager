@@ -14,6 +14,8 @@ struct SchedulePane: View {
     var setLending: (String, Bool) -> Void = { _, _ in }
     /// Asks a lent Mac for its probe now, by host.
     var check: (String) -> Void = { _ in }
+    /// Gives full runs this machine's own simulators (true) or pauses them (false).
+    var setHere: (Bool) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
@@ -214,6 +216,12 @@ struct SchedulePane: View {
                 }
             }
             Spacer(minLength: 0)
+            // Only with a lent Mac: without one the switch does nothing.
+            if pool.name == "simulator" && !schedule.lent.isEmpty {
+                Toggle("Full runs", isOn: Binding(get: { !schedule.herePaused }, set: { setHere($0) }))
+                    .toggleStyle(.switch)
+                    .help("Off: iPhone full runs give every flow to a lent Mac while one is lent, and run here when none is.")
+            }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
     }

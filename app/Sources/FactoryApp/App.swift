@@ -127,7 +127,8 @@ struct RootView: View {
                         },
                         checking: model.checking,
                         setLending: { host, on in Task { await model.setLending(host, on: on) } },
-                        check: { host in Task { await model.checkLent(host) } }
+                        check: { host in Task { await model.checkLent(host) } },
+                        setHere: { on in Task { await model.setHere(on: on) } }
                     )
                 } else {
                     missing("This engine does not report its schedule. Build a newer `factory`.")
