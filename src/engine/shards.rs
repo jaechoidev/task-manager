@@ -700,10 +700,16 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let mut history = opts.repo.as_deref().map(|repo| History::load(&home, repo)).unwrap_or_default();
     let timed: Vec<(String, f64)> = flows.iter().map(|flow| (flow.clone(), history.expected_here(flow))).collect();
     let label = opts.step.as_deref().unwrap_or("flows");
-    // With no more flows than devices here, every flow goes to one of them.
-    // A lent Mac's simulators are iPhones, so it is asked only for an iPhone run.
-    let wanted = flows.len() > opts.devices.len() && may_lend(std::env::var("FACTORY_SIMULATOR").ok().as_deref());
+    // With no more flows than devices here, every flow goes to one of them,
+    // unless this Mac is paused: then every flow goes to a lent Mac while
+    // one is lent. A lent Mac's simulators are iPhones, so it is asked only
+    // for an iPhone run.
+    let here_paused = Config::load(&home).is_ok_and(|config| config.here_paused);
+    let wanted = !flows.is_empty() && (here_paused || flows.len() > opts.devices.len()) && may_lend(std::env::var("FACTORY_SIMULATOR").ok().as_deref());
     let mut lent = if wanted { lend(&home, opts, label)? } else { Vec::new() };
+    if wanted && here_paused && lent.is_empty() {
+        note(opts, &format!("{label}: this Mac is paused, but no Mac was lent, so the flows run here"))?;
+    }
 
     // This Mac's devices come first, so ties go to them, then each lent Mac's slots.
     let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
@@ -726,7 +732,17 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             Place::Lent(h, _) => extras[*h],
         })
         .collect();
-    let lists = split_weighted(&timed, &speeds, &starts);
+    // A paused Mac with a Mac lent splits over the lent simulators only. The
+    // lists keep one entry per place, this Mac's first and empty, since
+    // everything below reads them by place.
+    let lists = if here_paused && !lent.is_empty() {
+        let here = opts.devices.len();
+        let mut lists = vec![Vec::new(); here];
+        lists.extend(split_weighted(&timed, &speeds[here..], &starts[here..]));
+        lists
+    } else {
+        split_weighted(&timed, &speeds, &starts)
+    };
     let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
     let planned_for = |flows: &[String], speed: f64| flows.iter().map(|flow| history.expected_here(flow)).sum::<f64>() * speed;
     // Only the simulators given flows: one left empty would count its start.
