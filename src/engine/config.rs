@@ -33,6 +33,11 @@ pub struct Config {
     /// Other Macs that lend their simulators to this machine's full runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_simulators: Vec<RemoteHost>,
+    /// While set, an iPhone full run gives every flow to the Macs lent to
+    /// it, and runs here as before when none is. Never written when false,
+    /// so an engine from before it can still read a resumed config.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here_paused: bool,
 }
 
 /// A Mac that lends its simulators, reached over SSH.
@@ -169,6 +174,22 @@ mod tests {
         assert!(Config::load(&home).is_err());
         std::fs::write(home.join("config.yaml"), "pool:\n  simulator: 3\n").unwrap();
         assert!(Config::load(&home).unwrap_err().to_string().contains("unknown field"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn here_paused_round_trips_and_is_not_written_when_false() {
+        let home = std::env::temp_dir().join(format!("factory-config-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.yaml"), "here_paused: true\nremote_simulators:\n  - { host: m, user: r, slots: 3 }\n").unwrap();
+        let mut config = Config::load(&home).unwrap();
+        assert!(config.here_paused);
+        config.save(&home).unwrap();
+        assert!(Config::load(&home).unwrap().here_paused);
+        config.here_paused = false;
+        config.save(&home).unwrap();
+        assert!(!std::fs::read_to_string(home.join("config.yaml")).unwrap().lines().any(|line| line.starts_with("here_paused")));
         let _ = std::fs::remove_dir_all(&home);
     }
 

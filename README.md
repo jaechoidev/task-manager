@@ -64,7 +64,7 @@ factory remote check [<host>]
 | `providers` | Lists this machine's agent subscriptions, what each one's check found, quota where it can be read, and who fills each role. `providers check <name>` tries one for real | 1 when the file has a problem, or a check failed |
 | `serve` | Serves the local API that the app and other clients use | |
 | `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand | |
-| `remote` | Lends one Mac's simulators to the other's full runs: see [Lending a Mac's simulators](#lending-a-macs-simulators). `key`, `add` and `check <host>` run on the Mac that borrows, `check` with no host on the Mac that lends. `serve` is the lent Mac's forced command | `add`: 1 when the host key isn't trusted. `check`: 1 when the probe or a check fails. `serve`: 2 when it refuses |
+| `remote` | Lends one Mac's simulators to the other's full runs: see [Lending a Mac's simulators](#lending-a-macs-simulators). `key`, `add` and `check <host>` run on the Mac that borrows, `check` with no host on the Mac that lends. `serve` is the lent Mac's forced command. `pause --here` and `resume --here` pause this Mac's own simulators for full runs | `add`: 1 when the host key isn't trusted. `check`: 1 when the probe or a check fails. `serve`: 2 when it refuses |
 
 Exit code 2 means the command itself could not run.
 
@@ -359,13 +359,15 @@ It is generated from the state database and the run files, with no LLM call, and
 | `GET /v1/providers` | What `factory providers` shows, as data: every provider and tier with what its check found, each job's list, the jobs a list can be given for, and the tiers being checked right now |
 | `POST /v1/providers` | Changes `providers.yaml`: `{"tiers": [{"provider", "tier", "model"}], "roles": {"<job>": [{"use", "tier"}]}, "check": true}`. Refused with every reason when the result would not be consistent. With `check`, each tier whose model changed is checked at once |
 | `POST /v1/providers/check` | Starts `factory providers check` for `{"provider", "tier"}` |
-| `GET /v1/schedule` | What runs where: each running scheduler's places with what holds them, what waits and what for, what is parked until when, who holds each slot of each pool, and who is out of quota |
+| `GET /v1/schedule` | What runs where: each running scheduler's places with what holds them, what waits and what for, what is parked until when, who holds each slot of each pool, who is out of quota, the lent Macs, and `here_paused`, whether this Mac's own simulators are paused for full runs |
 | `GET /v1/capacity` | What `factory capacity` reports, as data |
 | `POST /v1/issues/<owner>/<repo>/<n>/retry` | Starts `factory retry` for the issue |
 | `POST /v1/issues/<owner>/<repo>/<n>/drop` | Runs `factory drop` for the issue |
 | `POST /v1/issues/<owner>/<repo>/<n>/stop` | Runs `factory stop` for the issue: 200 once stopped, 409 when nothing was running it |
 | `POST /v1/remote/<host>/pause` | Pauses a lent Mac, as `factory remote pause`: full runs leave it alone. 404 for a host not in `remote_simulators` |
 | `POST /v1/remote/<host>/resume` | Lends a paused Mac again, as `factory remote resume` |
+| `POST /v1/here/pause` | Pauses this Mac's own simulators for full runs, as `factory remote pause --here`: iPhone full runs give every flow to a lent Mac while one is lent, and run here when none is |
+| `POST /v1/here/resume` | Gives full runs this Mac's own simulators again, as `factory remote resume --here` |
 | `POST /v1/remote/<host>/check` | Asks a lent Mac for its probe now. 200 with `in_use` when a run is using it, without asking. Otherwise 202, and the answer shows in `/v1/schedule`'s `lent` list once it comes, within about 15 s |
 
 The two commands and the workflow need a checkout: give `serve` one `--repo-dir` per repository.

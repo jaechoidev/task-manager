@@ -274,6 +274,20 @@ fn pause_and_resume_from_the_command_line() {
 }
 
 #[test]
+fn pause_and_resume_here_from_the_command_line() {
+    let bench = Bench::new("pause-here");
+    fs::write(bench.path("home/config.yaml"), "remote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
+    let paused = bench.studio(&["remote", "pause", "--here"], None, &[]);
+    assert_eq!(paused.status.code(), Some(0), "{}", text(&paused));
+    assert!(fs::read_to_string(bench.path("home/config.yaml")).unwrap().contains("here_paused: true"));
+    let resumed = bench.studio(&["remote", "resume", "--here"], None, &[]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", text(&resumed));
+    assert!(!fs::read_to_string(bench.path("home/config.yaml")).unwrap().contains("here_paused"));
+    assert_eq!(bench.studio(&["remote", "pause", "m", "--here"], None, &[]).status.code(), Some(2));
+    assert_eq!(bench.studio(&["remote", "pause"], None, &[]).status.code(), Some(2));
+}
+
+#[test]
 fn key_makes_one_key_and_prints_the_line() {
     let bench = Bench::new("key");
     let name = String::from_utf8(Command::new("hostname").arg("-s").output().unwrap().stdout).unwrap().trim().to_string();
