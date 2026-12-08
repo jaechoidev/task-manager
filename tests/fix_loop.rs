@@ -3237,6 +3237,8 @@ fn a_vault_that_cant_be_written_fails_no_issue() {
     fs::set_permissions(&vault, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     assert!(output.status.success(), "{text}");
     assert!(text.contains("MERGED into dev") && text.contains("warning: could not sync the vault:"), "{text}");
+    // The day's handoff isn't lost with the vault: it goes where it went before.
+    assert_eq!(fs::read_dir(trial.dir.join("home/handoffs/r")).map(|files| files.count()).unwrap_or(0), 1, "{text}");
 }
 
 #[test]
@@ -3262,4 +3264,19 @@ fn the_switch_without_a_vault_exports_nothing_and_says_so_once() {
     assert!(output.status.success(), "{text}");
     assert_eq!(text.matches("has export: obsidian, but this machine has no vault set").count(), 1, "{text}");
     assert!(trial.dir.join("home/handoffs/r").exists(), "without a vault the handoff stays where it was");
+}
+
+#[test]
+fn the_last_project_to_stop_exporting_leaves_only_its_handoffs_in_the_vault() {
+    let vault = std::env::temp_dir().join(format!("factory-vault-stopped-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&vault);
+    let trial = exporting_trial("vault-stopped", Some(&vault));
+    let (output, text) = trial.queue(&[]);
+    assert!(output.status.success() && vault.join("r/archive/issues/7-a.md").exists(), "{text}");
+    // The project is no longer registered here, so nothing exports.
+    fs::write(trial.dir.join("home/config.yaml"), format!("vault: {}\n", vault.display())).unwrap();
+    let (output, synced) = trial.cli(&["vault", "sync"], &[]);
+    assert!(output.status.success() && synced.contains("no registered project has export: obsidian"), "{synced}");
+    assert!(!vault.join("INDEX.md").exists() && !vault.join("r/archive").exists() && !vault.join("r/_overview.md").exists(), "{synced}");
+    assert_eq!(fs::read_dir(vault.join("r/handoffs")).unwrap().count(), 1, "{synced}");
 }

@@ -792,13 +792,27 @@ fn write_handoff() {
     };
     // Without a vault, an exporting project's handoff stays where it was.
     let skip = if config.vault.is_some() { exporting.repos.clone() } else { Vec::new() };
-    match super::handoff::export(&super::handoff::HandoffOptions { date: None, out: None, skip }) {
-        Ok(files) => files.iter().for_each(|file| println!("handoff: {}", file.display())),
-        Err(e) => eprintln!("warning: could not write the handoff: {e:#}"),
-    }
+    let written = match super::handoff::export(&super::handoff::HandoffOptions { date: None, out: None, skip }) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("warning: could not write the handoff: {e:#}");
+            Vec::new()
+        }
+    };
+    written.iter().for_each(|file| println!("handoff: {}", file.display()));
     if config.vault.is_some() {
         if let Some(reason) = super::vault::sync_in_child() {
-            eprintln!("warning: could not sync the vault: {reason}");
+            // The vault didn't get today's handoff, so it goes where it went before.
+            let fallback = if exporting.repos.is_empty() { Ok(Vec::new()) } else { super::handoff::export(&super::handoff::HandoffOptions { date: None, out: None, skip: Vec::new() }) };
+            match fallback {
+                Ok(files) => {
+                    let moved: Vec<&std::path::PathBuf> = files.iter().filter(|file| !written.contains(file)).collect();
+                    let note = if moved.is_empty() { String::new() } else { ". The handoff went to the handoffs folder instead".to_string() };
+                    eprintln!("warning: could not sync the vault: {reason}{note}");
+                    moved.iter().for_each(|file| println!("handoff: {}", file.display()));
+                }
+                Err(e) => eprintln!("warning: could not sync the vault: {reason}. Nor could its handoff be written: {e:#}"),
+            }
         }
     } else if let Ok(home) = &home {
         // Only says that exporting projects have no vault to go to.

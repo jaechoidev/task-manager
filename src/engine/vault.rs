@@ -103,7 +103,11 @@ pub fn apply(folder: &Path, tree: &BTreeMap<PathBuf, String>, keep: &[String], r
         Ok(_) => {
             walk(folder, &mut files, &mut dirs)?;
             if !folder.join(MARKER).exists() {
-                if !files.is_empty() || !dirs.is_empty() {
+                // Finder's .DS_Store and other hidden files don't make it someone's.
+                let hidden = |path: &PathBuf| {
+                    path.strip_prefix(folder).unwrap_or(path).components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+                };
+                if files.iter().chain(&dirs).any(|path| !hidden(path)) {
                     bail!("{} has files and no {MARKER} marker, so it isn't factory's", folder.display());
                 }
                 if !dry_run {
@@ -262,19 +266,20 @@ fn exports(dir: &Path) -> Result<Option<String>> {
 static SAID_NO_VAULT: AtomicBool = AtomicBool::new(false);
 
 /// Keeps the vault folder in step with the state database for every
-/// exporting project. `Ok(None)` when nothing was synced: no project exports,
-/// or this machine has no vault.
+/// exporting project. With none, a folder factory made still loses the notes
+/// nothing renders any more. `Ok(None)` when nothing was synced: this machine
+/// has no vault, or no project exports and the folder isn't factory's.
 pub fn sync(home: &Path, config: &Config, exporting: &Exporting, dry_run: bool) -> Result<Option<Report>> {
-    if exporting.repos.is_empty() {
-        return Ok(None);
-    }
     let Some(dir) = config.vault_dir() else {
-        if !SAID_NO_VAULT.swap(true, Ordering::Relaxed) {
+        if !exporting.repos.is_empty() && !SAID_NO_VAULT.swap(true, Ordering::Relaxed) {
             let (names, verb) = if exporting.repos.len() == 1 { (exporting.repos[0].clone(), "has") } else { (exporting.repos.join(", "), "have") };
             println!("vault: {names} {verb} export: obsidian, but this machine has no vault set in ~/.factory/config.yaml, so nothing is exported");
         }
         return Ok(None);
     };
+    if exporting.repos.is_empty() && !dir.join(MARKER).exists() {
+        return Ok(None);
+    }
     let _held = lock::acquire(home, "vault", &|| println!("vault: waiting for another sync to end"))?;
     let store = Store::open(home)?;
     let today: String = util::now().chars().take(10).collect();
@@ -468,5 +473,13 @@ mod tests {
         apply(&folder, &BTreeMap::new(), &["r".to_string()], true, false).unwrap();
         assert!(folder.join("r/issues/7-a.md").exists());
         assert!(!folder.join("r/issues/.factory-tmp-1-7-a.md").exists());
+    }
+
+    #[test]
+    fn a_folder_that_holds_only_finders_file_is_taken() {
+        let folder = scratch("finder");
+        std::fs::write(folder.join(".DS_Store"), "finder").unwrap();
+        apply(&folder, &one("r/issues/7-a.md"), &[], true, false).unwrap();
+        assert!(folder.join(MARKER).exists() && folder.join("r/issues/7-a.md").exists() && folder.join(".DS_Store").exists());
     }
 }

@@ -1019,14 +1019,14 @@ fn run() -> Result<bool> {
                 for note in &exporting.notes {
                     println!("{note}");
                 }
-                match engine::vault::sync(&home, &config, &exporting, dry_run)? {
-                    None => println!("vault: no registered project has export: obsidian"),
-                    Some(report) => {
-                        for line in &report.planned {
-                            println!("{line}");
-                        }
-                        println!("{}", report.line());
+                if exporting.repos.is_empty() {
+                    println!("vault: no registered project has export: obsidian");
+                }
+                if let Some(report) = engine::vault::sync(&home, &config, &exporting, dry_run)? {
+                    for line in &report.planned {
+                        println!("{line}");
                     }
+                    println!("{}", report.line());
                 }
                 Ok(())
             })();
