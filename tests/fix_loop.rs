@@ -3189,3 +3189,77 @@ fn a_parked_issue_that_is_stopped_is_not_resumed_by_the_queue() {
     assert!(log.contains("#7 a was stopped while parked"), "{log}");
     assert_eq!(trial.stub("codex.count"), "1", "{log}");
 }
+
+/// `github_workflow(2)` with the summary block and the Obsidian export.
+fn exporting_workflow() -> String {
+    format!("{}summary: {{ module: agent/summary, vendor: claude, export: obsidian }}\n", github_workflow(2))
+}
+
+/// Issue 7 on a project that exports, registered on this machine, with the
+/// vault folder set when one is given.
+fn exporting_trial(name: &str, vault: Option<&Path>) -> Trial {
+    let trial = Trial::build(name, &exporting_workflow(), ISSUE_BODY).with_issues(&[(7, "a", "Sources/", &["today"], &[])]);
+    let mut config = format!("projects:\n  - dir: {}\n", trial.dir.join("repo").display());
+    if let Some(vault) = vault {
+        config.push_str(&format!("vault: {}\n", vault.display()));
+    }
+    fs::write(trial.dir.join("home/config.yaml"), config).unwrap();
+    trial
+}
+
+#[test]
+fn a_merged_issue_shows_in_the_vault_and_its_handoff_moves_there() {
+    let vault = std::env::temp_dir().join(format!("factory-vault-merged-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&vault);
+    let trial = exporting_trial("vault-merged", Some(&vault));
+    let (output, text) = trial.queue(&[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("vault: ") && text.contains(" written,"), "{text}");
+    assert!(vault.join(".factory-vault").exists() && vault.join("INDEX.md").exists() && vault.join("r/_overview.md").exists());
+    let note = fs::read_to_string(vault.join("r/archive/issues/7-a.md")).unwrap();
+    assert!(note.contains("stage: \"merged\"") && note.contains("Adds the marker file."), "{note}");
+    assert_eq!(fs::read_dir(vault.join("r/handoffs")).unwrap().count(), 1);
+    assert!(!trial.dir.join("home/handoffs/r").exists(), "the handoff went to the vault only");
+    // A second sync has nothing to change, and a dry run says so.
+    let (output, dry) = trial.cli(&["vault", "sync", "--dry-run"], &[]);
+    assert!(output.status.success() && dry.contains("0 written, 0 archived, 0 removed"), "{dry}");
+}
+
+#[test]
+fn a_vault_that_cant_be_written_fails_no_issue() {
+    let vault = std::env::temp_dir().join(format!("factory-vault-readonly-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&vault);
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join(".factory-vault"), "").unwrap();
+    fs::set_permissions(&vault, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+    let trial = exporting_trial("vault-readonly", Some(&vault));
+    let (output, text) = trial.queue(&[]);
+    fs::set_permissions(&vault, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("MERGED into dev") && text.contains("warning: could not sync the vault:"), "{text}");
+}
+
+#[test]
+fn a_sync_that_hangs_is_given_up_without_holding_the_run() {
+    // A named pipe where a note goes blocks the sync's read, as a privacy prompt would.
+    let vault = std::env::temp_dir().join(format!("factory-vault-hang-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&vault);
+    fs::create_dir_all(vault.join("r")).unwrap();
+    fs::write(vault.join(".factory-vault"), "").unwrap();
+    assert!(Command::new("mkfifo").arg(vault.join("r/_overview.md")).status().unwrap().success());
+    let trial = exporting_trial("vault-hang", Some(&vault));
+    let started = std::time::Instant::now();
+    let (output, text) = trial.queue_with(&[], &[("FACTORY_VAULT_TIMEOUT_SECONDS", "2")]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("warning: could not sync the vault: it took longer than 2 s"), "{text}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{text}");
+}
+
+#[test]
+fn the_switch_without_a_vault_exports_nothing_and_says_so_once() {
+    let trial = exporting_trial("vault-none", None);
+    let (output, text) = trial.queue(&[]);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(text.matches("has export: obsidian, but this machine has no vault set").count(), 1, "{text}");
+    assert!(trial.dir.join("home/handoffs/r").exists(), "without a vault the handoff stays where it was");
+}

@@ -3,9 +3,15 @@
 
 pub mod render;
 
+use super::config::Config;
+use super::state::Store;
+use super::workflow::{self, Export};
+use super::{api, git, handoff, lock, proc, repo_name, util};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The file that says a folder is factory's to write in.
 pub const MARKER: &str = ".factory-vault";
@@ -199,6 +205,153 @@ pub fn apply(folder: &Path, tree: &BTreeMap<PathBuf, String>, keep: &[String], r
         }
     }
     Ok(report)
+}
+
+/// The registered projects whose `factory.yaml` turns the export on.
+#[derive(Debug, Default)]
+pub struct Exporting {
+    /// `owner/name` of each exporting project.
+    pub repos: Vec<String>,
+    /// Folders of projects that couldn't be read this time: left as they are.
+    pub keep: Vec<String>,
+    /// A project couldn't even be named, so no folder may be removed from.
+    pub blind: bool,
+    /// One line per project skipped, for a sync to print.
+    pub notes: Vec<String>,
+}
+
+/// Reads each registered project's `factory.yaml` on `origin/HEAD` of its
+/// checkout, without fetching, as a run reads it from the base branch.
+pub fn exporting(_home: &Path, config: &Config) -> Exporting {
+    let mut found = Exporting::default();
+    for entry in &config.projects {
+        let dir = entry.path();
+        match exports(&dir) {
+            Ok(None) => {}
+            Ok(Some(repo)) => {
+                if !found.repos.contains(&repo) {
+                    found.repos.push(repo);
+                }
+            }
+            Err(e) => {
+                found.notes.push(format!("vault: skipping {}: {e:#}", dir.display()));
+                match api::repo_of(&dir) {
+                    Ok(repo) => found.keep.push(render::folder_of(&repo)),
+                    Err(_) => found.blind = true,
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The project's `owner/name` when its `factory.yaml` on `origin/HEAD` has
+/// `export: obsidian`. A checkout without the file doesn't export.
+fn exports(dir: &Path) -> Result<Option<String>> {
+    if git::git(dir, &["ls-tree", "--name-only", "origin/HEAD", "--", "factory.yaml"])?.trim().is_empty() {
+        return Ok(None);
+    }
+    let text = git::git(dir, &["show", "origin/HEAD:factory.yaml"])?;
+    match workflow::export_of(&text)? {
+        None => Ok(None),
+        Some(Export::Obsidian) => Ok(Some(repo_name(dir)?)),
+    }
+}
+
+/// Says once per process that exporting projects have nowhere to go.
+static SAID_NO_VAULT: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the vault folder in step with the state database for every
+/// exporting project. `Ok(None)` when nothing was synced: no project exports,
+/// or this machine has no vault.
+pub fn sync(home: &Path, config: &Config, exporting: &Exporting, dry_run: bool) -> Result<Option<Report>> {
+    if exporting.repos.is_empty() {
+        return Ok(None);
+    }
+    let Some(dir) = config.vault_dir() else {
+        if !SAID_NO_VAULT.swap(true, Ordering::Relaxed) {
+            let (names, verb) = if exporting.repos.len() == 1 { (exporting.repos[0].clone(), "has") } else { (exporting.repos.join(", "), "have") };
+            println!("vault: {names} {verb} export: obsidian, but this machine has no vault set in ~/.factory/config.yaml, so nothing is exported");
+        }
+        return Ok(None);
+    };
+    let _held = lock::acquire(home, "vault", &|| println!("vault: waiting for another sync to end"))?;
+    let store = Store::open(home)?;
+    let today: String = util::now().chars().take(10).collect();
+    let rows = store.issues()?;
+    let mut projects = Vec::new();
+    for repo in &exporting.repos {
+        let mut issues = Vec::new();
+        let mut entries = Vec::new();
+        for row in rows.iter().filter(|row| &row.repo == repo) {
+            let steps = store.steps(&row.repo, row.number, &row.run_id)?;
+            issues.push(render::Issue { row: row.clone(), steps, summary: handoff::summary_of(home, row) });
+            if row.updated_at.starts_with(&today) {
+                entries.push(handoff::entry(home, &store, row)?);
+            }
+        }
+        // The same text `factory handoff` writes for the day.
+        entries.sort_by_key(|entry| entry.row.number);
+        let handoff = (!entries.is_empty()).then(|| handoff::render(repo, &today, &entries));
+        projects.push(render::Project { repo: repo.clone(), issues, handoff });
+    }
+    let tree = render::tree(&projects, &today);
+    apply(&dir, &tree, &exporting.keep, !exporting.blind, dry_run).map(Some)
+}
+
+/// Runs `factory vault sync` as a child, with its output passed on, and
+/// gives up on it after `FACTORY_VAULT_TIMEOUT_SECONDS` (60 by default).
+/// The Studio's `~/Documents` can block a call on a macOS privacy prompt, and
+/// a child can be killed where a blocked thread can't. Returns why the sync
+/// didn't finish, or None when it did.
+pub fn sync_in_child() -> Option<String> {
+    let seconds = std::env::var("FACTORY_VAULT_TIMEOUT_SECONDS").ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(60);
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return Some(format!("can't find the factory program: {e}")),
+    };
+    let scratch = std::env::temp_dir();
+    let stdout = scratch.join(format!("factory-vault-sync-{}.out", std::process::id()));
+    let stderr = scratch.join(format!("factory-vault-sync-{}.err", std::process::id()));
+    let spec = proc::Spec {
+        program: &exe.to_string_lossy(),
+        args: vec!["vault".into(), "sync".into()],
+        cwd: &scratch,
+        stdin: None,
+        stdout: &stdout,
+        stderr: &stderr,
+        timeout: Duration::from_secs(seconds),
+        env: Vec::new(),
+        unset: Vec::new(),
+    };
+    let outcome = proc::run(&spec);
+    let out = std::fs::read_to_string(&stdout).unwrap_or_default();
+    let err = std::fs::read_to_string(&stderr).unwrap_or_default();
+    let _ = std::fs::remove_file(&stdout);
+    let _ = std::fs::remove_file(&stderr);
+    print!("{out}");
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => return Some(format!("{e:#}")),
+    };
+    if outcome.timed_out {
+        eprint!("{err}");
+        return Some(format!("it took longer than {seconds} s"));
+    }
+    if outcome.ok() {
+        eprint!("{err}");
+        return None;
+    }
+    // The child's last line is its error: it becomes the reason.
+    let mut lines: Vec<&str> = err.lines().filter(|line| !line.trim().is_empty()).collect();
+    let reason = match lines.pop() {
+        Some(last) => last.trim().strip_prefix("error: ").unwrap_or(last.trim()).to_string(),
+        None => format!("factory vault sync exited with {:?}", outcome.exit_code),
+    };
+    for line in lines {
+        eprintln!("{line}");
+    }
+    Some(reason)
 }
 
 #[cfg(test)]

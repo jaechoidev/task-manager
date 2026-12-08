@@ -781,11 +781,30 @@ pub fn run(opts: &Options) -> Result<bool> {
     Ok(states.iter().all(|state| state.failed.is_empty()))
 }
 
-/// The day's handoff, written again with what just happened.
+/// The day's handoff, written again with what just happened, then the
+/// vault. Neither can fail a run: each prints one warning line instead.
 fn write_handoff() {
-    match super::handoff::export(&super::handoff::HandoffOptions { date: None, out: None }) {
+    let home = util::home();
+    let config = home.as_ref().ok().and_then(|home| super::config::Config::load(home).ok()).unwrap_or_default();
+    let exporting = match &home {
+        Ok(home) => super::vault::exporting(home, &config),
+        Err(_) => super::vault::Exporting::default(),
+    };
+    // Without a vault, an exporting project's handoff stays where it was.
+    let skip = if config.vault.is_some() { exporting.repos.clone() } else { Vec::new() };
+    match super::handoff::export(&super::handoff::HandoffOptions { date: None, out: None, skip }) {
         Ok(files) => files.iter().for_each(|file| println!("handoff: {}", file.display())),
         Err(e) => eprintln!("warning: could not write the handoff: {e:#}"),
+    }
+    if config.vault.is_some() {
+        if let Some(reason) = super::vault::sync_in_child() {
+            eprintln!("warning: could not sync the vault: {reason}");
+        }
+    } else if let Ok(home) = &home {
+        // Only says that exporting projects have no vault to go to.
+        if let Err(e) = super::vault::sync(home, &config, &exporting, false) {
+            eprintln!("warning: could not sync the vault: {e:#}");
+        }
     }
 }
 
