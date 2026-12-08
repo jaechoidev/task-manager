@@ -234,6 +234,7 @@ mod tests {
         IssueRow {
             repo: "o/r".into(),
             number,
+            plan: "0.1".into(),
             key: format!("k{number}"),
             title: format!("Issue {number}"),
             run_id: "20261124T100000Z".into(),

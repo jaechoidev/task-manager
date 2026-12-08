@@ -34,6 +34,7 @@ pub mod state;
 pub mod stop;
 pub mod upgrade;
 pub mod util;
+pub mod vault;
 pub mod workflow;
 
 use crate::gh;

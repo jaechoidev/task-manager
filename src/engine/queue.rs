@@ -917,6 +917,7 @@ mod tests {
         let row = |status: &str, updated_at: &str| super::super::state::IssueRow {
             repo: "o/r".into(),
             number: 7,
+            plan: "0.1".into(),
             key: "a".into(),
             title: String::new(),
             run_id: "r".into(),

@@ -100,6 +100,8 @@ pub struct StepRecord {
 pub struct IssueRow {
     pub repo: String,
     pub number: u64,
+    /// The plan the issue came from, as `0.2`.
+    pub plan: String,
     pub key: String,
     pub title: String,
     pub run_id: String,
@@ -138,6 +140,8 @@ pub struct Ran {
     /// Tokens the call used: all input, the cached part of it, and output.
     /// Empty for a step that is not an agent call, or that counted nothing.
     pub tokens: Option<(u64, u64, u64)>,
+    /// When it ended, as `2026-11-24T09:15:02Z`.
+    pub finished_at: String,
 }
 
 /// One agent call of any run, as usage counts it.
@@ -375,7 +379,7 @@ impl Store {
 
     pub fn issues(&self) -> Result<Vec<IssueRow>> {
         let mut statement = self.db.prepare(
-            "SELECT repo, number, key, title, run_id, stage, status, head_sha, pr_url, failure, updated_at, wake_at, device
+            "SELECT repo, number, key, title, run_id, stage, status, head_sha, pr_url, failure, updated_at, wake_at, device, plan
              FROM issues ORDER BY updated_at DESC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -393,6 +397,7 @@ impl Store {
                 updated_at: row.get(10)?,
                 wake_at: row.get(11)?,
                 device: row.get(12)?,
+                plan: row.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -401,7 +406,7 @@ impl Store {
     /// Steps of one run, oldest first.
     pub fn steps(&self, repo: &str, number: u64, run_id: &str) -> Result<Vec<Ran>> {
         let mut statement = self.db.prepare(
-            "SELECT step, vendor, model, attempt, verdict, exit_code, duration_ms, round, tokens_in, tokens_cached, tokens_out, answered_model FROM steps
+            "SELECT step, vendor, model, attempt, verdict, exit_code, duration_ms, round, tokens_in, tokens_cached, tokens_out, answered_model, finished_at FROM steps
              WHERE repo = ?1 AND number = ?2 AND run_id = ?3 ORDER BY id",
         )?;
         let rows = statement.query_map(params![repo, number, run_id], |row| {
@@ -416,6 +421,7 @@ impl Store {
                 round: row.get(7)?,
                 tokens: tokens_of(row.get(8)?, row.get(9)?, row.get(10)?),
                 answered_model: row.get(11)?,
+                finished_at: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
