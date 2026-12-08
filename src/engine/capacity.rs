@@ -273,7 +273,7 @@ pub fn simulator_name(slot: u32) -> String {
 }
 
 /// `simctl`'s answer as JSON.
-fn simctl_json(what: &str) -> Result<serde_json::Value> {
+pub(crate) fn simctl_json(what: &str) -> Result<serde_json::Value> {
     let (ok, text) = output("xcrun", &["simctl", "list", what, "-j"]).ok_or_else(|| anyhow!("xcrun is not available"))?;
     if !ok {
         bail!("simctl could not list {what}: {}", first_line(&text));
@@ -299,6 +299,16 @@ pub fn runtime_for(devices: &serde_json::Value, kind: SimulatorKind) -> Result<S
     if kind == SimulatorKind::Iphone {
         return newest();
     }
+    pool_runtime(devices)
+}
+
+/// The iPhone pool's runtime, factory-sim-N's, or `pick_runtime`'s when
+/// there is no pool yet. A pool on two iOS versions is refused: which one
+/// to follow is for a person to settle.
+pub fn pool_runtime(devices: &serde_json::Value) -> Result<String> {
+    let lists = devices.get("devices").and_then(|d| d.as_object()).ok_or_else(|| anyhow!("simctl listed no devices"))?;
+    let keys: Vec<String> = lists.keys().cloned().collect();
+    let newest = || pick_runtime(&keys).ok_or_else(|| anyhow!("no iOS simulator runtime is installed"));
     let holds_pool = |list: &serde_json::Value| list.as_array().into_iter().flatten().any(|d| d.get("name").and_then(|n| n.as_str()).is_some_and(super::remote::is_pool));
     let pool: Vec<String> = lists.iter().filter(|(key, list)| runtime_version(key).is_some() && holds_pool(list)).map(|(key, _)| key.clone()).collect();
     let versions: BTreeSet<Vec<u64>> = pool.iter().filter_map(|key| runtime_version(key)).collect();

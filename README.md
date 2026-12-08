@@ -18,6 +18,7 @@ factory queue --repo-dir <checkout>
 factory blocked
 factory handoff
 factory promote --repo-dir <checkout>
+factory upgrade check --repo-dir <checkout>
 factory retry <issue> --repo-dir <checkout>
 factory drop <issue> --repo-dir <checkout>
 factory stop <issue> --repo-dir <checkout>
@@ -56,6 +57,7 @@ factory remote check [<host>]
 | `drop` | Takes a stuck issue off the queue: closes its pull request, deletes its branch and worktree, removes the `today` label. The issue stays open | |
 | `handoff` | Writes the day's handoff document for each repository, from the state database | |
 | `promote` | Opens or refreshes the pull request from the default branch into `main`. Never merges it | |
+| `upgrade check` | Checks that the data the last release saved still loads in `dev`'s build: see [The upgrade test](#the-upgrade-test). `--from` and `--to` pick the versions | 1 failed, 3 skipped, 75 couldn't run |
 | `workflow validate` | Checks a workflow file against the repository's modules. No network | 1 when it is not valid |
 | `workflow propose` | Checks a workflow file, then opens a pull request that replaces `factory.yaml` with it | 1 when it is not valid |
 | `module list` | Lists the built-in modules and the repository's own | |
@@ -336,6 +338,20 @@ It is generated from the state database and the run files, with no LLM call, and
 ### The promote pull request
 
 `factory promote` opens a pull request from the default branch into `main`, listing what merged since the last promotion. Run again, it refreshes the same pull request. A person approves and merges it. The engine never does.
+
+### The upgrade test
+
+Every other test starts from a fresh install, but a person's phone updates over the data the last release saved. `factory upgrade check` proves that data still loads, and still shows, in `dev`'s build. The `factory-promote` skill runs it before the promote pull request is merged.
+
+- **The flows.** `.maestro/upgrade/seed.yaml` saves data through the app's real on-disk store, never a fixture or in-memory mode, through the app's screens or a test-only launch switch that writes through its own storage code. `.maestro/upgrade/check.yaml` finds that data. The check may not clear the app's state or keychain, since that would wipe what it checks, nor launch the app with `arguments`, since a test mode such as fixtures or an in-memory store wouldn't read what the release saved. A check flow that does either is refused. Both are under `.maestro/`, so developer agents can't edit them, and in a subfolder, so the normal flow runs never include them. Each project's own session writes them, and updates them when the stored data changes.
+- **The versions.** The seed comes from the last release tag, the newest `v*` tag on `main`, so it matches that release's screens. The check comes from `dev`. When the tag has no seed flow yet, `dev`'s seed is tried on the old build, and if that fails the result is "skipped", not "failed".
+- **The run.** Both versions are checked out in temporary worktrees and built for the iOS Simulator. A temporary iPhone simulator, on the iPhone pool's iOS or the newest, gets the release's build and the seed. Then `dev`'s build is installed over it, which keeps the app's data as an App Store update does, and the check runs. Maestro meets the new simulator once before the seed, so its first-contact setup can't fail the seed. The simulator, the worktrees and the builds are removed when the check ends. A check stopped before it can clean up, by ^C or a timeout, leaves them, and the next check removes them first. It never takes one of the engine's simulators or locks, so it can run while the Studio works.
+- **The result**, the last line it prints:
+  - `upgrade check: passed, v0.2.1 to dev (abc1234)`: exit 0
+  - `upgrade check: failed at <step>: <reason>`: exit 1, at the seed, the update install, the check, or the check flow itself when it is refused. Maestro's reports are under `build/upgrade/` in the checkout
+  - `upgrade check: skipped: <reason>`: exit 3, for no check flow, no seed flow, no release tag yet, or a fallback seed that failed
+  - `upgrade check: couldn't run: <reason>`: exit 75, for a build that failed, no simulator, or no `maestro`. A failed build's line names its first error and its log, `build/upgrade/build-from.log` or `build-to.log`
+- **iPhone only** for now.
 
 ## The API and the app
 
@@ -954,6 +970,7 @@ cargo install --path .
 | `src/engine/queue.rs` | The scheduler: which issues are ready, in what order, how many at once, and which project gets the next place |
 | `src/engine/judgment.rs` | What a judgment's answer is allowed to do, and a split as a plan file |
 | `src/engine/handoff.rs` | The handoff document and the promote pull request |
+| `src/engine/upgrade.rs` | `factory upgrade check`, the upgrade test at promote |
 | `src/engine/api.rs` | The local API |
 | `src/engine/board.rs` | What a running scheduler is doing, written where `serve` can read it |
 | `src/engine/editing.rs` | Checking a workflow draft, listing and scaffolding modules, proposing a change as a pull request |
