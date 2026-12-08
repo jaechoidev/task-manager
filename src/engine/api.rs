@@ -322,7 +322,7 @@ fn schedule_json(home: &Path, store: &Store) -> Result<Value> {
             })
         })
         .collect();
-    Ok(json!({ "now": now, "schedulers": schedulers, "pools": pools, "out": out, "quota": quota, "lent": lent }))
+    Ok(json!({ "now": now, "schedulers": schedulers, "pools": pools, "out": out, "quota": quota, "lent": lent, "here_paused": config.here_paused }))
 }
 
 /// The providers file as `factory providers` shows it, with the jobs a
@@ -462,6 +462,11 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                 Some(row) => (200, log_json(&context.home, &row, request.query.get("file").map(String::as_str))),
                 None => return not_found(),
             },
+            ("POST", ["v1", "here", action @ ("pause" | "resume")]) => {
+                let paused = *action == "pause";
+                remote::set_here_paused(&context.home, paused)?;
+                (200, json!({ "ok": true, "paused": paused }))
+            }
             ("POST", ["v1", "remote", host, action @ ("pause" | "resume")]) => {
                 let paused = *action == "pause";
                 if remote::set_paused(&context.home, host, paused)? {
@@ -753,6 +758,18 @@ mod tests {
         assert!(!Config::load(&home).unwrap().remote_simulators[0].paused);
         assert_eq!(post(&context, "/v1/remote/nope.local/pause").0, 404);
         assert_eq!(post(&context, "/v1/remote/nope.local/check").0, 404);
+    }
+
+    #[test]
+    fn pause_and_resume_here_through_the_api() {
+        let (home, context) = lent_home("here-pause", "{ host: jae-macbook.local, user: r, slots: 3 }");
+        let (status, body) = post(&context, "/v1/here/pause");
+        assert_eq!((status, body["paused"].as_bool()), (200, Some(true)), "{body}");
+        assert!(Config::load(&home).unwrap().here_paused);
+        assert_eq!(get(&context, "/v1/schedule").1["here_paused"], true);
+        let (status, body) = post(&context, "/v1/here/resume");
+        assert_eq!((status, body["paused"].as_bool()), (200, Some(false)), "{body}");
+        assert_eq!(get(&context, "/v1/schedule").1["here_paused"], false);
     }
 
     #[test]

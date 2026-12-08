@@ -184,6 +184,18 @@ final class AppModel: ObservableObject {
         await refresh()
     }
 
+    /// Gives full runs this machine's own simulators (true), or pauses them
+    /// (false), so iPhone full runs go to a lent Mac while one is lent.
+    func setHere(on: Bool) async {
+        do {
+            try await client.post("here/\(on ? "resume" : "pause")")
+            notice = on ? "This Mac runs full runs' flows again." : "This Mac is paused: iPhone full runs give every flow to a lent Mac while one is lent."
+        } catch {
+            notice = "Could not \(on ? "resume" : "pause") this Mac: \(error.localizedDescription)"
+        }
+        await refresh()
+    }
+
     /// Asks a lent Mac for its probe now. The engine answers at once and
     /// asks in the background, so this watches the schedule until the
     /// Mac's answer changes, for at most 20 s.

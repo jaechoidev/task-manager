@@ -395,7 +395,8 @@ pub struct LentOffer {
 /// simulators, it tries each count from 0 up: a try offers that many, each
 /// starting at that count's extra time, and counts only when every one of
 /// them gets flows. It keeps the try whose longest simulator, start plus
-/// planned flow time, ends soonest. A tie goes to the smaller count.
+/// planned flow time, ends soonest. A tie goes to the smaller count. With
+/// `here` 0, a try that leaves no simulator at all doesn't count.
 pub fn choose_lent(flows: &[(String, f64)], here: usize, offers: &[LentOffer]) -> Vec<u32> {
     let seconds: BTreeMap<&str, f64> = flows.iter().map(|(file, seconds)| (file.as_str(), *seconds)).collect();
     let mut counts: Vec<u32> = offers.iter().map(|offer| offer.slots).collect();
@@ -414,6 +415,10 @@ pub fn choose_lent(flows: &[(String, f64)], here: usize, offers: &[LentOffer]) -
                     speeds.push(offer.speed);
                     starts.push(start);
                 }
+            }
+            // With nothing here, as on a paused Mac, a try must leave some simulator.
+            if owner.is_empty() {
+                continue;
             }
             let lists = split_weighted(flows, &speeds, &starts);
             if (0..lists.len()).any(|i| owner[i] == Some(mac) && lists[i].is_empty()) {
@@ -777,10 +782,16 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let mut history = opts.repo.as_deref().map(|repo| History::load(&home, repo)).unwrap_or_default();
     let timed: Vec<(String, f64)> = flows.iter().map(|flow| (flow.clone(), history.expected_here(flow))).collect();
     let label = opts.step.as_deref().unwrap_or("flows");
-    // With no more flows than devices here, every flow goes to one of them.
-    // A lent Mac's simulators are iPhones, so it is asked only for an iPhone run.
-    let wanted = flows.len() > opts.devices.len() && may_lend(std::env::var("FACTORY_SIMULATOR").ok().as_deref());
+    // With no more flows than devices here, every flow goes to one of them,
+    // unless this Mac is paused: then every flow goes to a lent Mac while
+    // one is lent. A lent Mac's simulators are iPhones, so it is asked only
+    // for an iPhone run.
+    let here_paused = Config::load(&home).is_ok_and(|config| config.here_paused);
+    let wanted = !flows.is_empty() && (here_paused || flows.len() > opts.devices.len()) && may_lend(std::env::var("FACTORY_SIMULATOR").ok().as_deref());
     let mut lent = if wanted { lend(&home, opts, label)? } else { Vec::new() };
+    if wanted && here_paused && lent.is_empty() {
+        note(opts, &format!("{label}: this Mac is paused, but no Mac was lent, so the flows run here"))?;
+    }
 
     // Each lent Mac's simulators take its learned factor times as long as this Mac's.
     let factors: Vec<f64> = lent.iter().map(|lent| history.factor(&lent.host.host)).collect();
@@ -793,7 +804,9 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
         .zip(&factors)
         .map(|(lent, &speed)| LentOffer { slots: lent.slots, speed, extra: (0..=lent.slots).map(|n| if n == 0 { 0.0 } else { history.extra(&lent.host.host, n) }).collect() })
         .collect();
-    let counts = choose_lent(&timed, opts.devices.len(), &offers);
+    // A paused Mac with a Mac lent chooses as if it had no simulator of its own.
+    let paused_with_lent = here_paused && !lent.is_empty();
+    let counts = choose_lent(&timed, if paused_with_lent { 0 } else { opts.devices.len() }, &offers);
     let extras: Vec<f64> = offers.iter().zip(&counts).map(|(offer, &count)| offer.extra[count as usize]).collect();
     for (lent, _) in lent.iter().zip(&counts).filter(|(_, &count)| count == 0) {
         note(opts, &format!("{label}: {} not used: the run ends sooner here", lent.host.host))?;
@@ -814,7 +827,17 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             Place::Lent(h, _) => extras[*h],
         })
         .collect();
-    let lists = split_weighted(&timed, &speeds, &starts);
+    // A paused Mac with a Mac lent splits over the lent simulators only. The
+    // lists keep one entry per place, this Mac's first and empty, since
+    // everything below reads them by place.
+    let lists = if paused_with_lent && counts.iter().any(|&count| count > 0) {
+        let here = opts.devices.len();
+        let mut lists = vec![Vec::new(); here];
+        lists.extend(split_weighted(&timed, &speeds[here..], &starts[here..]));
+        lists
+    } else {
+        split_weighted(&timed, &speeds, &starts)
+    };
     let used: Vec<usize> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
     let planned_for = |flows: &[String], speed: f64| flows.iter().map(|flow| history.expected_here(flow)).sum::<f64>() * speed;
     // Only the simulators given flows: one left empty would count its start.
@@ -1383,6 +1406,13 @@ mod tests {
         // 20, 10 and 10 s on two simulators here end at 20 s, the same as with one lent simulator that starts at once.
         let flows = vec![("a".to_string(), 20.0), ("b".to_string(), 10.0), ("c".to_string(), 10.0)];
         assert_eq!(choose_lent(&flows, 2, &[offer(1, &[0.0])]), vec![0]);
+    }
+
+    #[test]
+    fn with_nothing_here_a_lent_mac_is_always_used() {
+        // A paused Mac offers no simulator of its own. Four 30 s flows: one lent ends at 170 s, two at 110 s, three at 150 s.
+        assert_eq!(choose_lent(&equal(4, 30.0), 0, &[offer(3, &[50.0, 50.0, 90.0])]), vec![2]);
+        assert_eq!(choose_lent(&equal(1, 30.0), 0, &[offer(3, &[50.0, 50.0, 90.0])]), vec![1]);
     }
 
     #[test]

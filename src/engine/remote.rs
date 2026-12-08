@@ -1326,6 +1326,14 @@ pub fn set_paused(home: &Path, host: &str, paused: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Sets or clears this Mac's own pause in config.yaml: while set, iPhone
+/// full runs give every flow to a lent Mac while one is lent.
+pub fn set_here_paused(home: &Path, paused: bool) -> Result<()> {
+    let mut config = Config::load(home)?;
+    config.here_paused = paused;
+    config.save(home)
+}
+
 /// Asks a lent Mac for its probe now, compares it with this Mac's, and
 /// records the answer.
 pub fn check_now(home: &Path, host: &RemoteHost) -> LastAnswer {

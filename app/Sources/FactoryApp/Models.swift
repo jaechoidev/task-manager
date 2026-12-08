@@ -159,6 +159,10 @@ struct Schedule: Codable, Equatable {
     /// The Macs this machine borrows simulators from. An engine from before
     /// lending leaves it out.
     var lent: [LentMac] = []
+    /// Whether this machine's own simulators are paused for full runs: then
+    /// iPhone full runs give every flow to a lent Mac while one is lent. An
+    /// engine from before the pause leaves it out.
+    var herePaused = false
 }
 
 extension Schedule {
@@ -170,6 +174,7 @@ extension Schedule {
         out = try values.decode([OutOfQuota].self, forKey: .out)
         quota = try values.decode([QuotaReading].self, forKey: .quota)
         lent = try values.decodeIfPresent([LentMac].self, forKey: .lent) ?? []
+        herePaused = try values.decodeIfPresent(Bool.self, forKey: .herePaused) ?? false
     }
 }
 

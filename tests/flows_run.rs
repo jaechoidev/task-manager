@@ -814,3 +814,62 @@ fn a_probe_that_fails_quietly_or_garbled_says_so() {
     }
     assert!(bench.mac_calls().is_empty(), "{:?}", bench.mac_calls());
 }
+
+/// The bench with the past times, the MacBook lent and the Studio paused.
+fn paused_bench(name: &str) -> Bench {
+    let bench = Bench::new(name);
+    bench.history(PAST);
+    fs::write(bench.path("home/config.yaml"), "here_paused: true\nremote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
+    bench
+}
+
+#[test]
+fn a_paused_studio_gives_every_flow_to_the_lent_mac() {
+    let bench = paused_bench("here-paused");
+    let (output, text) = bench.run(FULL, &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: 4 flows, about 70 s each on 3 simulators (0 here, 3 lent by m)"), "{text}");
+    assert!(bench.calls().is_empty(), "{:?}", bench.calls());
+    assert!(all_flows_in(&bench.mac_calls()), "{:?}", bench.mac_calls());
+    assert_eq!(bench.report().matches("status=\"SUCCESS\"").count(), 4);
+    let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
+    assert_eq!(history["extra"]["m"].as_array().map_or(0, Vec::len), 0, "{history}");
+}
+
+#[test]
+fn a_paused_studio_asks_even_for_few_flows() {
+    let bench = paused_bench("here-few");
+    // Two flows on two simulators here: today the run wouldn't ask.
+    let (output, text) = bench.run(&["--devices", "U1,U2", "--repo", "o/r", "--step", "full", ".maestro/a.yaml", ".maestro/b.yaml"], &[]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("(0 here, 2 lent by m)"), "{text}");
+    assert!(bench.calls().is_empty(), "{:?}", bench.calls());
+}
+
+#[test]
+fn a_paused_studio_runs_here_when_no_mac_is_lent() {
+    let bench = paused_bench("here-none");
+    let (output, text) = bench.run(FULL, &[("STUB_SSH", "refused")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: this Mac is paused, but no Mac was lent, so the flows run here"), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+}
+
+#[test]
+fn a_paused_studio_still_reruns_a_lost_share_here() {
+    let bench = paused_bench("here-lost");
+    let (output, text) = bench.run(FULL, &[("STUB_SSH", "drop-after-start"), ("STUB_MAC_SLEEP", "3")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("so its 4 flows run here"), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert_eq!(bench.report().matches("status=\"SUCCESS\"").count(), 4);
+}
+
+#[test]
+fn a_paused_studio_runs_an_ipad_run_here() {
+    let bench = paused_bench("here-ipad");
+    let (output, text) = bench.run(FULL, &[("FACTORY_SIMULATOR", "ipad")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(all_flows_in(&bench.calls()), "{:?}", bench.calls());
+    assert!(bench.log("log/ssh").is_empty(), "{:?}", bench.log("log/ssh"));
+}

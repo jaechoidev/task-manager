@@ -263,15 +263,25 @@ enum RemoteCommand {
     },
     /// Stop lending a Mac's simulators to full runs, without contacting
     /// it, until `resume`. Remote Login on the Mac still decides whether it
-    /// can be reached at all
+    /// can be reached at all. With `--here`, iPhone full runs give every
+    /// flow to a lent Mac while one is lent, and run here when none is
+    #[command(group(clap::ArgGroup::new("which").required(true).args(["host", "here"])))]
     Pause {
         /// A Mac in this machine's config.yaml
-        host: String,
+        host: Option<String>,
+        /// This Mac's own simulators instead
+        #[arg(long)]
+        here: bool,
     },
-    /// Lend a paused Mac's simulators to full runs again
+    /// Lend a paused Mac's simulators to full runs again. With `--here`,
+    /// full runs use this Mac's own simulators again
+    #[command(group(clap::ArgGroup::new("which").required(true).args(["host", "here"])))]
     Resume {
         /// A Mac in this machine's config.yaml
-        host: String,
+        host: Option<String>,
+        /// This Mac's own simulators instead
+        #[arg(long)]
+        here: bool,
     },
 }
 
@@ -996,14 +1006,25 @@ fn run() -> Result<bool> {
                 }
                 RemoteCommand::Check { host: Some(host) } => engine::remote::check_host(&home, &host),
                 RemoteCommand::Check { host: None } => engine::remote::check_here(&home),
-                RemoteCommand::Pause { host } => {
+                RemoteCommand::Pause { here: true, .. } => {
+                    engine::remote::set_here_paused(&home, true)?;
+                    println!("This Mac is paused: iPhone full runs give every flow to a lent Mac while one is lent, and run here when none is");
+                    Ok(true)
+                }
+                RemoteCommand::Resume { here: true, .. } => {
+                    engine::remote::set_here_paused(&home, false)?;
+                    println!("This Mac runs full runs' flows again");
+                    Ok(true)
+                }
+                RemoteCommand::Pause { host: None, .. } | RemoteCommand::Resume { host: None, .. } => bail!("name a Mac, or --here"),
+                RemoteCommand::Pause { host: Some(host), .. } => {
                     if !engine::remote::set_paused(&home, &host, true)? {
                         bail!("{host} is not in remote_simulators");
                     }
                     println!("{host} is paused: full runs leave it alone. To close it, turn off Remote Login on it");
                     Ok(true)
                 }
-                RemoteCommand::Resume { host } => {
+                RemoteCommand::Resume { host: Some(host), .. } => {
                     if !engine::remote::set_paused(&home, &host, false)? {
                         bail!("{host} is not in remote_simulators");
                     }
