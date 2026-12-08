@@ -18,6 +18,7 @@ factory queue --repo-dir <checkout>
 factory blocked
 factory handoff
 factory promote --repo-dir <checkout>
+factory upgrade check --repo-dir <checkout>
 factory retry <issue> --repo-dir <checkout>
 factory drop <issue> --repo-dir <checkout>
 factory stop <issue> --repo-dir <checkout>
@@ -56,6 +57,7 @@ factory remote check [<host>]
 | `drop` | Takes a stuck issue off the queue: closes its pull request, deletes its branch and worktree, removes the `today` label. The issue stays open | |
 | `handoff` | Writes the day's handoff document for each repository, from the state database | |
 | `promote` | Opens or refreshes the pull request from the default branch into `main`. Never merges it | |
+| `upgrade check` | Checks that the data the last release saved still loads in `dev`'s build: see [The upgrade test](#the-upgrade-test). `--from` and `--to` pick the versions | 1 failed, 3 skipped, 75 couldn't run |
 | `workflow validate` | Checks a workflow file against the repository's modules. No network | 1 when it is not valid |
 | `workflow propose` | Checks a workflow file, then opens a pull request that replaces `factory.yaml` with it | 1 when it is not valid |
 | `module list` | Lists the built-in modules and the repository's own | |
@@ -63,7 +65,7 @@ factory remote check [<host>]
 | `capacity` | Reads what this machine has, checks the tools a run needs, and proposes how much to run at once. Changes nothing unless told: `--write` saves the proposal as this machine's pools, `--prepare` creates the simulators for them | 1 when something needs attention |
 | `providers` | Lists this machine's agent subscriptions, what each one's check found, quota where it can be read, and who fills each role. `providers check <name>` tries one for real | 1 when the file has a problem, or a check failed |
 | `serve` | Serves the local API that the app and other clients use | |
-| `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand | |
+| `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand, and for an issue a person closed after it failed before its pull request, which is then dropped | |
 | `remote` | Lends one Mac's simulators to the other's full runs: see [Lending a Mac's simulators](#lending-a-macs-simulators). `key`, `add` and `check <host>` run on the Mac that borrows, `check` with no host on the Mac that lends. `serve` is the lent Mac's forced command. `pause --here` and `resume --here` pause this Mac's own simulators for full runs | `add`: 1 when the host key isn't trusted. `check`: 1 when the probe or a check fails. `serve`: 2 when it refuses |
 
 Exit code 2 means the command itself could not run.
@@ -311,7 +313,7 @@ Code decides what an answer may do:
 
 A new attempt closes the pull request and deletes the branch the earlier attempt left on GitHub. Those are the engine's own.
 
-Without a `judgment` block, a stuck issue goes straight to a person. `factory blocked` lists everything that waits, `factory retry` starts one over, and `factory drop` takes one off the queue.
+Without a `judgment` block, a stuck issue goes straight to a person. `factory blocked` lists everything that waits, `factory retry` starts one over, and `factory drop` takes one off the queue. Closing a stuck issue on GitHub, as after a judgment split it, also takes it off: the scheduler stops listing it as failed at its next look, and its row becomes dropped.
 
 `factory stop` ends an issue that is running: its run, and every process the run started, such as the agent at work or Maestro under `verify.sh`. The issue keeps its worktree, branch and pull request, and waits for a person with the `blocked` label, so no scheduler picks it up. `factory run` picks it up at the step it stopped at, and `factory retry` starts it over. A parked issue can be stopped too, so it doesn't continue by itself.
 
@@ -336,6 +338,20 @@ It is generated from the state database and the run files, with no LLM call, and
 ### The promote pull request
 
 `factory promote` opens a pull request from the default branch into `main`, listing what merged since the last promotion. Run again, it refreshes the same pull request. A person approves and merges it. The engine never does.
+
+### The upgrade test
+
+Every other test starts from a fresh install, but a person's phone updates over the data the last release saved. `factory upgrade check` proves that data still loads, and still shows, in `dev`'s build. The `factory-promote` skill runs it before the promote pull request is merged.
+
+- **The flows.** `.maestro/upgrade/seed.yaml` saves data through the app's real on-disk store, never a fixture or in-memory mode, through the app's screens or a test-only launch switch that writes through its own storage code. `.maestro/upgrade/check.yaml` finds that data. The check may not clear the app's state or keychain, since that would wipe what it checks, nor launch the app with `arguments`, since a test mode such as fixtures or an in-memory store wouldn't read what the release saved. A check flow that does either is refused. Both are under `.maestro/`, so developer agents can't edit them, and in a subfolder, so the normal flow runs never include them. Each project's own session writes them, and updates them when the stored data changes.
+- **The versions.** The seed comes from the last release tag, the newest `v*` tag on `main`, so it matches that release's screens. The check comes from `dev`. When the tag has no seed flow yet, `dev`'s seed is tried on the old build, and if that fails the result is "skipped", not "failed".
+- **The run.** Both versions are checked out in temporary worktrees and built for the iOS Simulator. A temporary iPhone simulator, on the iPhone pool's iOS or the newest, gets the release's build and the seed. Then `dev`'s build is installed over it, which keeps the app's data as an App Store update does, and the check runs. Maestro meets the new simulator once before the seed, so its first-contact setup can't fail the seed. The simulator, the worktrees and the builds are removed when the check ends. A check stopped before it can clean up, by ^C or a timeout, leaves them, and the next check removes them first. It never takes one of the engine's simulators or locks, so it can run while the Studio works.
+- **The result**, the last line it prints:
+  - `upgrade check: passed, v0.2.1 to dev (abc1234)`: exit 0
+  - `upgrade check: failed at <step>: <reason>`: exit 1, at the seed, the update install, the check, or the check flow itself when it is refused. Maestro's reports are under `build/upgrade/` in the checkout
+  - `upgrade check: skipped: <reason>`: exit 3, for no check flow, no seed flow, no release tag yet, or a fallback seed that failed
+  - `upgrade check: couldn't run: <reason>`: exit 75, for a build that failed, no simulator, or no `maestro`. A failed build's line names its first error and its log, `build/upgrade/build-from.log` or `build-to.log`
+- **iPhone only** for now.
 
 ## The API and the app
 
@@ -735,7 +751,7 @@ The full run can also use another Mac's simulators, such as a MacBook's while th
 - **What a lent Mac can't finish runs here.** A share that is lost (the lid closed, Wi-Fi gone, Remote Login turned off) or a simulator that leaves no result has its flows run on the Studio afterwards. So does a flow that failed there because Maestro couldn't drive the simulator. Any other failure counts, exactly as on the Studio.
 - **The Studio can step aside.** `factory remote pause --here`, or the Full runs switch on the Schedule screen's `simulator` row, makes an iPhone full run give every flow to the lent Macs while one is lent, as in `full: 4 flows, about 70 s each on 3 simulators (0 here, 3 lent by jae-macbook.local)`. It then asks for a lent Mac even when there are no more flows than the Studio's simulators. When none is lent, the run splits as before, after the line `full: this Mac is paused, but no Mac was lent, so the flows run here`. The run still holds the Studio simulators it was given, and a lost share's flows, or any a lent Mac couldn't finish, run on them. Each issue's checks, iPad full runs and the app build stay on the Studio. `factory remote resume --here` ends it.
 - **A slower Mac gets fewer flows.** The split learns each lent Mac's speed from the flow history: over the flows that passed both there and on the Studio, how many times as long they take there. It needs five such flows before it moves off 1, and it stays between 0.5 and 3. Each Mac keeps the last five outcomes of each flow, so one Mac's runs don't push out the other's, and a flow known only from a lent Mac is planned on the Studio at its time there divided by that Mac's factor. The plan line names it, as in `full: 52 flows, about 360 s each on 5 simulators (2 here, 3 lent by jae-macbook.local at 1.3 times the time)`.
-- **A lent Mac's extra time is planned too.** A share spends time the Studio's simulators don't: booting and installing, results back and cleanup. After each share that came back whole, the engine records how much longer than the Studio's own simulators it took beyond its flows. After three shares, the split starts each of that Mac's simulators with the median of the last five, between 0 and 180 s, and the plan line names it, as in `(2 here, 2 lent by jae-macbook.local at 1.1 times the time, plus 70 s)`. A Mac the split gives no flows is let go right after the split, so another full run can borrow it.
+- **A lent Mac's extra time is planned too.** A share spends time the Studio's simulators don't: booting and installing, results back and cleanup. After each share that came back whole, the engine records how much longer than the Studio's own simulators it took beyond its flows, and how many simulators it used, since booting three at once costs the lent Mac more than booting two. For each count, the extra time is the median of that count's last five once it has three, before that the median of all the Mac's last ones once there are three, and 0 before that, always between 0 and 180 s. The split then tries each count from none up to the Mac's simulators and uses the one that ends the run soonest, fewer on a tie, and the plan line names its extra time, as in `(2 here, 2 lent by jae-macbook.local at 1.1 times the time, plus 70 s)`. When none is soonest, as for a small run, the log says `full: jae-macbook.local not used: the run ends sooner here`. A Mac the split gives no flows is let go right after the split, so another full run can borrow it.
 - **Each share's time is logged.** After a share, the step's log says where its time went, as in `full: jae-macbook.local's share took 518 s: payload 0 s, boot and install 48 s, flows 451 s, results back 19 s (2.1 MB over 3 s), cleanup 10 s, lowest CPU idle 61%, ended 38 s after this Mac's own`. Cleanup is the end of results back, from the results arriving to the connection ending, while the lent Mac shuts its simulators down. The results' size and how long they took to arrive, from the first byte to the last unpacked, show whether a slow results back was the network or a wait before it. The lowest CPU idle is the lent Mac's during its flows, and the last part is how the share ended against the Studio's own simulators. A lost share's line has only the parts it knows. A lent Mac whose `factory` is older than this sends no times of its own, and the line then has the Studio's parts only. The lent Mac's own phase times are in the share's `status.json`.
 
 The order of the setup: steps 1 to 4 on the lent Mac, `factory remote key` on the Studio, step 5 on the lent Mac, `factory remote add` on the Studio, then `factory remote check` on both. The examples call the lent Mac `jae-macbook.local` and its user `factory-runner`.
@@ -957,6 +973,7 @@ cargo install --path .
 | `src/engine/queue.rs` | The scheduler: which issues are ready, in what order, how many at once, and which project gets the next place |
 | `src/engine/judgment.rs` | What a judgment's answer is allowed to do, and a split as a plan file |
 | `src/engine/handoff.rs` | The handoff document and the promote pull request |
+| `src/engine/upgrade.rs` | `factory upgrade check`, the upgrade test at promote |
 | `src/engine/api.rs` | The local API |
 | `src/engine/board.rs` | What a running scheduler is doing, written where `serve` can read it |
 | `src/engine/editing.rs` | Checking a workflow draft, listing and scaffolding modules, proposing a change as a pull request |

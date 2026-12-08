@@ -163,6 +163,12 @@ enum Top {
         #[arg(long, default_value = ".")]
         repo_dir: PathBuf,
     },
+    /// Check that the data the last release saved still loads in dev's
+    /// build. Exits 0 passed, 1 failed, 3 skipped, 75 couldn't run
+    Upgrade {
+        #[command(subcommand)]
+        command: UpgradeCommand,
+    },
     /// Check a workflow file, or propose a new one as a pull request
     Workflow {
         #[command(subcommand)]
@@ -380,6 +386,24 @@ enum WorkflowCommand {
         /// A checkout of the project repository
         #[arg(long, default_value = ".")]
         repo_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpgradeCommand {
+    /// Install the release tag's build on a temporary simulator, save data
+    /// with its .maestro/upgrade/seed.yaml, install the newer build over it,
+    /// and look for that data with the newer .maestro/upgrade/check.yaml
+    Check {
+        /// The checkout
+        #[arg(long, default_value = ".")]
+        repo_dir: PathBuf,
+        /// The release tag to update from. The newest v* tag on main by default
+        #[arg(long)]
+        from: Option<String>,
+        /// The ref to update to. origin/dev by default
+        #[arg(long)]
+        to: Option<String>,
     },
 }
 
@@ -800,6 +824,15 @@ fn run() -> Result<bool> {
         }
 
         Top::Promote { repo_dir } => engine::handoff::promote(&repo_dir),
+
+        Top::Upgrade { command: UpgradeCommand::Check { repo_dir, from, to } } => {
+            let verdict = engine::upgrade::check(&repo_dir, from.as_deref(), to.as_deref())?;
+            println!("{}", verdict.line());
+            // Its 3 and 75 have no place in the usual true or false.
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(verdict.exit_code().into());
+        }
 
         Top::Workflow { command: WorkflowCommand::Validate { file, repo_dir } } => {
             let text = match &file {

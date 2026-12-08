@@ -303,6 +303,22 @@ fn last_line(log: &Path) -> String {
         .to_string()
 }
 
+/// Takes out of `failed` each issue that is closed on GitHub, so it no
+/// longer waits for a person. An issue still in `listed`, the open issues
+/// just listed, is open, so GitHub isn't asked about it. Returns what was
+/// taken out.
+fn forget_closed(failed: &mut Vec<u64>, listed: &[u64], closed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
+    let mut forgotten = Vec::new();
+    failed.retain(|&number| {
+        if listed.contains(&number) || !closed(number) {
+            return true;
+        }
+        forgotten.push(number);
+        false
+    });
+    forgotten
+}
+
 /// How often the queue looks for newly ready issues while a place is free.
 fn look_again() -> Duration {
     Duration::from_secs(std::env::var("FACTORY_QUEUE_LOOK_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(30))
@@ -521,6 +537,16 @@ pub fn run(opts: &Options) -> Result<bool> {
             match candidates(&state.repo, &state.label) {
                 Ok(found) => {
                     state.all = found;
+                    // An issue that failed and was then closed, such as one a
+                    // judgment split, no longer waits for a person.
+                    let listed: Vec<u64> = state.all.iter().map(|candidate| candidate.number).collect();
+                    let repo = state.repo.clone();
+                    for number in forget_closed(&mut state.failed, &listed, &mut |number| issue::is_closed(&repo, number).unwrap_or(false)) {
+                        match super::drop_closed(&store, &repo, number) {
+                            Ok(_) => println!("  {repo} #{number} is closed on GitHub, so it no longer waits for a person"),
+                            Err(e) => eprintln!("warning: {repo} #{number} is closed on GitHub, but its row could not be updated: {e:#}"),
+                        }
+                    }
                     if unreachable.remove(&state.repo) {
                         println!("  {} answers again", state.repo);
                     }
@@ -766,6 +792,20 @@ fn write_handoff() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_issue_closed_on_github_is_forgotten() {
+        let mut failed = vec![3, 5, 7];
+        let mut asked = Vec::new();
+        // 5 is still listed, so GitHub isn't asked about it. 3 is closed, 7 is open.
+        let forgotten = forget_closed(&mut failed, &[5, 9], &mut |n| {
+            asked.push(n);
+            n == 3
+        });
+        assert_eq!(forgotten, vec![3]);
+        assert_eq!(failed, vec![5, 7]);
+        assert_eq!(asked, vec![3, 7]);
+    }
 
     #[test]
     fn a_project_list_read_again_adds_sets_aside_and_brings_back() {
