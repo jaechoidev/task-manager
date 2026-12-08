@@ -128,6 +128,8 @@ A failed sync changes nothing about any issue. It prints one line and returns, a
 - **The days an issue ran** are the UTC dates of its current run's steps' `finished_at`. A day whose handoff was never written gives an unresolved link, which Obsidian shows and ignores.
 - **Which projects export** is read from each registered project's `factory.yaml` on `origin/HEAD` of its checkout, without fetching, as a run reads it from the base branch. Its `owner/name` comes from `repo_name` (the `gh` call the scheduler already makes). A project that can't be read is skipped for that sync with one line, and its folder is left exactly as it was: nothing of it is written or removed. Cost if wrong: a stale folder until the project reads again.
 - **A project that stops exporting** loses its folder's generated files at the next sync, the same as any file nothing produces.
+- **Links are relative Markdown links**, not wikilinks. Obsidian resolves a wikilink's folder path from the vault's root, and factory knows only its own folder. A past handoff's link to an issue that was archived later stops resolving.
+- **A sync can't hold a run.** The Studio's `~/Documents` is behind macOS privacy (TCC): NEO found on 2026-12-07 that a first listing there blocks on a prompt until someone answers it. So the automatic syncs run `factory vault sync` as a child process with a time limit (60 s, `FACTORY_VAULT_TIMEOUT_SECONDS`) and kill it when it runs over, with one warning line. Writes are a temporary file and a rename, so a killed sync leaves at most temporary files, which the next sync removes.
 
 ## Tests
 
@@ -138,13 +140,14 @@ A failed sync changes nothing about any issue. It prints one line and returns, a
 - A folder without the marker that isn't empty is refused, and nothing in it changes. So is a symlinked folder or file.
 - `export: obsidian` with no `vault` exports nothing, prints one line, and the issue runs as before.
 - A vault that can't be written fails no issue: a scenario test runs an issue to the merge with the vault read-only.
+- A sync that hangs is given up after its time limit, and the run ends as it would have.
 - `export` on a step other than the summary is refused as an unknown field.
 - `--dry-run` changes no file.
 
 ## Rollout
 
 1. Ship the engine with the summary spec, `vault` and `factory vault sync`. No project uses them yet. The lent MacBook needs nothing: the lending protocol doesn't change.
-2. Set `vault` on the Studio, run `factory vault sync --dry-run`, then a real sync.
+2. On the Studio, Jae decides whether to give the service's `factory` binary access to the Documents folder (System Settings, Privacy & Security). The service runs `target/release/factory`, which is ad-hoc signed, so NEO checks whether the grant survives the next engine rebuild. Then set `vault`, run `factory vault sync --dry-run`, then a real sync.
 3. Turn it on for one project with `factory workflow propose`, then the others.
 4. Update the README's Documents section and the `factory-status` skill's mention of handoffs.
 
