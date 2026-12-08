@@ -1074,6 +1074,23 @@ fn a_review_asking_for_changes_is_followed_by_verify_and_a_fresh_review() {
 }
 
 #[test]
+fn a_failed_issue_closed_on_github_no_longer_waits_for_a_person() {
+    // It fails before any pull request, then a person closes it on GitHub.
+    let trial = Trial::new("closed-failed", 1);
+    let (output, text) = trial.run("never", "approve");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let (_, waiting) = trial.cli(&["blocked"], &[]);
+    assert!(waiting.contains("#7"), "{waiting}");
+    fs::write(trial.dir.join("stub/closed-7"), "").unwrap();
+    let (output, refreshed) = trial.cli(&["status", "--refresh"], &[]);
+    assert!(output.status.success(), "{refreshed}");
+    assert!(refreshed.contains("1 issue(s) corrected from GitHub"), "{refreshed}");
+    assert!(refreshed.contains("the issue is closed on GitHub"), "{refreshed}");
+    let (_, waiting) = trial.cli(&["blocked"], &[]);
+    assert!(waiting.contains("no issue is waiting for a person"), "{waiting}");
+}
+
+#[test]
 fn rounds_run_out_and_the_issue_ends_blocked() {
     let trial = Trial::new("limit", 1);
     let (output, text) = trial.run("never", "approve");
