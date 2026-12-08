@@ -2323,7 +2323,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     };
     let devices: Vec<String> = workflow.devices.iter().map(|device| device.info.name.clone()).collect();
     // The device's steps stand in for the workflow's.
-    let Workflow { steps: _, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, devices: _ } = workflow;
+    let Workflow { steps: _, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, export: _, devices: _ } = workflow;
     let workflow::Device { info: device, mut steps } = picked;
     println!("  device: {}", device_line(&device));
     let can_research = steps.iter().any(|s| s.def.role == Some(Role::Research));
