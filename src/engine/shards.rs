@@ -153,11 +153,23 @@ pub struct History {
     /// Files from before lending have none.
     #[serde(default)]
     pub outcomes: BTreeMap<String, Vec<Outcome>>,
-    /// Each lent Mac's last extra times, in seconds, by its name: how much
-    /// longer than this Mac's own simulators a share of it took beyond its
-    /// flows. Files from before the extra time have none.
+    /// Each lent Mac's extra times from before they were counted, in
+    /// seconds, by its name. This engine only reads them, and keeps them as
+    /// bare numbers so an older engine can still read the file.
     #[serde(default)]
     pub extra: BTreeMap<String, Vec<f64>>,
+    /// Each lent Mac's last extra times, by its name: how much longer than
+    /// this Mac's own simulators a share of it took beyond its flows, and
+    /// how many simulators it used. An older engine ignores this field.
+    #[serde(default)]
+    pub extra_counted: BTreeMap<String, Vec<ExtraTime>>,
+}
+
+/// One share's extra time, in seconds, and how many lent simulators it used.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ExtraTime {
+    pub seconds: f64,
+    pub slots: u32,
 }
 
 /// Where a flow ran, `here` or the lent Mac's name, whether it passed, and
@@ -258,21 +270,35 @@ impl History {
         median(&ratios).clamp(0.5, 3.0)
     }
 
-    /// Adds a lent Mac's extra time from one share, keeping the last five.
-    pub fn record_extra(&mut self, host: &str, seconds: f64) {
-        let times = self.extra.entry(host.to_string()).or_default();
-        times.push(seconds);
-        keep_last(times);
+    /// Adds a lent Mac's extra time from one share of `slots` simulators,
+    /// keeping the last five of each count.
+    pub fn record_extra(&mut self, host: &str, slots: u32, seconds: f64) {
+        let times = self.extra_counted.entry(host.to_string()).or_default();
+        times.push(ExtraTime { seconds, slots });
+        while times.iter().filter(|time| time.slots == slots).count() > KEPT {
+            if let Some(oldest) = times.iter().position(|time| time.slots == slots) {
+                times.remove(oldest);
+            }
+        }
     }
 
     /// How much later a lent Mac's simulators start than this Mac's, in
-    /// seconds: the median of its kept extra times, between 0 and 180 s.
-    /// 0 until three shares have one.
-    pub fn extra(&self, host: &str) -> f64 {
-        match self.extra.get(host) {
-            Some(times) if times.len() >= EXTRA_SHARES => median(times).clamp(0.0, EXTRA_MAX),
-            _ => 0.0,
-        }
+    /// seconds, for a share of `slots` simulators: the median of that
+    /// count's kept extra times once it has three, else the median of all
+    /// the Mac's kept ones, counted or from before, once there are three,
+    /// else 0. Always between 0 and 180 s.
+    pub fn extra(&self, host: &str, slots: u32) -> f64 {
+        let times = self.extra_counted.get(host).map(Vec::as_slice).unwrap_or(&[]);
+        let counted: Vec<f64> = times.iter().filter(|time| time.slots == slots).map(|time| time.seconds).collect();
+        let all: Vec<f64> = times.iter().map(|time| time.seconds).chain(self.extra.get(host).into_iter().flatten().copied()).collect();
+        let median = if counted.len() >= EXTRA_SHARES {
+            median(&counted)
+        } else if all.len() >= EXTRA_SHARES {
+            median(&all)
+        } else {
+            return 0.0;
+        };
+        median.clamp(0.0, EXTRA_MAX)
     }
 
     /// A flow's expected time on this Mac: the median of its passed times
@@ -353,6 +379,57 @@ pub fn split_weighted(flows: &[(String, f64)], speeds: &[f64], starts: &[f64]) -
         lists[soonest].push(file.clone());
     }
     lists
+}
+
+/// What a lent Mac offers the split: how many simulators it has, how many
+/// times as long they take as this Mac's, and `extra[n]`, how much later
+/// each of them starts in a share of n simulators (`extra[0]` is unused).
+pub struct LentOffer {
+    pub slots: u32,
+    pub speed: f64,
+    pub extra: Vec<f64>,
+}
+
+/// How many of each lent Mac's simulators to use, so the run ends soonest.
+/// For one Mac at a time, in order, with the Macs after it at all their
+/// simulators, it tries each count from 0 up: a try offers that many, each
+/// starting at that count's extra time, and counts only when every one of
+/// them gets flows. It keeps the try whose longest simulator, start plus
+/// planned flow time, ends soonest. A tie goes to the smaller count.
+pub fn choose_lent(flows: &[(String, f64)], here: usize, offers: &[LentOffer]) -> Vec<u32> {
+    let seconds: BTreeMap<&str, f64> = flows.iter().map(|(file, seconds)| (file.as_str(), *seconds)).collect();
+    let mut counts: Vec<u32> = offers.iter().map(|offer| offer.slots).collect();
+    for mac in 0..offers.len() {
+        let mut best: Option<(f64, u32)> = None;
+        for n in 0..=offers[mac].slots {
+            counts[mac] = n;
+            // This Mac's simulators first, then each lent Mac's, as `run_flows` places them.
+            let mut owner: Vec<Option<usize>> = vec![None; here];
+            let mut speeds = vec![1.0; here];
+            let mut starts = vec![0.0; here];
+            for (of, offer) in offers.iter().enumerate() {
+                let start = offer.extra.get(counts[of] as usize).copied().unwrap_or(0.0);
+                for _ in 0..counts[of] {
+                    owner.push(Some(of));
+                    speeds.push(offer.speed);
+                    starts.push(start);
+                }
+            }
+            let lists = split_weighted(flows, &speeds, &starts);
+            if (0..lists.len()).any(|i| owner[i] == Some(mac) && lists[i].is_empty()) {
+                continue;
+            }
+            let longest = (0..lists.len())
+                .filter(|&i| !lists[i].is_empty())
+                .map(|i| starts[i] + lists[i].iter().map(|file| seconds.get(file.as_str()).copied().unwrap_or(0.0)).sum::<f64>() * speeds[i])
+                .fold(0.0, f64::max);
+            if best.is_none_or(|(soonest, _)| longest < soonest) {
+                best = Some((longest, n));
+            }
+        }
+        counts[mac] = best.map_or(0, |(_, n)| n);
+    }
+    counts
 }
 
 /// One report out of several reports' cases, each as it was. A flow that
@@ -705,13 +782,24 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     let wanted = flows.len() > opts.devices.len() && may_lend(std::env::var("FACTORY_SIMULATOR").ok().as_deref());
     let mut lent = if wanted { lend(&home, opts, label)? } else { Vec::new() };
 
-    // This Mac's devices come first, so ties go to them, then each lent Mac's slots.
-    let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(lent.iter().enumerate().flat_map(|(h, lent)| (1..=lent.slots).map(move |slot| Place::Lent(h, slot)))).collect();
     // Each lent Mac's simulators take its learned factor times as long as this Mac's.
     let factors: Vec<f64> = lent.iter().map(|lent| history.factor(&lent.host.host)).collect();
-    // And they start later by its learned extra time: booting, installing,
-    // sending the results back and cleaning up, which this Mac's don't do.
-    let extras: Vec<f64> = lent.iter().map(|lent| history.extra(&lent.host.host)).collect();
+    // And they start later by its learned extra time, for as many of them
+    // as a share uses: booting, installing, sending the results back and
+    // cleaning up, which this Mac's don't do. The split uses as many as end
+    // the run soonest, maybe none.
+    let offers: Vec<LentOffer> = lent
+        .iter()
+        .zip(&factors)
+        .map(|(lent, &speed)| LentOffer { slots: lent.slots, speed, extra: (0..=lent.slots).map(|n| if n == 0 { 0.0 } else { history.extra(&lent.host.host, n) }).collect() })
+        .collect();
+    let counts = choose_lent(&timed, opts.devices.len(), &offers);
+    let extras: Vec<f64> = offers.iter().zip(&counts).map(|(offer, &count)| offer.extra[count as usize]).collect();
+    for (lent, _) in lent.iter().zip(&counts).filter(|(_, &count)| count == 0) {
+        note(opts, &format!("{label}: {} not used: the run ends sooner here", lent.host.host))?;
+    }
+    // This Mac's devices come first, so ties go to them, then the lent Macs' slots in use.
+    let places: Vec<Place> = std::iter::repeat_n(Place::Here, opts.devices.len()).chain(counts.iter().enumerate().flat_map(|(h, &count)| (1..=count).map(move |slot| Place::Lent(h, slot)))).collect();
     let speeds: Vec<f64> = places
         .iter()
         .map(|place| match place {
@@ -869,7 +957,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             let theirs: Vec<Option<&str>> = lent_reports.iter().map(|report| Some(report.as_str())).collect();
             let ours: Vec<Option<&str>> = here_reports.iter().map(Option::as_deref).collect();
             if let Some(extra) = run_extra(took.as_secs_f64(), &theirs, here_took.as_secs_f64(), &ours) {
-                history.record_extra(host, extra);
+                history.record_extra(host, share.manifest.slots.len() as u32, extra);
             }
         }
     }
@@ -1159,29 +1247,75 @@ mod tests {
     }
 
     #[test]
-    fn a_macs_extra_time_needs_three_shares_and_stays_between_0_and_180() {
+    fn each_count_learns_its_own_extra_time() {
         let mut history = History::default();
-        assert_eq!(history.extra("m"), 0.0);
-        history.record_extra("m", 70.0);
-        history.record_extra("m", 90.0);
-        assert_eq!(history.extra("m"), 0.0);
-        history.record_extra("m", 200.0);
-        assert_eq!(history.extra("m"), 90.0);
-        for seconds in [80.0, 60.0, 75.0] {
-            history.record_extra("m", seconds);
+        assert_eq!(history.extra("m", 2), 0.0);
+        for seconds in [54.0, 48.5, 50.0] {
+            history.record_extra("m", 2, seconds);
         }
-        // The last five are 90, 200, 80, 60 and 75.
-        assert_eq!(history.extra["m"], vec![90.0, 200.0, 80.0, 60.0, 75.0]);
-        assert_eq!(history.extra("m"), 80.0);
-        let mut slow = History::default();
+        assert_eq!(history.extra("m", 2), 50.0);
+        for seconds in [90.9, 93.5] {
+            history.record_extra("m", 3, seconds);
+        }
+        // Count 3 has only two, so it borrows the median of all five.
+        assert_eq!(history.extra("m", 3), 54.0);
+        history.record_extra("m", 3, 92.0);
+        assert_eq!(history.extra("m", 3), 92.0);
+        assert_eq!(history.extra("m", 2), 50.0);
+    }
+
+    #[test]
+    fn each_count_keeps_its_last_five_and_stays_between_0_and_180() {
+        let mut history = History::default();
+        for seconds in [400.0, 400.0, 400.0, 10.0, 20.0, 30.0] {
+            history.record_extra("m", 2, seconds);
+        }
+        history.record_extra("m", 3, 500.0);
+        let twos: Vec<f64> = history.extra_counted["m"].iter().filter(|e| e.slots == 2).map(|e| e.seconds).collect();
+        assert_eq!(twos, [400.0, 400.0, 10.0, 20.0, 30.0]);
+        assert_eq!(history.extra("m", 2), 30.0);
         let mut quick = History::default();
         for _ in 0..3 {
-            slow.record_extra("m", 400.0);
-            quick.record_extra("m", -20.0);
+            quick.record_extra("m", 1, -20.0);
         }
-        assert_eq!(slow.extra("m"), 180.0);
-        assert_eq!(quick.extra("m"), 0.0);
-        assert_eq!(quick.extra["m"], vec![-20.0, -20.0, -20.0]);
+        assert_eq!(quick.extra("m", 1), 0.0);
+        let mut slow = History::default();
+        for _ in 0..3 {
+            slow.record_extra("m", 1, 400.0);
+        }
+        assert_eq!(slow.extra("m", 1), 180.0);
+    }
+
+    #[test]
+    fn the_previous_engine_still_reads_a_file_this_one_wrote() {
+        // The History of the engine before counts, which an engine rolled back to would load.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Previous {
+            flows: BTreeMap<String, Vec<f64>>,
+            #[serde(default)]
+            outcomes: BTreeMap<String, Vec<Outcome>>,
+            #[serde(default)]
+            extra: BTreeMap<String, Vec<f64>>,
+        }
+        let mut history: History = serde_json::from_str(r#"{"flows":{"a":[10.0]},"extra":{"m":[54.0]}}"#).unwrap();
+        history.record_extra("m", 2, 50.0);
+        let text = serde_json::to_string(&history).unwrap();
+        let previous: Previous = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(previous.flows["a"], vec![10.0]);
+        assert_eq!(previous.extra["m"], vec![54.0]);
+    }
+
+    #[test]
+    fn an_older_history_counts_for_every_count() {
+        let history: History = serde_json::from_str(r#"{"flows":{},"extra":{"m":[54.0,48.5,90.9]}}"#).unwrap();
+        assert_eq!(history.extra("m", 2), 54.0);
+        assert_eq!(history.extra("m", 3), 54.0);
+        let mut history = history;
+        history.record_extra("m", 2, 50.0);
+        // The old ones stay as they were, and the new one is counted beside them.
+        assert_eq!(history.extra["m"], vec![54.0, 48.5, 90.9]);
+        assert_eq!(serde_json::to_string(&history.extra_counted["m"]).unwrap(), r#"[{"seconds":50.0,"slots":2}]"#);
     }
 
     #[test]
@@ -1207,7 +1341,7 @@ mod tests {
     fn an_older_history_still_loads() {
         let history: History = serde_json::from_str(r#"{"flows":{"a":[10.0]},"outcomes":{"a":[{"host":"m","passed":true}]}}"#).unwrap();
         assert_eq!(history.factor("m"), 1.0);
-        assert_eq!(history.extra("m"), 0.0);
+        assert_eq!(history.extra("m", 2), 0.0);
         assert_eq!(history.expected_here("a"), 10.0);
     }
 
@@ -1217,6 +1351,44 @@ mod tests {
         let names = |shards: Vec<Vec<String>>| shards.into_iter().map(|s| s.join(",")).collect::<Vec<_>>();
         assert_eq!(names(split_weighted(&flows, &[1.0, 1.5], &[])), vec!["a,c,e", "b,d"]);
         assert_eq!(names(split_weighted(&flows, &[1.0, 1.0], &[])), vec!["a,d,e", "b,c"]);
+    }
+
+    fn equal(count: usize, seconds: f64) -> Vec<(String, f64)> {
+        (0..count).map(|i| (format!("f{i:02}"), seconds)).collect()
+    }
+
+    fn offer(slots: u32, extra: &[f64]) -> LentOffer {
+        LentOffer { slots, speed: 1.0, extra: std::iter::once(0.0).chain(extra.iter().copied()).collect() }
+    }
+
+    #[test]
+    fn a_small_run_uses_no_lent_simulator() {
+        // Four 30 s flows: two here end at 60 s, and any lent simulator starting at 50 s gets nothing.
+        assert_eq!(choose_lent(&equal(4, 30.0), 2, &[offer(3, &[50.0, 50.0, 90.0])]), vec![0]);
+    }
+
+    #[test]
+    fn a_middle_run_uses_two() {
+        // Twelve 30 s flows: none ends at 180 s, one at 150 s, two at 120 s, three at 150 s.
+        assert_eq!(choose_lent(&equal(12, 30.0), 2, &[offer(3, &[50.0, 50.0, 90.0])]), vec![2]);
+    }
+
+    #[test]
+    fn a_big_run_uses_all_three() {
+        assert_eq!(choose_lent(&equal(50, 44.0), 2, &[offer(3, &[50.0, 50.0, 90.0])]), vec![3]);
+    }
+
+    #[test]
+    fn a_tie_uses_fewer_lent_simulators() {
+        // 20, 10 and 10 s on two simulators here end at 20 s, the same as with one lent simulator that starts at once.
+        let flows = vec![("a".to_string(), 20.0), ("b".to_string(), 10.0), ("c".to_string(), 10.0)];
+        assert_eq!(choose_lent(&flows, 2, &[offer(1, &[0.0])]), vec![0]);
+    }
+
+    #[test]
+    fn each_lent_mac_gets_its_own_count() {
+        // The first Mac is quick to start and the second slow, so only the first is worth it.
+        assert_eq!(choose_lent(&equal(12, 30.0), 2, &[offer(2, &[50.0, 50.0]), offer(2, &[400.0, 400.0])]), vec![2, 0]);
     }
 
     #[test]
