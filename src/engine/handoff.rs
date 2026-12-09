@@ -14,6 +14,9 @@ pub struct HandoffOptions {
     pub date: Option<String>,
     /// Where the files go. The configured folder when absent.
     pub out: Option<PathBuf>,
+    /// Repositories left out, as `owner/name`: their handoff goes to the
+    /// vault instead.
+    pub skip: Vec<String>,
 }
 
 /// One issue of a handoff.
@@ -127,6 +130,23 @@ fn expand(path: &str) -> PathBuf {
     }
 }
 
+/// What the summary module wrote for the row's current run, when it did.
+pub fn summary_of(home: &Path, row: &IssueRow) -> Option<Summary> {
+    let run_dir = home.join("runs").join(util::repo_dir_name(&row.repo)).join(format!("issue-{}", row.number)).join(&row.run_id);
+    std::fs::read_to_string(run_dir.join("summary.json")).ok().and_then(|text| serde_json::from_str(&text).ok())
+}
+
+/// One issue of a handoff: its row, the steps of its current run and its
+/// summary.
+pub fn entry(home: &Path, store: &Store, row: &IssueRow) -> Result<Entry> {
+    let steps = store
+        .steps(&row.repo, row.number, &row.run_id)?
+        .into_iter()
+        .map(|ran| (ran.step, ran.vendor, ran.verdict, ran.duration_ms as f64 / 1000.0, ran.round))
+        .collect();
+    Ok(Entry { row: row.clone(), steps, summary: summary_of(home, row) })
+}
+
 /// Writes one handoff per repository that had activity on the day. Returns
 /// the files written.
 pub fn export(opts: &HandoffOptions) -> Result<Vec<PathBuf>> {
@@ -139,7 +159,7 @@ pub fn export(opts: &HandoffOptions) -> Result<Vec<PathBuf>> {
     let config = super::config::Config::load(&home)?;
     let folder = opts.out.clone().or(config.handoffs.as_deref().map(expand)).unwrap_or_else(|| home.join("handoffs"));
 
-    let rows: Vec<IssueRow> = store.issues()?.into_iter().filter(|row| row.updated_at.starts_with(&date)).collect();
+    let rows: Vec<IssueRow> = store.issues()?.into_iter().filter(|row| row.updated_at.starts_with(&date) && !opts.skip.contains(&row.repo)).collect();
     let mut repos: Vec<String> = rows.iter().map(|r| r.repo.clone()).collect();
     repos.sort();
     repos.dedup();
@@ -147,14 +167,7 @@ pub fn export(opts: &HandoffOptions) -> Result<Vec<PathBuf>> {
     for repo in repos {
         let mut entries = Vec::new();
         for row in rows.iter().filter(|r| r.repo == repo) {
-            let steps = store
-                .steps(&row.repo, row.number, &row.run_id)?
-                .into_iter()
-                .map(|ran| (ran.step, ran.vendor, ran.verdict, ran.duration_ms as f64 / 1000.0, ran.round))
-                .collect();
-            let run_dir = home.join("runs").join(util::repo_dir_name(&row.repo)).join(format!("issue-{}", row.number)).join(&row.run_id);
-            let summary = std::fs::read_to_string(run_dir.join("summary.json")).ok().and_then(|text| serde_json::from_str(&text).ok());
-            entries.push(Entry { row: row.clone(), steps, summary });
+            entries.push(entry(&home, &store, row)?);
         }
         entries.sort_by_key(|e| e.row.number);
         let name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
@@ -234,6 +247,7 @@ mod tests {
         IssueRow {
             repo: "o/r".into(),
             number,
+            plan: "0.1".into(),
             key: format!("k{number}"),
             title: format!("Issue {number}"),
             run_id: "20261124T100000Z".into(),

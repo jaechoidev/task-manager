@@ -225,6 +225,23 @@ enum Top {
         #[command(subcommand)]
         command: RemoteCommand,
     },
+    /// Keep the Obsidian vault folder in step with the runs of the projects
+    /// that have export: obsidian
+    Vault {
+        #[command(subcommand)]
+        command: VaultCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultCommand {
+    /// Write what changed into the vault folder and remove the notes no
+    /// longer rendered. Only files factory wrote are replaced or removed
+    Sync {
+        /// Print what would be written and removed, and change no file
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -813,7 +830,7 @@ fn run() -> Result<bool> {
         }
 
         Top::Handoff { date, out } => {
-            let files = engine::handoff::export(&engine::handoff::HandoffOptions { date, out })?;
+            let files = engine::handoff::export(&engine::handoff::HandoffOptions { date, out, skip: Vec::new() })?;
             if files.is_empty() {
                 println!("no issue was worked on that day");
             }
@@ -847,6 +864,9 @@ fn run() -> Result<bool> {
                         println!("  a failed {from} goes back to {to}");
                     }
                     println!("  fix rounds {}, GitHub fix rounds {}, new attempts {}", workflow.fix_rounds, workflow.github_fix_rounds, workflow.judgments);
+                    if workflow.export == Some(engine::workflow::Export::Obsidian) {
+                        println!("  runs are exported to the Obsidian vault set in ~/.factory/config.yaml");
+                    }
                     Ok(true)
                 }
                 Err(problems) => {
@@ -978,9 +998,45 @@ fn run() -> Result<bool> {
             if refresh {
                 let changed = engine::reconcile()?;
                 println!("{changed} issue(s) corrected from GitHub");
+                if engine::config::Config::load(&engine::util::home()?)?.vault.is_some() {
+                    if let Some(reason) = engine::vault::sync_in_child() {
+                        eprintln!("warning: could not sync the vault: {reason}");
+                    }
+                }
             }
             engine::status()?;
             Ok(true)
+        }
+
+        Top::Vault { command: VaultCommand::Sync { dry_run } } => {
+            let synced = (|| -> anyhow::Result<()> {
+                let home = engine::util::home()?;
+                let config = engine::config::Config::load(&home)?;
+                if config.vault.is_none() {
+                    anyhow::bail!("no vault is set in ~/.factory/config.yaml");
+                }
+                let exporting = engine::vault::exporting(&home, &config);
+                for note in &exporting.notes {
+                    println!("{note}");
+                }
+                if exporting.repos.is_empty() {
+                    println!("vault: no registered project has export: obsidian");
+                }
+                if let Some(report) = engine::vault::sync(&home, &config, &exporting, dry_run)? {
+                    for line in &report.planned {
+                        println!("{line}");
+                    }
+                    println!("{}", report.line());
+                }
+                Ok(())
+            })();
+            match synced {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    Ok(false)
+                }
+            }
         }
 
         Top::Repo { command: RepoCommand::Preflight { repo, collaborators, secrets } } => {

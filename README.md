@@ -56,6 +56,7 @@ factory remote check [<host>]
 | `retry` | Starts a stuck issue over: closes the pull request and deletes the branch its last attempt left, then runs it from nothing | 1 when it ends blocked again |
 | `drop` | Takes a stuck issue off the queue: closes its pull request, deletes its branch and worktree, removes the `today` label. The issue stays open | |
 | `handoff` | Writes the day's handoff document for each repository, from the state database | |
+| `vault sync` | Keeps the Obsidian vault folder in step with the runs of the projects that have `export: obsidian`: see [The Obsidian vault](#the-obsidian-vault). `--dry-run` prints what it would write and remove, and changes nothing | 1 when the sync couldn't run |
 | `promote` | Opens or refreshes the pull request from the default branch into `main`. Never merges it | |
 | `upgrade check` | Checks that the data the last release saved still loads in `dev`'s build: see [The upgrade test](#the-upgrade-test). `--from` and `--to` pick the versions | 1 failed, 3 skipped, 75 couldn't run |
 | `workflow validate` | Checks a workflow file against the repository's modules. No network | 1 when it is not valid |
@@ -65,7 +66,7 @@ factory remote check [<host>]
 | `capacity` | Reads what this machine has, checks the tools a run needs, and proposes how much to run at once. Changes nothing unless told: `--write` saves the proposal as this machine's pools, `--prepare` creates the simulators for them | 1 when something needs attention |
 | `providers` | Lists this machine's agent subscriptions, what each one's check found, quota where it can be read, and who fills each role. `providers check <name>` tries one for real | 1 when the file has a problem, or a check failed |
 | `serve` | Serves the local API that the app and other clients use | |
-| `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand, and for an issue a person closed after it failed before its pull request, which is then dropped | |
+| `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand, and for an issue a person closed after it failed before its pull request, which is then dropped. With `vault:` set, it then syncs the vault | |
 | `remote` | Lends one Mac's simulators to the other's full runs: see [Lending a Mac's simulators](#lending-a-macs-simulators). `key`, `add` and `check <host>` run on the Mac that borrows, `check` with no host on the Mac that lends. `serve` is the lent Mac's forced command. `pause --here` and `resume --here` pause this Mac's own simulators for full runs | `add`: 1 when the host key isn't trusted. `check`: 1 when the probe or a check fails. `serve`: 2 when it refuses |
 
 Exit code 2 means the command itself could not run.
@@ -333,7 +334,46 @@ The facts stay the engine's. The verified commit, the gates, the verify result a
 
 `factory handoff` writes one file per repository and day: `<folder>/<repo>/<date>.md`. It leads with what needs a person, then what each summary flagged, then every issue with its steps and times. `factory queue` writes it when it finishes.
 
-It is generated from the state database and the run files, with no LLM call, and is written again on every export. The folder is `--out`, or `handoffs:` in `~/.factory/config.yaml`, or `~/.factory/handoffs`. Dates are in UTC.
+It is generated from the state database and the run files, with no LLM call, and is written again on every export. The folder is `--out`, or `handoffs:` in `~/.factory/config.yaml`, or `~/.factory/handoffs`. Dates are in UTC. With `vault:` set, the handoff of a project that exports goes to the vault instead: see below.
+
+### The Obsidian vault
+
+A project's runs can also be kept as notes in an Obsidian vault, in step with the state database. The switch goes on the summary block of the project's `factory.yaml`, and the folder is a setting of the machine:
+
+```yaml
+summary: { module: agent/summary, vendor: claude, export: obsidian }
+```
+
+```yaml
+# ~/.factory/config.yaml
+vault: ~/Documents/Atlas/Neo/Factory
+```
+
+`vault` is factory's own folder inside the vault, not the vault's root. Everything under it is factory's:
+
+```
+<vault>/
+  .factory-vault                  # marks the folder as factory's
+  INDEX.md                        # every exporting project, with its counts
+  <name>/
+    _overview.md                  # needs a person, waiting, running, recently closed
+    issues/<n>-<key>.md           # open issues
+    archive/issues/<n>-<key>.md   # merged and dropped issues
+    archive/_index.md
+    handoffs/<YYYY-MM-DD>.md
+```
+
+Each note starts with frontmatter Obsidian can query (`generated: factory`, then the issue's repo, number, key, plan, stage, status and pull request), and links to its overview, the issue, its pull request and the handoffs of the days it ran. Links are relative Markdown links, so they work wherever the folder sits in the vault. Nothing secret goes in: no prompt, agent reply or log beyond the failure's first line.
+
+The sync runs wherever the handoff is written (when `queue` and `schedule` end, and when a watching scheduler goes idle), after `factory status --refresh`, and by hand with `factory vault sync`. Every sync:
+
+- writes only the notes that changed, through a temporary file and a rename, so an unchanged note keeps its modification time and iCloud uploads nothing for it
+- moves a merged or dropped issue's note to `archive/`, and back when the issue is retried
+- removes only `.md` files whose frontmatter says `generated: factory`. A file of yours, a picture, or a note you wrote at a path factory uses is left alone and named in the sync's line. Past handoffs are never removed
+
+The notes are read-only: an edit is replaced at the next sync. A project that stops exporting, the last one included, loses its notes at the next sync, and its handoffs stay. With `vault` set, an exporting project's handoff goes to `<vault>/<name>/handoffs/`, and `handoffs:` holds the other projects'. When a sync fails, the day's handoff goes to `handoffs:` as well, so it isn't lost, and `factory handoff` by hand writes every project's there. Without `vault`, nothing is exported, the handoff stays where it was, and one line says so.
+
+A folder that has files but no `.factory-vault` is refused (hidden files such as Finder's `.DS_Store` don't count), and so is a symlink in it. A sync that can't write, or that hangs (on a Mac, `~/Documents` can wait on a privacy prompt), fails no issue: the engine runs it as a child process, gives up after 60 seconds (`FACTORY_VAULT_TIMEOUT_SECONDS`), and prints one `warning: could not sync the vault:` line. On the Studio, the service's `factory` program needs access to the Documents folder (System Settings, Privacy & Security) before `vault` is set there. An engine from before the export can't read a config that has `vault`, so update the engine first.
 
 ### The promote pull request
 
@@ -981,7 +1021,9 @@ cargo install --path .
 | `src/engine/lock.rs` | Locks that hold across processes |
 | `src/engine/capacity.rs` | What the machine has, and how much to run at once |
 | `src/engine/checkout.rs` | What `project add` checks in a checkout |
-| `src/engine/config.rs` | This machine's settings: pools, the handoff folder, the Macs that lend it simulators |
+| `src/engine/config.rs` | This machine's settings: pools, the handoff and vault folders, the Macs that lend it simulators |
+| `src/engine/vault.rs` | The Obsidian vault: which projects export, and the sync that writes and removes only factory's own notes |
+| `src/engine/vault/render.rs` | The vault's notes, rendered from the state database with no file system or clock |
 | `src/engine/remote.rs` | Lending a Mac's simulators: the probe and the lending check, both ends of the `ssh`, and the setup commands |
 | `src/engine/providers.rs` | This machine's subscriptions, and who may fill which role |
 | `src/engine/qualify.rs` | The check a provider must pass before the engine uses it |

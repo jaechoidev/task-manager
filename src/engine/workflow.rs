@@ -240,7 +240,44 @@ struct FactoryFile {
     judgment: Option<StepSpec>,
     /// Who writes the pull request's summary. Absent, the body holds only
     /// what the engine records.
-    summary: Option<StepSpec>,
+    summary: Option<SummarySpec>,
+}
+
+/// The `summary:` block: a step's fields, and the export switch, which only
+/// this block takes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SummarySpec {
+    module: String,
+    vendor: Option<String>,
+    model: Option<String>,
+    export: Option<Export>,
+}
+
+impl SummarySpec {
+    fn step(&self) -> StepSpec {
+        StepSpec { module: self.module.clone(), vendor: self.vendor.clone(), model: self.model.clone() }
+    }
+}
+
+/// Where a project's runs are also written, for people to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Export {
+    /// A folder of an Obsidian vault, kept in step by `vault::sync`.
+    Obsidian,
+}
+
+/// Only the `summary:` block's `export` of a `factory.yaml`, the rest left
+/// unread.
+#[derive(Deserialize)]
+struct ExportBlock {
+    summary: Option<ExportOnly>,
+}
+
+#[derive(Deserialize)]
+struct ExportOnly {
+    export: Option<Export>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,6 +375,8 @@ pub struct Workflow {
     pub judgments: u32,
     /// The module that writes the pull request's summary.
     pub summary: Option<Step>,
+    /// Where the project's runs are also written. Absent, nowhere.
+    pub export: Option<Export>,
     /// The devices an issue may run on, in the file's order. Never empty.
     pub devices: Vec<Device>,
 }
@@ -741,12 +780,22 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
         },
     };
     let judgment = side("judgment", &file.judgment, Kind::Judgment, None);
-    let summary = side("summary", &file.summary, Kind::Agent, Some(Role::Summary));
+    let summary = side("summary", &file.summary.as_ref().map(SummarySpec::step), Kind::Agent, Some(Role::Summary));
+    let export = file.summary.as_ref().and_then(|spec| spec.export);
 
     if !errors.is_empty() {
         bail!("factory.yaml is not valid:\n  - {}", errors.join("\n  - "));
     }
-    Ok(Workflow { steps, on_fail: file.on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, devices })
+    Ok(Workflow { steps, on_fail: file.on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, export, devices })
+}
+
+/// The export a `factory.yaml` text turns on, read without the modules its
+/// steps name. An unknown value is an error.
+pub fn export_of(text: &str) -> Result<Option<Export>> {
+    match crate::yaml::from_str::<ExportBlock>(text) {
+        Ok(block) => Ok(block.summary.and_then(|summary| summary.export)),
+        Err(e) => bail!("factory.yaml: {e}"),
+    }
 }
 
 /// The device profiles of a `factory.yaml` text, read without the modules
@@ -1121,6 +1170,20 @@ on_fail:
         // A judgment is never a step of the sequence.
         let as_step = GOOD.replace("- verify:  { module: check/verify }", "- verify:  { module: judgment/stuck, vendor: claude }");
         assert!(errors(&as_step).contains("judgment modules are not supported"), "{}", errors(&as_step));
+    }
+
+    #[test]
+    fn the_summary_block_turns_on_the_obsidian_export() {
+        let with = format!("{GOOD}summary: {{ module: agent/summary, vendor: claude, export: obsidian }}\n");
+        assert_eq!(parse(&with, &builtin).unwrap().export, Some(Export::Obsidian));
+        assert_eq!(parse(GOOD, &builtin).unwrap().export, None);
+        assert_eq!(export_of(&with).unwrap(), Some(Export::Obsidian));
+        assert_eq!(export_of(GOOD).unwrap(), None);
+        // One value, and only on the summary block.
+        assert!(errors(&with.replace("export: obsidian", "export: notion")).contains("obsidian"), "{}", errors(&with.replace("export: obsidian", "export: notion")));
+        assert!(export_of(&with.replace("export: obsidian", "export: notion")).is_err());
+        let on_a_step = GOOD.replace("module: check/verify }", "module: check/verify, export: obsidian }");
+        assert!(errors(&on_a_step).contains("unknown field `export`"), "{}", errors(&on_a_step));
     }
 
     #[test]

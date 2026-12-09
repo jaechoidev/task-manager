@@ -13,6 +13,11 @@ pub struct Config {
     /// Folder for handoff documents. `~` is the home directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoffs: Option<String>,
+    /// Factory's own folder inside an Obsidian vault, not the vault's root.
+    /// Projects with `export: obsidian` are kept in step there. `~` is the
+    /// home directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     /// How many of each resource may be in use at once, across every project
     /// on this machine. A resource a module names in `locks`, such as
     /// `simulator`, or a vendor, `codex` or `claude`.
@@ -104,6 +109,11 @@ impl Config {
         std::fs::write(Config::file(home), format!("{header}{text}")).with_context(|| format!("writing {}", Config::file(home).display()))
     }
 
+    /// The vault folder with `~` expanded, when one is set.
+    pub fn vault_dir(&self) -> Option<PathBuf> {
+        self.vault.as_deref().map(super::providers::expand)
+    }
+
     /// The size of the pool for a resource a module locks. One, unless this
     /// machine's config says more: one at a time is always safe.
     pub fn pool(&self, name: &str) -> u32 {
@@ -142,6 +152,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vault_is_read_expanded_and_not_written_when_absent() {
+        let home = std::env::temp_dir().join(format!("factory-config-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        Config::default().save(&home).unwrap();
+        assert!(!std::fs::read_to_string(home.join("config.yaml")).unwrap().contains("vault"));
+        let config = Config { vault: Some("~/Notes/Factory".into()), ..Config::default() };
+        config.save(&home).unwrap();
+        let loaded = Config::load(&home).unwrap();
+        assert_eq!(loaded.vault.as_deref(), Some("~/Notes/Factory"));
+        assert_eq!(loaded.vault_dir(), Some(std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Notes/Factory")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn pools_default_to_one_and_survive_a_round_trip() {
