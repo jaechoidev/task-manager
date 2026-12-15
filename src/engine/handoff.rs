@@ -181,13 +181,94 @@ pub fn export(opts: &HandoffOptions) -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
-/// The body of a promotion pull request, from the subjects of what merged.
-pub fn promote_body(from: &str, into: &str, subjects: &[String]) -> String {
+/// A plan whose issues merged since the last promotion: a row of the
+/// promote pull request's plan table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromotedPlan {
+    pub plan: String,
+    /// The plan file's `title`, when the file could be read.
+    pub title: Option<String>,
+    /// Its issues that merged, in the order they merged.
+    pub issues: Vec<u64>,
+    /// Where its card is, when it has one.
+    pub card: Option<Card>,
+}
+
+/// A plan's card: `plans/<plan-id>.md`, the plan's intent written for a
+/// person, next to its YAML.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    /// The branch the card was found on.
+    pub branch: String,
+    pub path: String,
+}
+
+/// The path of a plan's card, whether or not it exists.
+pub fn card_path(plan: &str) -> String {
+    format!("plans/{plan}.md")
+}
+
+/// The issue numbers a commit message closes, as GitHub reads them: a
+/// closing keyword such as `Closes`, `fixes` or `Resolved`, then `#12`.
+pub fn closed_issues(message: &str) -> Vec<u64> {
+    const KEYWORDS: [&str; 9] = ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"];
+    let words: Vec<&str> = message.split_whitespace().collect();
+    let mut numbers = Vec::new();
+    for pair in words.windows(2) {
+        let keyword = pair[0].trim_end_matches(':').to_ascii_lowercase();
+        if !KEYWORDS.contains(&keyword.as_str()) {
+            continue;
+        }
+        let digits: String = pair[1].strip_prefix('#').unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(number) = digits.parse::<u64>() {
+            if !numbers.contains(&number) {
+                numbers.push(number);
+            }
+        }
+    }
+    numbers
+}
+
+/// Groups issues by the plan each belongs to, keeping the order in which
+/// each plan first merged and each issue merged.
+pub fn group_by_plan(issues: &[(u64, String)]) -> Vec<(String, Vec<u64>)> {
+    let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
+    for (number, plan) in issues {
+        match groups.iter_mut().find(|(name, _)| name == plan) {
+            Some((_, numbers)) if !numbers.contains(number) => numbers.push(*number),
+            Some(_) => {}
+            None => groups.push((plan.clone(), vec![*number])),
+        }
+    }
+    groups
+}
+
+/// The body of a promotion pull request, from the subjects of what merged
+/// and the plans those changes belong to.
+pub fn promote_body(repo: &str, from: &str, into: &str, subjects: &[String], plans: &[PromotedPlan]) -> String {
     let mut out = format!(
-        "Promotes `{from}` to `{into}`: {} change{} since the last promotion.\n\n## Changes\n\n",
+        "Promotes `{from}` to `{into}`: {} change{} since the last promotion.\n\n",
         subjects.len(),
         if subjects.len() == 1 { "" } else { "s" }
     );
+    if !plans.is_empty() {
+        out.push_str("## Plans\n\nThe plans whose issues merged since the last promotion, each with its card, `plans/<plan-id>.md`, which says what the plan is for.\n\n");
+        out.push_str("| Plan | Issues merged | Card |\n| --- | --- | --- |\n");
+        for plan in plans {
+            let name = match &plan.title {
+                Some(title) => format!("`{}` {}", plan.plan, title.trim().replace('|', "\\|")),
+                None => format!("`{}`", plan.plan),
+            };
+            let issues = plan.issues.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
+            let card = match &plan.card {
+                Some(card) => format!("[{}](https://github.com/{repo}/blob/{}/{})", card.path, card.branch, card.path),
+                None => "no card".to_string(),
+            };
+            out.push_str(&format!("| {name} | {issues} | {card} |\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("## Changes\n\n");
     for subject in subjects {
         out.push_str(&format!("- {}\n", subject.trim()));
     }
@@ -198,8 +279,9 @@ pub fn promote_body(from: &str, into: &str, subjects: &[String]) -> String {
 }
 
 /// Opens the pull request that promotes the integration branch into `main`,
-/// or refreshes it when it is already open. Never merges it.
-pub fn promote(repo_dir: &Path) -> Result<bool> {
+/// or refreshes it when it is already open. Never merges it. A dry run
+/// prints the title and body instead.
+pub fn promote(repo_dir: &Path, dry_run: bool) -> Result<bool> {
     let repo_dir = repo_dir.canonicalize().with_context(|| format!("{} does not exist", repo_dir.display()))?;
     let repo = repo_name(&repo_dir)?;
     let home = util::home()?;
@@ -224,8 +306,14 @@ pub fn promote(repo_dir: &Path) -> Result<bool> {
         println!("nothing to promote: `{into}` already has everything on `{from}`");
         return Ok(true);
     }
+    let messages = git::git(&repo_dir, &["log", "--first-parent", "--reverse", "--format=%B%x1e", &format!("origin/{into}..origin/{from}")])?;
+    let plans = promoted_plans(&repo, &repo_dir, &from, into, &messages);
     let title = format!("promote: {from} to {into} ({} change{})", subjects.len(), if subjects.len() == 1 { "" } else { "s" });
-    let body = promote_body(&from, into, &subjects);
+    let body = promote_body(&repo, &from, into, &subjects, &plans);
+    if dry_run {
+        println!("{title}\n\n{body}");
+        return Ok(true);
+    }
     match github::find_pr(&repo, &from)? {
         Some((number, url)) => {
             github::update_pr(&repo, number, &title, &body)?;
@@ -237,6 +325,38 @@ pub fn promote(repo_dir: &Path) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The plans whose issues the promoted commits close, read from each
+/// issue's contract line, with each plan's title and card. A lookup that
+/// fails leaves that issue out with a warning, never the promotion.
+fn promoted_plans(repo: &str, repo_dir: &Path, from: &str, into: &str, messages: &str) -> Vec<PromotedPlan> {
+    let mut issues = Vec::new();
+    for number in messages.split('\x1e').flat_map(closed_issues) {
+        match crate::gh::api("GET", &format!("repos/{repo}/issues/{number}"), None) {
+            Ok(value) => {
+                let body = value.get("body").and_then(serde_json::Value::as_str).unwrap_or("");
+                // An issue a person filed has no contract line, so no plan.
+                if let Some(marker) = crate::plan::create::parse_marker(body) {
+                    issues.push((number, marker.plan));
+                }
+            }
+            Err(e) => eprintln!("warning: could not read issue #{number} of {repo}, so it is left out of the plan table: {e}"),
+        }
+    }
+    // Plans merge into `main`, so their files are looked for there first.
+    let show = |path: &str| [into, from].iter().find_map(|branch| git::git(repo_dir, &["show", &format!("origin/{branch}:{path}")]).ok().map(|text| (branch.to_string(), text)));
+    group_by_plan(&issues)
+        .into_iter()
+        .map(|(plan, issues)| {
+            let title = show(&format!("plans/{plan}.yaml"))
+                .and_then(|(_, text)| crate::plan::model::parse_str(&text).ok())
+                .and_then(|file| file.title);
+            let path = card_path(&plan);
+            let card = show(&path).map(|(branch, _)| Card { branch, path });
+            PromotedPlan { plan, title, issues, card }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -304,10 +424,49 @@ mod tests {
 
     #[test]
     fn a_promotion_lists_what_merged() {
-        let body = promote_body("dev", "main", &["feat: a (#11)".into(), "fix: b (#14)".into()]);
+        let body = promote_body("o/r", "dev", "main", &["feat: a (#11)".into(), "fix: b (#14)".into()], &[]);
         assert!(body.starts_with("Promotes `dev` to `main`: 2 changes since the last promotion."), "{body}");
         assert!(body.contains("- feat: a (#11)\n- fix: b (#14)\n"), "{body}");
         assert!(body.contains("never merged by `factory`"), "{body}");
-        assert!(promote_body("dev", "main", &["one".into()]).contains(": 1 change since"));
+        assert!(!body.contains("## Plans"), "no plan merged, so no table: {body}");
+        assert!(promote_body("o/r", "dev", "main", &["one".into()], &[]).contains(": 1 change since"));
+    }
+
+    #[test]
+    fn a_promotion_shows_each_plan_with_its_card() {
+        let plans = vec![
+            PromotedPlan {
+                plan: "0.2.0-drinks".into(),
+                title: Some("Custom drinks | v2".into()),
+                issues: vec![76, 77],
+                card: Some(Card { branch: "main".into(), path: "plans/0.2.0-drinks.md".into() }),
+            },
+            PromotedPlan { plan: "fixes".into(), title: None, issues: vec![80], card: None },
+        ];
+        let body = promote_body("o/r", "dev", "main", &["feat: a (#84)".into()], &plans);
+        assert!(body.contains("## Plans\n"), "{body}");
+        assert!(body.contains("| Plan | Issues merged | Card |\n| --- | --- | --- |\n"), "{body}");
+        assert!(
+            body.contains("| `0.2.0-drinks` Custom drinks \\| v2 | #76, #77 | [plans/0.2.0-drinks.md](https://github.com/o/r/blob/main/plans/0.2.0-drinks.md) |\n"),
+            "{body}"
+        );
+        assert!(body.contains("| `fixes` | #80 | no card |\n"), "{body}");
+        assert!(body.find("## Plans").unwrap() < body.find("## Changes").unwrap(), "{body}");
+    }
+
+    #[test]
+    fn closing_keywords_name_the_issues_a_commit_closes() {
+        assert_eq!(closed_issues("feat: a (#91)\n\nCloses #82"), vec![82]);
+        assert_eq!(closed_issues("fixes #3, resolved: #4 and closes #3"), vec![3, 4]);
+        assert_eq!(closed_issues("Fixed #12."), vec![12]);
+        // A pull request number in the subject, or a keyword with no number, closes nothing.
+        assert!(closed_issues("feat: a (#91)\n\nSee #82. Close the door").is_empty());
+    }
+
+    #[test]
+    fn issues_group_by_plan_in_merge_order() {
+        let issues = vec![(76, "a".to_string()), (90, "b".to_string()), (77, "a".to_string()), (76, "a".to_string())];
+        assert_eq!(group_by_plan(&issues), vec![("a".to_string(), vec![76, 77]), ("b".to_string(), vec![90])]);
+        assert_eq!(card_path("0.2.0-drinks"), "plans/0.2.0-drinks.md");
     }
 }

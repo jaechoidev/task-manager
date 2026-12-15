@@ -162,6 +162,9 @@ enum Top {
         /// A checkout of the project repository
         #[arg(long, default_value = ".")]
         repo_dir: PathBuf,
+        /// Print the pull request's title and body, and open or change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Check that the data the last release saved still loads in dev's
     /// build. Exits 0 passed, 1 failed, 3 skipped, 75 couldn't run
@@ -840,7 +843,7 @@ fn run() -> Result<bool> {
             Ok(true)
         }
 
-        Top::Promote { repo_dir } => engine::handoff::promote(&repo_dir),
+        Top::Promote { repo_dir, dry_run } => engine::handoff::promote(&repo_dir, dry_run),
 
         Top::Upgrade { command: UpgradeCommand::Check { repo_dir, from, to } } => {
             let verdict = engine::upgrade::check(&repo_dir, from.as_deref(), to.as_deref())?;

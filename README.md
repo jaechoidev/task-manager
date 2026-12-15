@@ -57,7 +57,7 @@ factory remote check [<host>]
 | `drop` | Takes a stuck issue off the queue: closes its pull request, deletes its branch and worktree, removes the `today` label. The issue stays open | |
 | `handoff` | Writes the day's handoff document for each repository, from the state database | |
 | `vault sync` | Keeps the Obsidian vault folder in step with the runs of the projects that have `export: obsidian`: see [The Obsidian vault](#the-obsidian-vault). `--dry-run` prints what it would write and remove, and changes nothing | 1 when the sync couldn't run |
-| `promote` | Opens or refreshes the pull request from the default branch into `main`. Never merges it | |
+| `promote` | Opens or refreshes the pull request from the default branch into `main`: see [The promote pull request](#the-promote-pull-request). Never merges it. `--dry-run` prints its title and body, and opens or changes nothing | |
 | `upgrade check` | Checks that the data the last release saved still loads in `dev`'s build: see [The upgrade test](#the-upgrade-test). `--from` and `--to` pick the versions | 1 failed, 3 skipped, 75 couldn't run |
 | `workflow validate` | Checks a workflow file against the repository's modules. No network | 1 when it is not valid |
 | `workflow propose` | Checks a workflow file, then opens a pull request that replaces `factory.yaml` with it | 1 when it is not valid |
@@ -378,6 +378,8 @@ A folder that has files but no `.factory-vault` is refused (hidden files such as
 ### The promote pull request
 
 `factory promote` opens a pull request from the default branch into `main`, listing what merged since the last promotion. Run again, it refreshes the same pull request. A person approves and merges it. The engine never does.
+
+Above that list, a table names each plan whose issues merged since the last promotion: the plan and its title, its issues that merged, and a link to its card. A card is `plans/<plan-id>.md`, next to the plan's YAML: the plan's intent, written for a person, such as the examples and decisions it came from. A plan without one says "no card". The plans come from the commits themselves: each `Closes #N` in a merged commit's message names an issue, and that issue's contract line names its plan. An issue a person filed has no plan, so it shows only in the list. The table is a first step toward checking each release against what its plans set out to do.
 
 ### The upgrade test
 
