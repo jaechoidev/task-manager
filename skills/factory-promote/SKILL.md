@@ -7,7 +7,7 @@ description: Promote what factory merged into dev to main, through the promote p
 
 Issues merge into `dev`, the default branch. `main` gets work only through the promote pull request, and merging that is the person's decision. Think of `main` as what would be released.
 
-A promotion can finish a release: the version set on `dev` before it, and the tag and GitHub release after it. Each of those steps waits for the person's word, like the merge. When the person only wants `dev` on `main`, skip steps 2, 7 and 8.
+A promotion can finish a release: the version set on `dev` before it, and the tag, GitHub release and roadmap after it. Each of those steps waits for the person's word, like the merge. When the person only wants `dev` on `main`, skip steps 2, 7, 8 and 9.
 
 1. Find the `factory` program: `command -v factory`, or `~/code/task-manager/target/release/factory`.
 2. **The version.** Ask the person which version this promotion releases. Suggest the open milestone with the lowest version (`gh api repos/{owner}/{repo}/milestones --jq '.[].title'`), and the plans named after it on `main` (`git ls-tree --name-only origin/main plans/`, version first, as in `0.2.0-albums.yaml`). The tag must not exist yet: `git ls-remote --tags origin v<version>` answers nothing.
@@ -100,3 +100,4 @@ A promotion can finish a release: the version set on `dev` before it, and the ta
    ```
 
    Tell the person the release link.
+9. **The roadmap.** When `main` has `plans/ROADMAP.md`, **ask**, then mark `<version>` shipped as the `factory-roadmap` skill's "Mark a version shipped" says.

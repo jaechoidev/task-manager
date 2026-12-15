@@ -26,6 +26,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
     (".claude/skills/factory-interview/SKILL.md", include_str!("../skills/factory-interview/SKILL.md")),
     (".claude/skills/factory-plan/SKILL.md", include_str!("../skills/factory-plan/SKILL.md")),
     (".claude/skills/factory-promote/SKILL.md", include_str!("../skills/factory-promote/SKILL.md")),
+    (".claude/skills/factory-roadmap/SKILL.md", include_str!("../skills/factory-roadmap/SKILL.md")),
     (".claude/skills/factory-status/SKILL.md", include_str!("../skills/factory-status/SKILL.md")),
 ];
 
@@ -221,6 +222,25 @@ mod tests {
         assert!(text("factory-interview").contains("plans/ROADMAP.md"), "the interview must keep the roadmap");
         assert!(text("factory-interview").contains("`factory-plan`"), "the interview must hand over to factory-plan");
         assert!(text("factory-plan").contains("`factory-interview`"), "factory-plan must send an unsigned card back");
+    }
+
+    #[test]
+    fn the_roadmap_has_one_skill_and_the_others_use_it() {
+        let text = |name: &str| {
+            BUNDLED
+                .iter()
+                .find(|(path, _)| *path == format!(".claude/skills/{name}/SKILL.md"))
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{name} is not bundled"))
+        };
+        let roadmap = text("factory-roadmap");
+        assert!(roadmap.starts_with("---\nname: factory-roadmap\n"), "factory-roadmap must start with its name");
+        for word in ["plans/ROADMAP.md", "`idea`", "`carded`", "`shipped`", "## Inbox"] {
+            assert!(roadmap.contains(word), "factory-roadmap must keep {word}");
+        }
+        // The interview sorts the Inbox and sets `carded`, and a tagged release sets `shipped`, through it.
+        assert!(text("factory-interview").contains("`factory-roadmap`"), "the interview must use factory-roadmap");
+        assert!(text("factory-promote").contains("`factory-roadmap`"), "a tagged release must mark the roadmap through factory-roadmap");
     }
 
     #[test]
