@@ -1,7 +1,7 @@
 //! The skills a project run by factory carries in `.claude/skills/`, for the
 //! sessions people work in there: interviewing the person for an intent
 //! card, writing plans, collecting the issues people filed into plans,
-//! reading what runs, and promoting. They are
+//! reading what runs, promoting, and releasing. They are
 //! kept in this repository's `skills/` and built into the program, so a
 //! project's copy matches the engine that runs it.
 //!
@@ -26,6 +26,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
     (".claude/skills/factory-interview/SKILL.md", include_str!("../skills/factory-interview/SKILL.md")),
     (".claude/skills/factory-plan/SKILL.md", include_str!("../skills/factory-plan/SKILL.md")),
     (".claude/skills/factory-promote/SKILL.md", include_str!("../skills/factory-promote/SKILL.md")),
+    (".claude/skills/factory-release/SKILL.md", include_str!("../skills/factory-release/SKILL.md")),
     (".claude/skills/factory-roadmap/SKILL.md", include_str!("../skills/factory-roadmap/SKILL.md")),
     (".claude/skills/factory-status/SKILL.md", include_str!("../skills/factory-status/SKILL.md")),
 ];
@@ -240,7 +241,30 @@ mod tests {
         }
         // The interview sorts the Inbox and sets `carded`, and a tagged release sets `shipped`, through it.
         assert!(text("factory-interview").contains("`factory-roadmap`"), "the interview must use factory-roadmap");
-        assert!(text("factory-promote").contains("`factory-roadmap`"), "a tagged release must mark the roadmap through factory-roadmap");
+        assert!(text("factory-release").contains("`factory-roadmap`"), "a tagged release must mark the roadmap through factory-roadmap");
+    }
+
+    #[test]
+    fn the_release_takes_over_from_the_promotion() {
+        let text = |name: &str| {
+            BUNDLED
+                .iter()
+                .find(|(path, _)| *path == format!(".claude/skills/{name}/SKILL.md"))
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{name} is not bundled"))
+        };
+        let release = text("factory-release");
+        assert!(release.starts_with("---\nname: factory-release\n"), "factory-release must start with its name");
+        // The build number is UTC time, given to xcodebuild and never committed.
+        for word in ["date -u +%Y%m%d%H%M", "CURRENT_PROJECT_VERSION=<build>", "~/.factory/app-store-connect.yaml", "-authenticationKeyPath", "git tag -a v<version>", "gh release create"] {
+            assert!(release.contains(word), "factory-release must keep {word}");
+        }
+        // Only one skill tags and publishes, and the promotion points to it.
+        let promote = text("factory-promote");
+        assert!(promote.contains("`factory-release`"), "factory-promote must hand over to factory-release");
+        for word in ["git tag", "gh release create"] {
+            assert!(!promote.contains(word), "factory-promote must leave {word} to factory-release");
+        }
     }
 
     #[test]

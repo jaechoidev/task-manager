@@ -1,13 +1,13 @@
 ---
 name: factory-promote
-description: Promote what factory merged into dev to main, through the promote pull request, and finish the release with its version, tag and GitHub release. Use when the person says "promote", "ship dev to main", "release what's on dev", "release 0.2.0", "tag the release", or asks what would go to main, in a repository run by factory.
+description: Promote what factory merged into dev to main, through the promote pull request, with the version it releases set first. Use when the person says "promote", "ship dev to main", "release what's on dev", or asks what would go to main, in a repository run by factory.
 ---
 
 # Promote dev to main
 
 Issues merge into `dev`, the default branch. `main` gets work only through the promote pull request, and merging that is the person's decision. Think of `main` as what would be released.
 
-A promotion can finish a release: the version set on `dev` before it, and the tag, GitHub release and roadmap after it. Each of those steps waits for the person's word, like the merge. When the person only wants `dev` on `main`, skip steps 2, 7, 8 and 9.
+A promotion can lead to a release. The version is set on `dev` before it, and the `factory-release` skill takes it from the merge: the TestFlight build, the tag, the GitHub release and the roadmap. Each of those steps waits for the person's word, like the merge. When the person only wants `dev` on `main`, skip step 2.
 
 1. Find the `factory` program: `command -v factory`, or `~/code/task-manager/target/release/factory`.
 2. **The version.** Ask the person which version this promotion releases. Suggest the open milestone with the lowest version (`gh api repos/{owner}/{repo}/milestones --jq '.[].title'`), and the plans named after it on `main` (`git ls-tree --name-only origin/main plans/`, version first, as in `0.2.0-albums.yaml`). The tag must not exist yet: `git ls-remote --tags origin v<version>` answers nothing.
@@ -82,22 +82,4 @@ A promotion can finish a release: the version set on `dev` before it, and the ta
 
    Then check that `main` holds everything on `dev`: `gh api repos/<owner>/<name>/compare/main...dev --jq .ahead_by` answers 0.
 6. A plan's parent issue is not closed by factory. When the person asks, close each one whose sub-issues are all closed: `gh api repos/<owner>/<name>/issues/<parent>/sub_issues --jq 'map(.state)'` shows them, then `gh issue close <parent> --reason completed`.
-7. **The tag.** When the project has a check of the release on a device (`docs/<version>-check.md`), ask the person whether it passed. Fixes it found ship in this release, as `<version>-fixes`, before the tag. Then **ask** before tagging the promote pull request's merge commit:
-
-   ```bash
-   git fetch origin
-   sha=$(gh api repos/{owner}/{repo}/pulls/<number> --jq .merge_commit_sha)
-   git show "$sha:<App>.xcodeproj/project.pbxproj" | grep MARKETING_VERSION
-   git tag -a v<version> "$sha" -m "v<version>"
-   git push origin v<version>
-   ```
-
-   Every `MARKETING_VERSION` line must say `<version>` before the tag. A tag is never moved or deleted: a fix after it is the next patch version.
-8. **The GitHub release.** Draft the notes from the promote pull request's list of changes, and the release's document (`docs/<version>.md`) when the project has one. Show the person the notes, and **ask** before publishing:
-
-   ```bash
-   gh release create v<version> --verify-tag --title "v<version>" --notes-file <notes file>
-   ```
-
-   Tell the person the release link.
-9. **The roadmap.** When `main` has `plans/ROADMAP.md`, **ask**, then mark `<version>` shipped as the `factory-roadmap` skill's "Mark a version shipped" says.
+7. **The release.** When this promotion releases a version, the `factory-release` skill takes it from here, on the Mac that uploads to TestFlight. Tell the person so, with the merge commit.
