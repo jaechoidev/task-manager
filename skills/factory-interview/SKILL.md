@@ -13,12 +13,15 @@ The person talks, you write. They may be on a voice call and not looking at a sc
 
 Before any question, read what exists and tell the person:
 
+- The roadmap, `plans/ROADMAP.md` on `main`, when there is one. See [The roadmap](#the-roadmap).
 - The plans and cards on `main`: `git fetch origin && git ls-tree --name-only origin/main plans/`, then `git show origin/main:plans/<file>`.
 - Open and closed issues and the milestones: `gh issue list --state all --limit 200`, `gh api repos/{owner}/{repo}/milestones`.
 - The code on `origin/dev`, `AGENTS.md`, and the flows in `.maestro/`.
 - The tags: `git ls-remote --tags origin`.
 
-Report three lists: what is done, what is planned, and what is missing or was put off on purpose. The person picks a feature from it or names a new one.
+Report three lists: what is done, what is planned, and what is missing or was put off on purpose. Then read out the roadmap's Inbox and sort it with the person, as [The roadmap](#the-roadmap) says. The person picks a feature from all of it or names a new one.
+
+If there is no roadmap, make one from what you just read and show it to the person before saving it. Shipped comes from the tags and the merged plans, carded from the cards, and ideas from what earlier cards put under "Not doing" and from open issues. It is observed, so the person corrects it first.
 
 **What you read from the code is observed, not decided.** Say "observed: the app does X today", never "the rule is X". A behaviour found in code may be a bug. It becomes a rule only when the person signs it as a decision.
 
@@ -28,7 +31,7 @@ Say which of these the work is, and why. The person confirms or changes it, sinc
 
 | Size | What it gets |
 | --- | --- |
-| A `size:S` change with no new decision | No card. It goes straight to an issue, or to `factory-collect` |
+| A `size:S` change with no new decision | No card. It becomes an issue in the version's milestone, which the `factory-collect` skill plans |
 | A feature | One card |
 | A release with several features | One card per feature, interviewed one at a time. Never two features in one card |
 
@@ -60,7 +63,8 @@ Go through the sections in this order:
 1. **Examples.** At least three "when this, the person does that, the screen shows this" cases, and at least one counterexample: something that must not happen.
 2. **Boundaries.** What this change will not do, and the anti-goals: outcomes that are never acceptable even when a goal is met. Bring the anti-goals of earlier cards that still apply.
 3. **Decisions.** Every fork the examples exposed. Edge cases are where they hide: the limit, the empty state, deleting something that is in use, each device, what happens to old data.
-4. **Open questions.** Anything still unknown. One that blocks the plan becomes a spike issue in the plan.
+4. **Design.** Ask for the Figma frame of each screen or state the examples touch, and write its link down. With a Figma tool connected, read the frame and name its elements from it. Then list the accessibility ID of every element an example taps or reads, in the format `AGENTS.md` gives, reusing the ID of an element that exists already. When there is no design, say so in the card and name the IDs from the examples. A screen nobody has designed is an open question, not something to invent.
+5. **Open questions.** Anything still unknown. One that blocks the plan becomes a spike issue in the plan.
 
 When a topic turns out to be its own feature, say so and move it to its own card. Leave a line under "Not doing" that names it.
 
@@ -102,6 +106,10 @@ Intent: <one sentence: who gets what, and why now>
 - D1: <choice> — approved by <person> on <date>
 - D2: <choice> — proposed, not signed
 
+## Design
+- F1: <screen or state> <Figma frame link, or "no design: built from E1 and E2">
+- A1: `<feature>.<screen>.<element>`, <what it is, and the frame it is in>
+
 ## Observed
 - O1: <what the app does today, and the file it was read from>
 
@@ -114,19 +122,46 @@ Intent: <one sentence: who gets what, and why now>
 
 Rules for the items:
 
-- **Every item is one line that starts `- <ID>:`.** factory reads the IDs from those lines, so the card stays plain markdown. The letters say what an item is: E an example, X a counterexample, G a goal, N not doing, AG an anti-goal, D a decision, O observed, Q an open question.
+- **Every item is one line that starts `- <ID>:`.** factory reads the IDs from those lines, so the card stays plain markdown. The letters say what an item is: E an example, X a counterexample, G a goal, N not doing, AG an anti-goal, D a decision, F a design frame, A an accessibility ID, O observed, Q an open question.
 - **An ID never changes and is never reused.** No renumbering, even when an item is dropped or the order looks odd.
 - **A dropped item is struck through with its date, never deleted:** `- ~~D4: A new drink goes first~~ (dropped 2026-12-20: replaced by D9)`. Plans and comments that name D4 still find it.
 - **Only what the person said is theirs.** A decision they made reads `approved by <person> on <date>`. A choice you filled in is a decision too, with its own D number from the start, and reads `proposed, not signed`.
 - **Observed items stay observed** until the person makes one a decision. Then add the decision and point at it: `- O1: ... (signed as D7)`.
+- **Accessibility IDs are part of what is signed.** Flows find elements by them, so the plan's criteria and its `accessibility_ids` use exactly the A items.
 
 ## 6. Sign
 
 Read the person every line that says `proposed, not signed`, in one message, and ask whether they hold. For each one they accept, change it to `approved by <person> on <date>`. Strike through each one they reject, and add the decision they give in its place under a new number.
 
-The card is signed when no line says `proposed, not signed` and every open question is either answered or marked as a spike. Change the status line to `Status: signed by <person> on <date>`, save the draft once more as in step 4, and tell the person what is in it: how many examples, the anti-goals, and the decisions.
+The card is signed when no line says `proposed, not signed` and every open question is either answered or marked as a spike. Change the status line to `Status: signed by <person> on <date>`, and set the feature's row in `plans/ROADMAP.md` to `carded` with the card's path, adding the row if it has none. Save both files once more as in step 4, adding `plans/ROADMAP.md` to the `git add` and the `git commit`. Tell the person what is in the card: how many examples, the anti-goals, and the decisions.
 
 Then hand over to the `factory-plan` skill, which writes the plan from the card and opens one pull request into `main` with both files. Ask before starting it.
+
+## The roadmap
+
+`plans/ROADMAP.md` is the one list of what the project is for: what came in, what is an idea, what has a card, what shipped. It lives in `plans/` because that folder is what reaches `main`. Like a card, it changes only through a pull request into `main` that the person merges. During an interview its changes ride on the `card/<plan-id>` branch and merge with the plan.
+
+```markdown
+# Roadmap
+
+## Inbox
+- 2026-12-15: <a bug or a piece of feedback, in the words it came in> (from <who or where>)
+
+## Features
+| Feature | Version | Status | Card |
+| --- | --- | --- | --- |
+| Custom drinks | 0.2.0 | carded | plans/0.2.0-custom-drinks.md |
+| Editing past days | | idea | |
+```
+
+- **Status** is `idea`, `carded` or `shipped`. This skill sets `carded`. `shipped` is set when the release is tagged.
+- **The Inbox is where bugs and feedback land,** one dated line each, in the words they came in. Anyone may add a line. Don't judge or rewrite it there.
+- **Sort the Inbox with the person at the start of every interview.** For each line, propose where it goes and let them confirm:
+  - A small fix with no new decision skips the card. File it as an issue in the version's milestone (`gh issue create --milestone <version>`), for the `factory-collect` skill, and remove the line once the issue exists.
+  - Something that needs decisions becomes a row under Features with the status `idea`.
+  - Something the person turns down is removed, and that is their call to make, not yours.
+- A line leaves the Inbox only when it has gone to one of those three places.
+- Keep the sorted roadmap in the working tree until the `card/<plan-id>` branch exists, and save it there with the card's first section. When the session ends with no card, because everything was small, open a pull request into `main` that changes only `plans/ROADMAP.md`, titled `roadmap: sort the inbox`. Ask first.
 
 ## Changing a signed card
 

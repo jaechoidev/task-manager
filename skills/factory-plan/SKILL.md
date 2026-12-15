@@ -28,7 +28,7 @@ The thinking about what to build happens before this skill. For a feature, that 
 - **One issue is one change that can be tested and merged on its own.** Steps that can't land alone are acceptance criteria inside one issue. Prefer `size:S`. Those take about five minutes each.
 - **Acceptance criteria are what a flow can check on screen.** A different agent turns each one into a Maestro flow before development, and the flow must fail on the app as it is. Write visible facts: exact text, counts, what a tap changes. Not taste ("looks clean"), not layout ("under the title"), which a flow can't check. A criterion with no UI, like storage, is checked by unit tests and says so.
 - **Each criterion has one of the four shapes in [Acceptance criteria](#acceptance-criteria)** and names an accessibility ID or the exact text on screen.
-- **`accessibility_ids` lists every ID the flows will use.** Development implements exactly those. Format from `AGENTS.md`: `<feature>.<screen>.<element>`, lowercase, words joined by `-`. Reuse an existing ID when the element exists already.
+- **`accessibility_ids` lists every ID the flows will use.** Development implements exactly those. Format from `AGENTS.md`: `<feature>.<screen>.<element>`, lowercase, words joined by `-`. Reuse an existing ID when the element exists already. When the card has a Design section, use its A items as they are. An ID the plan needs and the card lacks goes into the card first, as a new A item the person signs.
 - **`flows`:** `{file: name.yaml, new: true}` for a flow this issue adds. Name it after the plan ID and the issue key, joined by `_`, with every `-` turned into `_`: key `grid` in plan `0.2.0-albums` gives `0.2.0_albums_grid.yaml`.
 - **Scope is every path development may change.** A change outside it fails the issue. When a change touches a model and a screen, list both folders. Never `.claude/`, `.github/`, `factory.yaml` or `.maestro/`: the validator refuses the first three, and flows are written by the acceptance step.
 - **When the repo has `Tests/`, each source folder brings its test folder.** For every `Sources/<area>/` in an issue's scope, also list `Tests/<area>/`, even if that folder doesn't exist yet. `Sources/Model/` goes with `Tests/Model/`. Without it, development can't add or update a test, so an issue that changes tested behaviour on purpose fails. Test folders mirror source folders, so this adds no new overlap and no new `depends_on`.
@@ -71,13 +71,14 @@ ids()  { grep -oE "^- ($1)[0-9]+[: ]" "$CARD" | grep -oE '[A-Z]+[0-9]+' | sort -
 refs() { grep -E '^ *- key:.*# refs:' "$PLAN" | sed 's/.*# refs://' | tr ' ' '\n' | grep -E '^[A-Z]+[0-9]+$' | sort -u; }
 comm -23 <(ids 'G|E|X') <(refs)                              # goals and examples no issue serves
 comm -23 <(ids 'D') <(refs)                                  # decisions no issue names
-comm -13 <(ids 'E|X|G|N|AG|D|Q|O') <(refs)                   # refs the card doesn't have
+comm -13 <(ids 'E|X|G|N|AG|D|F|A|Q|O') <(refs)               # refs the card doesn't have
 ```
 
 - **A goal, example or counterexample no issue serves is a gap.** Add it to an issue, add an issue, or ask the person whether it moves to "Not doing". Don't open the pull request with one.
 - **A ref the card doesn't have is a mistake.** Fix it. A struck-through item doesn't count as there: an issue can't serve a dropped item.
 - **A decision no issue names is only listed** to the person, with the pull request. Some decisions, such as the version, belong to no issue.
 - Every anti-goal should be named by each issue that could break it.
+- Every accessibility ID in the plan should be an A item of the card, and every A item should be in some issue's `accessibility_ids`.
 
 ## Existing flows
 
@@ -90,6 +91,17 @@ Read each flow in `.maestro/` against the plan, and the unit tests the same way.
 3. Name that pull request in the plan's `summary:`, and wait for it to merge before the issue it unblocks is labelled `today`.
 
 A unit test the plan makes false needs no setup pull request when its folder is in the issue's scope: development changes it.
+
+## When a plan turns out wrong
+
+A run can show that a plan was wrong: an issue is blocked because its criteria can't be met, contradict each other, or describe something the person no longer wants. factory has no step for this yet, so until it does, the order is the card, then a new plan. Never the merged plan, and never the issue's text.
+
+1. **Find out why,** with the `factory-status` skill: the blocked issue's `judgment` and its pull request. Tell the person in plain words what the run found. What the code does is observed, not a new rule.
+2. **Amend the card** as the `factory-interview` skill's "Changing a signed card" says: a pull request into `main` that edits only `plans/<plan-id>.md`, keeps every ID, and adds a line under `## Amendments`. The person decides the new wording and merges it.
+3. **Write an amend plan,** `<plan-id>-amend`, then `-amend-2`, with new issues whose `# refs:` name the changed items. An issue that replaces the blocked one takes over its scope. Issues that already merged stay as they are: new work changes their code, it doesn't reopen them.
+4. **Drop or retry the blocked issue,** with the person's word, through `factory-status`. Drop it when an amend issue replaces it. Retry it only when the card changed and the issue's own text is still right.
+
+A small mistake in one flow is not this. Development reports a flow change request for that.
 
 ## Devices
 

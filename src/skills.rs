@@ -218,6 +218,7 @@ mod tests {
             assert!(text(name).contains("plans/<plan-id>.md"), "{name} must name the card's path");
             assert!(text(name).contains("card/<plan-id>"), "{name} must name the draft branch");
         }
+        assert!(text("factory-interview").contains("plans/ROADMAP.md"), "the interview must keep the roadmap");
         assert!(text("factory-interview").contains("`factory-plan`"), "the interview must hand over to factory-plan");
         assert!(text("factory-plan").contains("`factory-interview`"), "factory-plan must send an unsigned card back");
     }

@@ -974,8 +974,8 @@ A project run by factory carries skills for the Claude Code sessions people work
 
 | Skill | For |
 | --- | --- |
-| `factory-interview` | Interviewing the person about a feature, one question at a time, and writing its intent card, `plans/<plan-id>.md`: examples, goals, anti-goals and the decisions the person signed. The draft is saved to a `card/<plan-id>` branch after each section |
-| `factory-plan` | Turning a signed intent card, or a feature discussion, spec or document, into a plan file and its pull request into `main`, in the milestone the person picks. Checks that every goal and example of the card is served by an issue |
+| `factory-interview` | Interviewing the person about a feature, one question at a time, and writing its intent card, `plans/<plan-id>.md`: examples, goals, anti-goals and the decisions the person signed. The draft is saved to a `card/<plan-id>` branch after each section. Keeps `plans/ROADMAP.md`: its Inbox of bugs and feedback, and each feature's status |
+| `factory-plan` | Turning a signed intent card, or a feature discussion, spec or document, into a plan file and its pull request into `main`, in the milestone the person picks. Checks that every goal and example of the card is served by an issue. Says what to do when a run shows a plan was wrong: amend the card, then write an amend plan |
 | `factory-collect` | Gathering the open issues people filed in one milestone into a plan, and labelling them `collected` once its pull request is open |
 | `factory-status` | What runs, what is blocked and why, and a retry or a drop when the person asks, through the API |
 | `factory-promote` | The promote pull request, whose merge stays the person's |
