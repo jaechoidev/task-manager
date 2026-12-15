@@ -976,11 +976,12 @@ A project run by factory carries skills for the Claude Code sessions people work
 
 | Skill | For |
 | --- | --- |
-| `factory-interview` | Interviewing the person about a feature, one question at a time, and writing its intent card, `plans/<plan-id>.md`: examples, goals, anti-goals and the decisions the person signed. The draft is saved to a `card/<plan-id>` branch after each section. Keeps `plans/ROADMAP.md`: its Inbox of bugs and feedback, and each feature's status |
+| `factory-interview` | Interviewing the person about a feature, one question at a time, and writing its intent card, `plans/<plan-id>.md`: examples, goals, anti-goals and the decisions the person signed. The draft is saved to a `card/<plan-id>` branch after each section. Starts by sorting the roadmap's Inbox, and marks the feature `carded` once its card is signed |
+| `factory-roadmap` | `plans/ROADMAP.md`, the one list of what the project is for: making it from the tags, plans, cards and issues, an Inbox where bugs and feedback land in the words they came in, sorting that Inbox with the person, and marking a version's features `shipped` once its tag exists. Every change is a pull request into `main` that the person merges |
 | `factory-plan` | Turning a signed intent card, or a feature discussion, spec or document, into a plan file and its pull request into `main`, in the milestone the person picks. Checks that every goal and example of the card is served by an issue. Says what to do when a run shows a plan was wrong: amend the card, then write an amend plan |
 | `factory-collect` | Gathering the open issues people filed in one milestone into a plan, and labelling them `collected` once its pull request is open |
 | `factory-status` | What runs, what is blocked and why, and a retry or a drop when the person asks, through the API |
-| `factory-promote` | The promote pull request, whose merge stays the person's |
+| `factory-promote` | The promote pull request, whose merge stays the person's, then the release's tag and GitHub release, and its features marked `shipped` on the roadmap |
 
 Their text is in [skills/](skills/) and is built into the program, so a project's copy matches the engine that runs it. `repo init` writes them, `factory skills update <owner>/<name>` refreshes them after an engine update, and the preflight warns when they differ. Only `factory-*` folders are factory's: a project's other skills are left alone.
 

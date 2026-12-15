@@ -19,9 +19,9 @@ Before any question, read what exists and tell the person:
 - The code on `origin/dev`, `AGENTS.md`, and the flows in `.maestro/`.
 - The tags: `git ls-remote --tags origin`.
 
-Report three lists: what is done, what is planned, and what is missing or was put off on purpose. Then read out the roadmap's Inbox and sort it with the person, as [The roadmap](#the-roadmap) says. The person picks a feature from all of it or names a new one.
+Report three lists: what is done, what is planned, and what is missing or was put off on purpose. Then read out the roadmap's Inbox and sort it with the person, as the `factory-roadmap` skill's "Sort the Inbox" says. The person picks a feature from all of it or names a new one.
 
-If there is no roadmap, make one from what you just read and show it to the person before saving it. Shipped comes from the tags and the merged plans, carded from the cards, and ideas from what earlier cards put under "Not doing" and from open issues. It is observed, so the person corrects it first.
+If there is no roadmap, make one as the `factory-roadmap` skill's "Make it" says, and show it to the person before saving it. It is observed, so the person corrects it first.
 
 **What you read from the code is observed, not decided.** Say "observed: the app does X today", never "the rule is X". A behaviour found in code may be a bug. It becomes a rule only when the person signs it as a decision.
 
@@ -139,29 +139,10 @@ Then hand over to the `factory-plan` skill, which writes the plan from the card 
 
 ## The roadmap
 
-`plans/ROADMAP.md` is the one list of what the project is for: what came in, what is an idea, what has a card, what shipped. It lives in `plans/` because that folder is what reaches `main`. Like a card, it changes only through a pull request into `main` that the person merges. During an interview its changes ride on the `card/<plan-id>` branch and merge with the plan.
+`plans/ROADMAP.md` is the one list of what the project is for. Its shape, its status words (`idea`, `carded`, `shipped`) and how its Inbox is sorted are in the `factory-roadmap` skill. Follow it, with two differences during an interview:
 
-```markdown
-# Roadmap
-
-## Inbox
-- 2026-12-15: <a bug or a piece of feedback, in the words it came in> (from <who or where>)
-
-## Features
-| Feature | Version | Status | Card |
-| --- | --- | --- | --- |
-| Custom drinks | 0.2.0 | carded | plans/0.2.0-custom-drinks.md |
-| Editing past days | | idea | |
-```
-
-- **Status** is `idea`, `carded` or `shipped`. This skill sets `carded`. `shipped` is set when the release is tagged.
-- **The Inbox is where bugs and feedback land,** one dated line each, in the words they came in. Anyone may add a line. Don't judge or rewrite it there.
-- **Sort the Inbox with the person at the start of every interview.** For each line, propose where it goes and let them confirm:
-  - A small fix with no new decision skips the card. File it as an issue in the version's milestone (`gh issue create --milestone <version>`), for the `factory-collect` skill, and remove the line once the issue exists.
-  - Something that needs decisions becomes a row under Features with the status `idea`.
-  - Something the person turns down is removed, and that is their call to make, not yours.
-- A line leaves the Inbox only when it has gone to one of those three places.
-- Keep the sorted roadmap in the working tree until the `card/<plan-id>` branch exists, and save it there with the card's first section. When the session ends with no card, because everything was small, open a pull request into `main` that changes only `plans/ROADMAP.md`, titled `roadmap: sort the inbox`. Ask first.
+- **This skill sets `carded`.** When the card is signed (step 6), set the feature's row to `carded` with the card's path, adding the row if it has none.
+- **Its changes ride with the card.** Keep the sorted roadmap in the working tree until the `card/<plan-id>` branch exists, and save it there with the card's first section, so it merges with the plan. When the session ends with no card, because everything was small, save it on its own as the `factory-roadmap` skill's "Save" says, as `docs(roadmap): sort-inbox`. Ask first.
 
 ## Changing a signed card
 
