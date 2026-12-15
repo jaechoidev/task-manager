@@ -63,7 +63,7 @@ A plan is named after the release it ships in, version first: `<version>-<name>`
 
 - `<version>-fixes`, as in `0.3.0-fixes`, holds the fixes a release's check finds before it is tagged.
 - A fix after the tag goes in the next patch version: `0.3.1-fixes`.
-- A project that keeps its plan documents in `docs/` names each after its plan, `docs/0.3.0-water.md`, with the release itself in `docs/0.3.0.md`.
+- A plan's intent card sits next to it under the same name, `plans/0.3.0-water.md`. The `factory-interview` skill writes it. A project that keeps release documents in `docs/` names the release `docs/0.3.0.md`.
 - A new flow is named after the plan ID and the issue key, joined by `_`, with every `-` turned into `_`: `0.3.0_water_entry_ui.yaml`.
 - Plans that already merged keep the names they have.
 

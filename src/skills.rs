@@ -1,6 +1,7 @@
 //! The skills a project run by factory carries in `.claude/skills/`, for the
-//! sessions people work in there: writing plans, collecting the issues
-//! people filed into plans, reading what runs, and promoting. They are
+//! sessions people work in there: interviewing the person for an intent
+//! card, writing plans, collecting the issues people filed into plans,
+//! reading what runs, and promoting. They are
 //! kept in this repository's `skills/` and built into the program, so a
 //! project's copy matches the engine that runs it.
 //!
@@ -22,6 +23,7 @@ pub const PREFIX: &str = ".claude/skills/factory-";
 /// Each skill file as a project gets it.
 pub const BUNDLED: &[(&str, &str)] = &[
     (".claude/skills/factory-collect/SKILL.md", include_str!("../skills/factory-collect/SKILL.md")),
+    (".claude/skills/factory-interview/SKILL.md", include_str!("../skills/factory-interview/SKILL.md")),
     (".claude/skills/factory-plan/SKILL.md", include_str!("../skills/factory-plan/SKILL.md")),
     (".claude/skills/factory-promote/SKILL.md", include_str!("../skills/factory-promote/SKILL.md")),
     (".claude/skills/factory-status/SKILL.md", include_str!("../skills/factory-status/SKILL.md")),
@@ -200,6 +202,24 @@ mod tests {
             .find(|(path, _)| *path == ".claude/skills/factory-collect/SKILL.md")
             .expect("factory-collect is not bundled");
         assert!(text.starts_with("---\nname: factory-collect\n"), "factory-collect must start with its name");
+    }
+
+    #[test]
+    fn the_interview_hands_its_card_to_the_plan_skill() {
+        let text = |name: &str| {
+            BUNDLED
+                .iter()
+                .find(|(path, _)| *path == format!(".claude/skills/{name}/SKILL.md"))
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{name} is not bundled"))
+        };
+        // Both skills must agree on where a card lives and how it is saved.
+        for name in ["factory-interview", "factory-plan"] {
+            assert!(text(name).contains("plans/<plan-id>.md"), "{name} must name the card's path");
+            assert!(text(name).contains("card/<plan-id>"), "{name} must name the draft branch");
+        }
+        assert!(text("factory-interview").contains("`factory-plan`"), "the interview must hand over to factory-plan");
+        assert!(text("factory-plan").contains("`factory-interview`"), "factory-plan must send an unsigned card back");
     }
 
     #[test]
