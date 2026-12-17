@@ -20,6 +20,7 @@ pub mod issue;
 pub mod judgment;
 pub mod ledger;
 pub mod lock;
+pub mod network;
 pub mod prices;
 pub mod proc;
 pub mod providers;
@@ -252,6 +253,8 @@ struct Progress {
     approved_patch: Option<String>,
     #[serde(default)]
     carried: Vec<String>,
+    #[serde(default)]
+    flaky: Vec<String>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -399,6 +402,10 @@ struct Run<'a> {
     /// Flows a full run failed, as repo paths. Every round runs them too,
     /// until a full run passes.
     carried: Vec<String>,
+    /// Each flow that failed and then passed on a rerun, as its line in the
+    /// log with the pass it was in: `pass 3: full: after-drop failed, then
+    /// passed on a rerun (flaky)`.
+    flaky: Vec<String>,
 }
 
 /// How merging the base branch in went.
@@ -491,6 +498,18 @@ fn label(repo: &str, number: u64, add: Option<&str>, remove: Option<&str>) {
         if let Err(e) = gh::api("POST", &format!("repos/{repo}/issues/{number}/labels"), Some(&json!({ "labels": [name] }))) {
             eprintln!("warning: could not add label {name}: {e}");
         }
+    }
+}
+
+/// The failed flows of a round that run once more: all of them, when none
+/// is one of the issue's `new` flows. A new flow fails on purpose until the
+/// developer makes it pass, and while one has failed the round fails
+/// whatever a rerun says, so then none run again.
+fn worth_rerunning(failed: Vec<String>, new: &[String]) -> Vec<String> {
+    if failed.iter().any(|flow| new.contains(flow)) {
+        Vec::new()
+    } else {
+        failed
     }
 }
 
@@ -666,6 +685,25 @@ impl Run<'_> {
         lock::acquire(&self.home, &format!("git-{}", util::repo_dir_name(&self.repo)), &|| {})
     }
 
+    /// Makes one call to GitHub for the step `name`: a `git fetch`, a `git
+    /// push` or a `gh` call. One the network failed, by DNS, a connection
+    /// or an HTTP 5xx, is tried again for about ten minutes, as the
+    /// scheduler looks again later. Any other failure comes back at once.
+    fn patiently<T>(&self, name: &str, call: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut said = |said: network::Said| match said {
+            network::Said::Lost(why, total) => {
+                let total = if total.as_secs() >= 120 { format!("{} min", (total.as_secs() + 30) / 60) } else { seconds(total) };
+                println!("  {name}: could not reach GitHub: {why}. Looking again later, for up to {total}");
+                let _ = self.store.set_stage(&self.repo, self.issue.number, name, "waiting", Some(&format!("GitHub to answer: {why}")));
+            }
+            network::Said::Back(after) => {
+                println!("  {name}: GitHub answers again, after {}", seconds(after));
+                let _ = self.store.set_stage(&self.repo, self.issue.number, name, "running", None);
+            }
+        };
+        network::patiently(&network::waits(), &mut std::thread::sleep, &mut said, call)
+    }
+
     /// Writes where the run stands, before the step at `index` begins.
     fn save(&self, names: &[String], index: usize, used: Used, feedback: Option<&Feedback>) -> Result<()> {
         let progress = Progress {
@@ -699,6 +737,7 @@ impl Run<'_> {
             review: self.review.clone(),
             approved_patch: self.approved_patch.clone(),
             carried: self.carried.clone(),
+            flaky: self.flaky.clone(),
         };
         // Written whole or not at all, so a crash never leaves half a file.
         let file = self.run_dir.join("progress.json");
@@ -741,6 +780,7 @@ impl Run<'_> {
         self.review = progress.review;
         self.approved_patch = progress.approved_patch;
         self.carried = progress.carried;
+        self.flaky = progress.flaky;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
 
@@ -1570,7 +1610,9 @@ impl Run<'_> {
         if !wanted.is_empty() {
             self.store.set_stage(&self.repo, self.issue.number, &step.name, "running", None)?;
         }
-        if full {
+        // A round's second try of its failed flows reads them from the report too.
+        let tries_again = !red && step.def.tries_failed_flows_again();
+        if full || tries_again {
             // The flows a failed full run carries are read from the report it
             // leaves. An older verify.sh clears the report only once the flows
             // start, so a build failure would leave an earlier check's behind.
@@ -1604,27 +1646,75 @@ impl Run<'_> {
             env.push(("FACTORY_FLOWS_RUNNER".into(), runner.display().to_string()));
         }
         println!("  {}: running {command}", step.name);
-        let outcome = proc::run(&proc::Spec {
-            program: "/bin/sh",
-            args: vec!["-c".into(), command.clone()],
-            cwd: &self.worktree,
-            stdin: None,
-            stdout: &stdout,
-            stderr: &stderr,
-            timeout: Duration::from_secs(step.def.timeout_minutes.unwrap_or(20) * 60),
-            env,
-            // Only `device_env` sets it, so a device without simulators runs with none.
-            unset: vec!["FACTORY_SIMULATOR".to_string()],
-        })?;
-        drop(held);
+        let timeout = Duration::from_secs(step.def.timeout_minutes.unwrap_or(20) * 60);
+        let worktree = self.worktree.clone();
+        let run = |command: &str, stdout: &Path, stderr: &Path| {
+            proc::run(&proc::Spec {
+                program: "/bin/sh",
+                args: vec!["-c".into(), command.to_string()],
+                cwd: &worktree,
+                stdin: None,
+                stdout,
+                stderr,
+                timeout,
+                env: env.clone(),
+                // Only `device_env` sets it, so a device without simulators runs with none.
+                unset: vec!["FACTORY_SIMULATOR".to_string()],
+            })
+        };
+        let mut outcome = run(&command, &stdout, &stderr)?;
+        // The runner's lines, and the flows it found flaky.
+        let mut flaky: Vec<String> = Vec::new();
         if let Ok(lines) = std::fs::read_to_string(&summary) {
             for line in lines.lines() {
                 println!("  {line}");
+                if line.ends_with(shards::FLAKY) {
+                    flaky.push(line.to_string());
+                }
+            }
+        }
+        let files = [None, None, Some(stdout.as_path()), Some(stderr.as_path())];
+        self.record(step, &step.name, 1, if outcome.ok() { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
+        let mut took = outcome.duration;
+        let (mut stdout, mut stderr) = (stdout, stderr);
+
+        // A round whose flows failed runs just those once more, on the
+        // simulator it still holds, before the failure counts. A failure
+        // that leaves no report, as a failed build does, names no flow.
+        let mut tried: Vec<String> = Vec::new();
+        let failed = if tries_again && !outcome.ok() && !outcome.timed_out && outcome.exit_code != Some(COULD_NOT_RUN) { self.flows_to_try_again() } else { Vec::new() };
+        if !failed.is_empty() {
+            let again = template.replace("{{issue_flows}}", &quoted(&failed));
+            let they = if failed.len() == 1 { "1 flow failed, so it runs" } else { "flows failed, so they run" };
+            println!("  {}: {they} once more: {again}", step.name);
+            let (again_out, again_err) = (self.run_dir.join(format!("{stem}-again.stdout.log")), self.run_dir.join(format!("{stem}-again.stderr.log")));
+            // What the second try says is read from its own report only.
+            let _ = std::fs::remove_file(self.worktree.join(flows::REPORT));
+            outcome = run(&again, &again_out, &again_err)?;
+            took += outcome.duration;
+            let files = [None, None, Some(again_out.as_path()), Some(again_err.as_path())];
+            self.record(step, &step.name, 2, if outcome.ok() { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
+            let (still, ran, _) = if outcome.ok() { (Vec::new(), failed.clone(), Vec::new()) } else { self.report_flows() };
+            for flow in &failed {
+                let passed = if still.contains(flow) { Some(false) } else if ran.contains(flow) { Some(true) } else { None };
+                let line = shards::again_line(&step.name, flow, passed);
+                println!("  {line}");
+                if passed == Some(true) {
+                    flaky.push(line.clone());
+                }
+                tried.push(line);
+            }
+            (stdout, stderr) = (again_out, again_err);
+        }
+        drop(held);
+        // The judgment and the pull request see each flaky flow, by pass.
+        for line in &flaky {
+            let noted = format!("pass {}: {line}", self.round + 1);
+            if !self.flaky.contains(&noted) {
+                self.flaky.push(noted);
             }
         }
         let passed = outcome.ok();
-        let files = [None, None, Some(stdout.as_path()), Some(stderr.as_path())];
-        self.record(step, &step.name, 1, if passed { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
 
         if !passed {
             let why = match outcome.exit_code {
@@ -1656,15 +1746,23 @@ impl Run<'_> {
             // A workflow whose rounds run every flow has no round for a
             // failed flow to join.
             let carried = if full && self.scoped_rounds { self.carry_failed_flows() } else { String::new() };
+            let again = if tried.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nThe flows that failed ran once more, and the output below is from that second try:\n\n{}", bullets(&tried, false))
+            };
             return Ok(Outcome::Rework(format!(
-                "`{command}` failed: {why}, on commit `{}`.\n\nThe end of its output:\n\n```\n{shown}\n```\n\nIf flows ran, Maestro's report and its screenshots of each failure are under `build/verify/` in your directory.{carried}\n\n{logs}",
+                "`{command}` failed: {why}, on commit `{}`.{again}\n\nThe end of its output:\n\n```\n{shown}\n```\n\nIf flows ran, Maestro's report and its screenshots of each failure are under `build/verify/` in your directory.{carried}\n\n{logs}",
                 self.expected
             )));
         }
         if let Some(problem) = self.same_commit(&command)? {
             return Ok(Outcome::Stop(problem));
         }
-        let result = format!("passed (exit 0, {})", seconds(outcome.duration));
+        let mut result = format!("passed (exit 0, {})", seconds(took));
+        if !flaky.is_empty() {
+            result.push_str(&format!(". {}", flaky.join(". ")));
+        }
         if red {
             self.red = Some(result.clone());
         }
@@ -1674,8 +1772,34 @@ impl Run<'_> {
         if full {
             self.carried.clear();
         }
-        println!("  {}: passed in {}", step.name, seconds(outcome.duration));
+        println!("  {}: passed in {}", step.name, seconds(took));
         Ok(Outcome::Pass)
+    }
+
+    /// The report `verify.sh` left, read for the flows of the device's
+    /// folder: the paths of those that failed, the paths of every one it has
+    /// a result for, and the failed names that match no flow file there. No
+    /// report gives three empty lists.
+    fn report_flows(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let report = std::fs::read_to_string(self.worktree.join(flows::REPORT)).unwrap_or_default();
+        let (failed, unmatched) = flows::files_named(&self.worktree, &self.device.folder, &flows::failed_in_report(&report));
+        let names: Vec<String> = shards::cases(&report).into_iter().map(|case| case.name).collect();
+        let (ran, _) = flows::files_named(&self.worktree, &self.device.folder, &names);
+        (failed, ran, unmatched)
+    }
+
+    /// The flows a failed round runs once more: each flow its report says
+    /// failed, when every one is a flow the base branch has. None when a
+    /// failed name matches no flow file, since only files can be run alone,
+    /// or when one of the issue's new flows failed. Either way the round's
+    /// failure stands as it is.
+    fn flows_to_try_again(&self) -> Vec<String> {
+        let (failed, _, unmatched) = self.report_flows();
+        if unmatched.is_empty() {
+            worth_rerunning(failed, &self.flow_paths(true))
+        } else {
+            Vec::new()
+        }
     }
 
     /// What every check is told about the issue's device, whatever it locks.
@@ -1847,8 +1971,13 @@ impl Run<'_> {
     /// Merges the base branch in when it moved, and says how it went.
     fn take_in_base(&mut self, name: &str) -> Result<BaseMerge> {
         let started = Instant::now();
-        let _git = self.git_lock()?;
-        git::git(&self.worktree, &["fetch", "--quiet", "origin"])?;
+        // The lock is held from a fetch that went through, and let go
+        // while the network is waited for.
+        let _git = self.patiently(name, || {
+            let held = self.git_lock()?;
+            git::git(&self.worktree, &["fetch", "--quiet", "origin"])?;
+            Ok(held)
+        })?;
         if git::is_ancestor(&self.worktree, &self.base_ref, "HEAD")? {
             if name == "sync" {
                 self.engine_step(name, "pass", started)?;
@@ -1887,10 +2016,10 @@ impl Run<'_> {
             }
         }
         let started = Instant::now();
-        let pushed = {
+        let pushed = self.patiently("pr", || {
             let _git = self.git_lock()?;
             git::git(&self.worktree, &["push", "--quiet", "-u", "origin", &self.branch])
-        };
+        });
         if let Err(e) = pushed {
             self.engine_step("pr", "push-failed", started)?;
             return Ok(Outcome::Stop(format!("could not push {}: {e:#}", self.branch)));
@@ -1898,7 +2027,7 @@ impl Run<'_> {
         self.pushed = Some(Instant::now());
         // A run interrupted right after opening the pull request finds it here.
         if self.pr.is_none() {
-            self.pr = github::find_pr(&self.repo, &self.branch)?;
+            self.pr = self.patiently("pr", || github::find_pr(&self.repo, &self.branch))?;
             if let Some((number, url)) = &self.pr {
                 self.store.set_pr(&self.repo, self.issue.number, *number, url)?;
             }
@@ -1907,7 +2036,7 @@ impl Run<'_> {
         std::fs::write(self.run_dir.join(format!("pr-body{}.md", self.round_tag())), &body)?;
         match &self.pr {
             Some((number, _)) => {
-                github::update_pr_body(&self.repo, *number, &body)?;
+                self.patiently("pr", || github::update_pr_body(&self.repo, *number, &body))?;
                 println!("  pr: pushed {} to #{number}", &self.expected[..self.expected.len().min(10)]);
             }
             None => {
@@ -1915,7 +2044,18 @@ impl Run<'_> {
                     Some(subject) => subject.clone(),
                     None => git::git(&self.worktree, &["log", "-1", "--format=%s"])?,
                 };
-                let (number, url) = match github::open_pr(&self.repo, &self.base, &self.branch, &title, &body) {
+                // A try GitHub took but never answered may have opened it.
+                let mut tries = 0;
+                let opened = self.patiently("pr", || {
+                    tries += 1;
+                    if tries > 1 {
+                        if let Some(found) = github::find_pr(&self.repo, &self.branch)? {
+                            return Ok(found);
+                        }
+                    }
+                    github::open_pr(&self.repo, &self.base, &self.branch, &title, &body)
+                });
+                let (number, url) = match opened {
                     Ok(found) => found,
                     Err(e) => {
                         self.engine_step("pr", "open-failed", started)?;
@@ -1950,9 +2090,9 @@ impl Run<'_> {
         let settle = Duration::from_secs(seconds_from("FACTORY_SETTLE_SECONDS", 30));
         let mut shown = String::new();
         loop {
-            let checks = github::checks(&self.repo, &head)?;
+            let checks = self.patiently("github", || github::checks(&self.repo, &head))?;
             let review = match settings.review_check {
-                Some(_) => github::review_for(&self.repo, pr, &head)?,
+                Some(_) => self.patiently("github", || github::review_for(&self.repo, pr, &head))?,
                 None => None,
             };
             let settled = self.pushed.is_none_or(|at| at.elapsed() >= settle);
@@ -2040,7 +2180,16 @@ impl Run<'_> {
             self.engine_step("merge", "merged", started)?;
             return Ok(Outcome::Pass);
         }
-        if let Err(e) = github::merge(&self.repo, pr, &head, &settings.merge, &title, &message) {
+        // A try GitHub took but never answered may have merged it.
+        let mut tries = 0;
+        let merged = self.patiently("merge", || {
+            tries += 1;
+            if tries > 1 && github::is_merged(&self.repo, pr)? {
+                return Ok(());
+            }
+            github::merge(&self.repo, pr, &head, &settings.merge, &title, &message)
+        });
+        if let Err(e) = merged {
             self.engine_step("merge", "refused", started)?;
             return Ok(Outcome::Stop(format!("GitHub refused to merge #{pr} at {head}: {e:#}")));
         }
@@ -2054,7 +2203,7 @@ impl Run<'_> {
     /// answer is one action from a fixed menu, checked by code.
     #[allow(clippy::too_many_arguments)]
     fn judge(&mut self, index: usize, step: &Step, attempt: u32, failed: &str, failure: &str, earlier: &[String], menu: judgment::Menu) -> Result<(judgment::Action, String)> {
-        let history: Vec<String> = self
+        let mut history: Vec<String> = self
             .store
             .steps(&self.repo, self.issue.number, &self.run_id)?
             .iter()
@@ -2064,6 +2213,8 @@ impl Run<'_> {
                 format!("pass {}: {}{who}: {}{code}, {:.0} s", ran.round + 1, ran.step, ran.verdict, ran.duration_ms as f64 / 1000.0)
             })
             .collect();
+        // Flows that failed, then passed on a rerun, after the steps.
+        history.extend(self.flaky.iter().cloned());
         let review = match &self.review {
             Some((vendor, verdict)) => format!("{} by {vendor}, on `{}`: {}\n{}", verdict.verdict, verdict.head_sha.trim(), verdict.summary.trim(), bullets(&verdict.items, false)),
             None => "No review ran.".to_string(),
@@ -2245,6 +2396,7 @@ impl Run<'_> {
             notes.push(format!("Reviewer: {}", verdict.summary.trim()));
             notes.extend(verdict.items.iter().map(|i| i.trim().to_string()));
         }
+        notes.extend(self.flaky.iter().map(|line| format!("Flaky flow in {line}")));
         out.push_str(&bullets(&notes, false));
         out.push_str(&format!(
             "\n\n---\nOpened by `factory run`, run `{}`. Developer: {}. Every verdict above is for the commit named.\n",
@@ -2499,6 +2651,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         review: None,
         approved_patch: None,
         carried: Vec::new(),
+        flaky: Vec::new(),
     };
 
     let start = match interrupted {
@@ -2925,6 +3078,17 @@ mod tests {
                 "TodoTrial.xcodeproj/project.pbxproj"
             ]
         );
+    }
+
+    #[test]
+    fn a_round_reruns_only_flows_the_base_branch_has() {
+        let paths = |list: &[&str]| list.iter().map(|flow| format!(".maestro/{flow}.yaml")).collect::<Vec<_>>();
+        let new = paths(&["new"]);
+        // A flaky flow the base branch has runs once more.
+        assert_eq!(worth_rerunning(paths(&["kept", "carried"]), &new), paths(&["kept", "carried"]));
+        // The issue's new flow fails on purpose during development, alone or not.
+        assert!(worth_rerunning(paths(&["new"]), &new).is_empty());
+        assert!(worth_rerunning(paths(&["kept", "new"]), &new).is_empty());
     }
 
     #[test]

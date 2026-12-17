@@ -124,6 +124,11 @@ elif method == "GET" and path.startswith("repos/o/r/pulls?"):
     out([{"number": number + 2, "html_url": f"https://example.invalid/o/r/pull/{number + 2}"}] if is_open else [])
 elif method == "GET" and (found := match(r"repos/o/r/pulls/(\d+)")):
     out({"merged": os.path.exists(f"{stub}/merge-{int(found.group(1)) - 2}.json")})
+elif method == "GET" and "/check-runs" in path and (down := int(open(f"{stub}/gh.503").read() if os.path.exists(f"{stub}/gh.503") else 0)) > 0:
+    # GitHub is down for as many calls as gh.503 says.
+    open(f"{stub}/gh.503", "w").write(str(down - 1))
+    sys.stderr.write("gh: No server is currently available to service your request. Sorry about that. (HTTP 503)\n")
+    sys.exit(1)
 elif method == "GET" and "/check-runs" in path:
     n = nth(path.split("/commits/")[1].split("/")[0])
     runs = []
@@ -153,6 +158,9 @@ elif method == "GET" and "/actions/jobs/" in path:
     print("step one ok\nerror: the build broke on line 3")
 elif method == "PUT" and (found := match(r"repos/o/r/pulls/(\d+)/merge")):
     number = int(found.group(1)) - 2
+    if mode == "not-mergeable":
+        sys.stderr.write("gh: Pull Request is not mergeable (HTTP 405)\n")
+        sys.exit(1)
     if os.environ.get("STUB_REAL_MERGE"):
         # Squash the branch into dev, as GitHub would, so later issues start from it.
         # GitHub takes merges one at a time, and takes one whose branch is behind.
@@ -520,6 +528,27 @@ if [ "$1" = "--red" ]; then
 XML
   fi
   echo "red: $*"; exit 0
+fi
+# With STUB_ROUND_FLAKY naming a flow, such as `b`, the first round that
+# runs it fails it once, as a flaky flow does. With STUB_ROUND_REPORT, every
+# round that fails says its first flow failed. Both leave the report a real
+# round leaves.
+round_report() {
+  mkdir -p build/verify
+  printf '%s\n' "<testsuites><testsuite name=\"Test Suite\"><testcase id=\"$1\" name=\"$1\" classname=\"$1\" time=\"1.0\" status=\"ERROR\"><failure>Element not found</failure></testcase></testsuite></testsuites>" > build/verify/report.xml
+  echo "flows: failed"
+  exit 1
+}
+if [ "$1" = "--only" ] && [ -n "$STUB_ROUND_FLAKY" ] && [ ! -f "$STUB_DIR/round.failed" ]; then
+  for flow in "$@"; do
+    if [ "$(basename "$flow" .yaml)" = "$STUB_ROUND_FLAKY" ]; then
+      touch "$STUB_DIR/round.failed"
+      round_report "$STUB_ROUND_FLAKY"
+    fi
+  done
+fi
+if [ "$1" = "--only" ] && [ -n "$2" ] && [ -n "$STUB_ROUND_REPORT" ] && ! grep -rq FIXED Sources 2>/dev/null; then
+  round_report "$(basename "$2" .yaml)"
 fi
 # With STUB_FULL set, the first full call (no arguments) fails. With
 # `report` it leaves a Maestro report in which flow b failed, and with
@@ -3279,4 +3308,124 @@ fn the_last_project_to_stop_exporting_leaves_only_its_handoffs_in_the_vault() {
     assert!(output.status.success() && synced.contains("no registered project has export: obsidian"), "{synced}");
     assert!(!vault.join("INDEX.md").exists() && !vault.join("r/archive").exists() && !vault.join("r/_overview.md").exists(), "{synced}");
     assert_eq!(fs::read_dir(vault.join("r/handoffs")).unwrap().count(), 1, "{synced}");
+}
+
+#[test]
+fn a_round_whose_flow_fails_once_passes_on_its_rerun() {
+    // The issue keeps a.yaml, which the base branch has.
+    let trial = full_run_trial("round-flaky");
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_FLAKY", "a")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    // The round's flow failed, ran alone once more, and passed: no fix round.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml"], "{text}");
+    assert!(text.contains("  verify: 1 flow failed, so it runs once more: ./verify.sh --only '.maestro/a.yaml'"), "{text}");
+    assert!(text.contains("  verify: a failed, then passed on a rerun (flaky)"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "{text}");
+    // The reviewer's verify result names it, and so does the pull request.
+    assert!(trial.stub("claude.prompt.1").contains("verify: a failed, then passed on a rerun (flaky)"), "{text}");
+    let body = trial.json("pr.json")["body"].as_str().unwrap_or_default().to_string();
+    assert!(body.contains("- Flaky flow in pass 1: verify: a failed, then passed on a rerun (flaky)"), "{body}");
+}
+
+/// An issue that adds the flow `a.yaml` and keeps `b.yaml`, which the
+/// base branch has.
+const ISSUE_ADDING_AND_KEEPING: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"The element can be tapped\"],\"flows\":[{\"file\":\"a.yaml\",\"new\":true},{\"file\":\"b.yaml\",\"new\":false}],\"accessibility_ids\":[\"a.b\"]} -->\n\nAdd the element.\n";
+
+#[test]
+fn a_round_reruns_the_existing_flow_that_failed_alongside_a_new_one() {
+    let trial = flows_trial("round-kept", WORKFLOW_WITH_RED_AND_FULL_RUN, ISSUE_ADDING_AND_KEEPING, &["b"]);
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_FLAKY", "b")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // The round ran both flows, then only b, the one that failed, once more.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml .maestro/b.yaml", "--only .maestro/b.yaml"], "{text}");
+    assert!(text.contains("  verify: b failed, then passed on a rerun (flaky)"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "{text}");
+}
+
+#[test]
+fn a_round_where_only_the_issues_new_flow_fails_has_no_rerun() {
+    // The new flow fails on purpose until the developer makes it pass.
+    let trial = flows_trial("round-new", WORKFLOW_WITH_RED_AND_FULL_RUN, ISSUE_WITH_FLOW, &[]);
+    let env = [("STUB_DEV", "id-then-fixed"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_REPORT", "1")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // The failed round, then the fix round. Nothing ran a second time alone.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml"; 2], "{text}");
+    assert!(!text.contains("once more") && !text.contains("on a rerun"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "2", "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("Sources/A.swift lacks the FIXED marker") || prompt.contains("flows: failed"), "{prompt}");
+    assert!(!prompt.contains("ran once more"), "{prompt}");
+}
+
+#[test]
+fn a_round_whose_flow_fails_again_goes_back_to_the_developer() {
+    let trial = full_run_trial("round-real");
+    let env = [("STUB_DEV", "fix-on-second"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_REPORT", "1")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // The round, its rerun, then the fix round.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml"; 3], "{text}");
+    assert!(text.contains("  verify: a failed again on a rerun"), "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("The flows that failed ran once more") && prompt.contains("a failed again on a rerun"), "{prompt}");
+}
+
+/// Puts a `git` in front of the real one that fails a fetch or a push from
+/// an issue's worktree as a failed DNS lookup does, as many times as
+/// `fetch.down` and `push.down` in the stub folder say.
+fn with_flaky_network(trial: &Trial) {
+    let found = Command::new("/usr/bin/which").arg("git").output().unwrap();
+    let real = String::from_utf8_lossy(&found.stdout).trim().to_string();
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch|push)
+    case "$(pwd)" in
+      */worktrees/*)
+        n=$(cat "$STUB_DIR/$1.down" 2>/dev/null || echo 0)
+        if [ "$n" -gt 0 ]; then
+          echo $((n - 1)) > "$STUB_DIR/$1.down"
+          echo "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com" >&2
+          exit 128
+        fi ;;
+    esac ;;
+esac
+exec '{real}' "$@"
+"#
+    );
+    executable(&trial.dir.join("bin/git"), &script);
+}
+
+#[test]
+fn a_network_that_drops_is_waited_out_at_sync_pr_and_github() {
+    let trial = Trial::build("network-down", &github_workflow(2), ISSUE_BODY);
+    with_flaky_network(&trial);
+    trial.stub_file("fetch.down", "2");
+    trial.stub_file("push.down", "1");
+    trial.stub_file("gh.503", "2");
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green"), ("FACTORY_TEST_NETWORK_WAIT", "0")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("MERGED into dev: https://example.invalid/o/r/pull/9"), "{text}");
+    assert!(text.contains("  sync: could not reach GitHub: git fetch --quiet origin failed: fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com. Looking again later"), "{text}");
+    for step in ["sync", "pr", "github"] {
+        assert_eq!(text.matches(&format!("  {step}: could not reach GitHub: ")).count(), 1, "{step}: {text}");
+        assert!(text.contains(&format!("  {step}: GitHub answers again, after ")), "{step}: {text}");
+    }
+    assert_eq!((trial.stub("fetch.down"), trial.stub("push.down"), trial.stub("gh.503")), ("0".into(), "0".into(), "0".into()));
+}
+
+#[test]
+fn a_merge_github_refuses_is_not_tried_again() {
+    let trial = Trial::build("merge-refused", &github_workflow(2), ISSUE_BODY);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "not-mergeable"), ("FACTORY_TEST_NETWORK_WAIT", "0")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("GitHub refused to merge #9 at ") && text.contains("(HTTP 405)"), "{text}");
+    assert!(!text.contains("could not reach GitHub"), "{text}");
+    let merges = trial.stub("gh.calls").lines().filter(|line| line.starts_with("PUT ") && line.ends_with("/merge")).count();
+    assert_eq!(merges, 1, "{text}");
 }

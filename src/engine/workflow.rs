@@ -177,6 +177,14 @@ impl ModuleDef {
         let run = self.run.as_deref().unwrap_or("");
         self.judges_code() && !run.contains("{{issue_flows}}") && !run.contains("{{new_flows}}")
     }
+
+    /// A check whose failed flows the engine runs once more, alone, before
+    /// the failure counts: one of the issue's flows. Never a check of the
+    /// new flows (`--red`), which must fail. A full run's flows run once
+    /// more inside the flows runner instead.
+    pub fn tries_failed_flows_again(&self) -> bool {
+        self.runs_issue_flows() && !self.run.as_deref().unwrap_or("").contains("{{new_flows}}")
+    }
 }
 
 /// Which flows a workflow's checks of the code run, and when. The prompts
@@ -984,6 +992,17 @@ on_fail:
 
         let plain = &parse(GOOD, &builtin).unwrap().steps[1].def;
         assert_eq!((plain.simulators, plain.timeout_minutes), (None, Some(20)));
+    }
+
+    #[test]
+    fn only_a_round_of_the_issues_flows_tries_its_failed_flows_again() {
+        let tries = |module: &str| crate::yaml::from_str::<ModuleDef>(&builtin(module, "module.yaml").unwrap()).unwrap().tries_failed_flows_again();
+        assert!(tries("check/verify-flows"));
+        // The new flows must fail, so a red check never runs them again.
+        assert!(!tries("check/acceptance-red"));
+        // The full run's flows run again inside the flows runner.
+        assert!(!tries("check/verify-full"));
+        assert!(!tries("check/verify"));
     }
 
     /// A workflow of the dev step, then these steps, each failing back to it.

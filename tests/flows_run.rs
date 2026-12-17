@@ -45,6 +45,10 @@ code=0
     [ -n "$t" ] || t=1.0
     status=SUCCESS
     case " ${STUB_FAIL:-} " in *" $f "*) status=ERROR; code=1 ;; esac
+    # A flow in STUB_FLAKY fails the first time it runs, and only then.
+    case " ${STUB_FLAKY:-} " in *" $f "*)
+      if [ ! -e "$STUB_LOG/flaky.$stem" ]; then touch "$STUB_LOG/flaky.$stem"; status=ERROR; code=1; fi ;;
+    esac
     echo "<testcase id=\"$stem\" name=\"$stem\" file=\"$f\" time=\"$t\" status=\"$status\"/>"
   done
   echo '</testsuite></testsuites>'
@@ -336,6 +340,38 @@ fn a_failing_flow_fails_the_run() {
     assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
     assert_eq!(report.matches("status=\"ERROR\"").count(), 1, "{report}");
     assert!(report.contains("name=\"b\" file=\".maestro/b.yaml\" time=\"1.0\" status=\"ERROR\""), "{report}");
+    // It ran once more before it counted, and failed again.
+    assert!(stdout(&output).contains("flows: b failed again on a rerun\n"), "{text}");
+    let calls = bench.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[2].ends_with(" .maestro/b.yaml"), "{calls:?}");
+}
+
+#[test]
+fn a_flow_that_fails_once_passes_on_its_rerun_here() {
+    let bench = Bench::new("flaky");
+    bench.history(PAST);
+    let summary = bench.path("summary.log");
+    let summary_arg = summary.display().to_string();
+    let (output, text) = bench.run(&["--devices", "U1,U2", "--repo", "o/r", "--step", "full", "--summary", &summary_arg, ".maestro"], &[("STUB_FLAKY", ".maestro/b.yaml")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let line = "full: b failed, then passed on a rerun (flaky)";
+    assert!(stdout(&output).contains("full: 1 flow failed, so it runs once more here: .maestro/b.yaml\n"), "{text}");
+    assert!(stdout(&output).contains(&format!("{line}\n")), "{text}");
+    // The engine copies the summary into its own log.
+    assert!(fs::read_to_string(&summary).unwrap().contains(line));
+    let report = bench.report();
+    assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    // Only b ran again, on the first of the run's own simulators.
+    let calls = bench.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[2].starts_with("--device U1 ") && calls[2].ends_with(" .maestro/b.yaml"), "{calls:?}");
+    assert!(bench.path("repo/build/verify/shards/again-1.xml").is_file(), "{text}");
+    // The history keeps both outcomes.
+    let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
+    let passed: Vec<bool> = history["outcomes"][".maestro/b.yaml"].as_array().unwrap().iter().map(|outcome| outcome["passed"].as_bool().unwrap()).collect();
+    assert_eq!(passed, [false, true], "{history}");
 }
 
 #[test]
@@ -756,16 +792,35 @@ fn devices_here_on_more_than_one_ios_lend_nothing() {
 // Studio's two simulators, which win ties.
 
 #[test]
-fn a_real_failure_on_the_host_counts() {
+fn a_real_failure_on_the_host_counts_once_it_fails_here_too() {
     let bench = lent_bench("real");
-    let (output, text) = bench.run(FULL, &[("STUB_MAC_FAIL", ".maestro/c.yaml"), ("STUB_MAC_FAIL_TEXT", "Element not found: x")]);
+    // c fails on the MacBook, then again on its second try here.
+    let env = [("STUB_MAC_FAIL", ".maestro/c.yaml"), ("STUB_MAC_FAIL_TEXT", "Element not found: x"), ("STUB_FAIL", ".maestro/c.yaml")];
+    let (output, text) = bench.run(FULL, &env);
     assert_eq!(output.status.code(), Some(1), "{text}");
     let report = bench.report();
     assert_eq!(report.matches("<testcase ").count(), 4, "{report}");
     assert_eq!(report.matches("status=\"ERROR\"").count(), 1, "{report}");
-    assert!(report.contains("name=\"c\" file=\".maestro/c.yaml\" time=\"1.0\" status=\"ERROR\"><failure>Element not found: x</failure>"), "{report}");
+    // The second try's result stands.
+    assert!(report.contains("name=\"c\" file=\".maestro/c.yaml\" time=\"1.0\" status=\"ERROR\""), "{report}");
+    assert!(stdout(&output).contains("full: 1 flow failed, so it runs once more here: .maestro/c.yaml\n"), "{text}");
+    assert!(stdout(&output).contains("full: c failed again on a rerun\n"), "{text}");
+    // It was never taken for the MacBook's own failure.
     assert!(!text.contains("run here") && !text.contains("runs here"), "{text}");
-    assert_eq!(bench.calls().len(), 2, "{:?}", bench.calls());
+    let here = bench.calls();
+    assert_eq!(here.len(), 3, "{here:?}");
+    assert!(here[2].ends_with(" .maestro/c.yaml"), "{here:?}");
+}
+
+#[test]
+fn a_real_failure_on_the_host_that_passes_here_is_flaky() {
+    let bench = lent_bench("real-flaky");
+    let (output, text) = bench.run(FULL, &[("STUB_MAC_FAIL", ".maestro/c.yaml"), ("STUB_MAC_FAIL_TEXT", "Element not found: x")]);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(stdout(&output).contains("full: c failed, then passed on a rerun (flaky)\n"), "{text}");
+    let report = bench.report();
+    assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
+    assert!(!report.contains("Element not found"), "{report}");
 }
 
 #[test]
