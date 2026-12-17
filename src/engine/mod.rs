@@ -2041,6 +2041,11 @@ impl Run<'_> {
         let mut wanted = step.def.locks.clone();
         wanted.sort();
         wanted.dedup();
+        // How many simulators it may hold. The red check holds no more than
+        // it has new flows: a simulator with no flow to run would only keep
+        // another issue's check waiting.
+        let simulators = step.def.simulators.unwrap_or(1) as usize;
+        let simulators = if red { simulators.min(new.len()) } else { simulators };
         let mut held = Vec::new();
         let mut env: Vec<(String, String)> = self.device_env();
         for name in &wanted {
@@ -2054,8 +2059,10 @@ impl Run<'_> {
             let mut slots = vec![slot];
             if name == "simulator" {
                 // A check that can use several simulators also takes the
-                // ones that are free now, without waiting for more.
-                while slots.len() < step.def.simulators.unwrap_or(1) as usize {
+                // ones that are free now, without waiting for more. They are
+                // all this Mac's own: only the full run's flows runner
+                // borrows a lent Mac.
+                while slots.len() < simulators {
                     let Some((extra, slot)) = lock::try_slot(&self.home, name, size, Some(&who), &slots)? else { break };
                     held.push(extra);
                     slots.push(slot);
@@ -2120,8 +2127,11 @@ impl Run<'_> {
                 stderr,
                 timeout,
                 env: env.clone(),
-                // Only `device_env` sets it, so a device without simulators runs with none.
-                unset: vec!["FACTORY_SIMULATOR".to_string()],
+                // Only `device_env` sets the simulator, so a device without
+                // simulators runs with none. Only the full run gets a flows
+                // runner, so no other check, such as red, can hand its flows
+                // to a lent Mac, whatever this process was started with.
+                unset: vec!["FACTORY_SIMULATOR".to_string(), "FACTORY_FLOWS_RUNNER".to_string()],
             })
         };
         let mut outcome = run(&command, &stdout, &stderr)?;
