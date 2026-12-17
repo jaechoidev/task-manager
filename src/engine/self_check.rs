@@ -28,7 +28,9 @@
 //! A self-check runs only a change the engine would accept after the call:
 //! git history untouched, nothing in `.maestro/`, nothing outside the issue's
 //! scope. So it never runs a `verify.sh` the agent edited, unless the scope
-//! allows that edit and verify would run it as well.
+//! allows that edit and verify would run it as well. In a conflict round with
+//! the base branch the conflicted files may change, wherever they are, and
+//! nothing else may.
 
 use super::agent;
 use super::lock;
@@ -418,8 +420,13 @@ impl Run<'_> {
                 flows.iter().map(|flow| format!("`{flow}`")).collect::<Vec<_>>().join(", ")
             )
         };
+        let accepted = if self.conflict_left.is_some() {
+            "It checks only a change the engine would accept in this round: the conflicted files, and nothing else."
+        } else {
+            "It checks only a change the engine would accept: nothing in `.maestro/` and nothing outside the scope."
+        };
         format!(
-            "Your sandbox can't build the app, run the unit tests or start a simulator. The engine can. Call the `self_check` tool, and the engine checks your work as it is now, outside your sandbox: it runs `{command}` on one of this Mac's simulators, which builds the app, runs the unit tests, then runs the flows. It answers in the same call, after some minutes, with how it went and the end of its output.\n\n{which}\n- You may ask at most {MAX_SELF_CHECKS_PER_CALL} times in this call. A request that finds no free simulator doesn't count: try again later, or hand over.\n- It checks only a change the engine would accept: nothing in `.maestro/` and nothing outside the scope.\n\nIf you changed code or tests, ask for a self-check before you hand over, so a broken build, a failing test or a failing flow is caught now and not in a later round. Fix what it finds. Set `verify_ran` to what your last self-check said, `passed` or `failed`, or to `not_run` if you asked for none. The engine runs verify again after you finish, and that run is the one that counts."
+            "Your sandbox can't build the app, run the unit tests or start a simulator. The engine can. Call the `self_check` tool, and the engine checks your work as it is now, outside your sandbox: it runs `{command}` on one of this Mac's simulators, which builds the app, runs the unit tests, then runs the flows. It answers in the same call, after some minutes, with how it went and the end of its output.\n\n{which}\n- You may ask at most {MAX_SELF_CHECKS_PER_CALL} times in this call. A request that finds no free simulator doesn't count: try again later, or hand over.\n- {accepted}\n\nIf you changed code or tests, ask for a self-check before you hand over, so a broken build, a failing test or a failing flow is caught now and not in a later round. Fix what it finds. Set `verify_ran` to what your last self-check said, `passed` or `failed`, or to `not_run` if you asked for none. The engine runs verify again after you finish, and that run is the one that counts."
         )
     }
 
@@ -576,6 +583,17 @@ impl Run<'_> {
     fn not_checkable(&self) -> Result<Option<String>> {
         if let Some(problem) = self.history_changed("you")? {
             return Ok(Some(problem));
+        }
+        // In a conflict round the conflicted files may change, wherever they
+        // are, and nothing else may.
+        if let Some(left) = &self.conflict_left {
+            let allowed = self.conflict.as_ref().map(|c| c.files.clone()).unwrap_or_default();
+            let changed = git::changed_between(&self.worktree, left, &git::snapshot(&self.worktree)?)?;
+            let other: Vec<String> = changed.into_iter().filter(|f| !allowed.contains(f)).collect();
+            if !other.is_empty() {
+                return Ok(Some(format!("in this conflict round you may change only the files that conflicted, and you changed {}", other.join(", "))));
+            }
+            return Ok(None);
         }
         let changed = git::changed_now(&self.worktree, &self.expected)?;
         let flows: Vec<&String> = changed.iter().filter(|f| f.starts_with(".maestro/")).collect();

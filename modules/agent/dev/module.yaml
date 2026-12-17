@@ -5,6 +5,7 @@ needs: [issue, worktree]
 produces: [commit, head_sha, report]
 prompt: prompt.md
 fix_prompt: fix.md          # used when a failure sends the issue back here
+conflict_prompt: conflict.md  # used when merging the base branch in conflicts
 output_schema: report.schema.json
 access: workspace-write   # may write inside the worktree only; the engine owns git
 timeout_minutes: 30

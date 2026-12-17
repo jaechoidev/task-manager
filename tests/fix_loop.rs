@@ -260,6 +260,35 @@ if grep -q "You are the acceptance writer" "$STUB_DIR/codex.prompt.$n"; then
   echo '{"summary":"taps the element","flows":[".maestro/a.yaml"],"added_ids":[],"notes":"the element must be tappable"}' > "$out"
   exit 0
 fi
+if grep -q "^# The conflicts" "$STUB_DIR/codex.prompt.$n"; then
+  # A conflict round with dev. STUB_CONFLICT says what the developer does
+  # with the files that hold markers.
+  echo conflict >> "$STUB_DIR/codex.roles"
+  cp "$STUB_DIR/codex.prompt.$n" "$STUB_DIR/conflict.prompt"
+  files=$(grep -rlE '^<<<<<<< ' . | sed 's|^\./||')
+  keep_both() { for f in $files; do grep -vE '^(<<<<<<<|=======|>>>>>>>)( |$)' "$f" > "$f.tmp"; mv "$f.tmp" "$f"; done; }
+  notes=""
+  case "$STUB_CONFLICT" in
+    keep-both) keep_both ;;
+    keep-both-and-check)
+      # Asks for a self-check of the resolution before it hands over.
+      keep_both
+      mcp-call "$STUB_DIR/codex.argv.$n" '{"flows":[]}' >> "$STUB_DIR/checks" ;;
+    touches-another) keep_both; echo "// tidied while here" > Sources/Other.swift ;;
+    leaves-markers) ;;
+    cannot-keep) notes="CANNOT KEEP BOTH: dev removed the list this issue adds a row to" ;;
+    takes-theirs)
+      # Keeps only dev's side, and so loses this issue's line.
+      for f in $files; do awk '/^<<<<<<< /{skip=1; next} /^=======$/{skip=0; next} /^>>>>>>> /{next} !skip' "$f" > "$f.tmp"; mv "$f.tmp" "$f"; done ;;
+    keep-both-then-moves)
+      # Keeps both, and meanwhile a third issue merges a line at the same place.
+      keep_both
+      ( cd "$STUB_DIR/elsewhere" && git pull --quiet && awk 'NR==5{print; print "// a third issue"; next}1' Sources/A.swift > A.tmp && mv A.tmp Sources/A.swift && git commit --quiet -am "feat: a third issue" && git push --quiet origin dev ) ;;
+  esac
+  echo '{"thread_id":"stub-session"}'
+  echo "{\"summary\":\"kept both lines\",\"commit_subject\":\"merge\",\"files_changed\":[],\"verify_ran\":\"not_run\",\"notes\":\"$notes\",\"flow_change_request\":null}" > "$out"
+  exit 0
+fi
 echo develop >> "$STUB_DIR/codex.roles"
 mkdir -p Sources
 if [ "$STUB_DEV" = "by-issue" ]; then
@@ -336,6 +365,29 @@ case "$STUB_DEV" in
       ( cd "$STUB_DIR/elsewhere" && echo "from another issue" > Other.txt && git add -A && git commit --quiet -m "feat: another issue" && git push --quiet origin dev )
     else
       echo "// round $n" >> Sources/A.swift
+    fi ;;
+  conflict)
+    # As on BLNK-Tracker-Water #101: this issue adds a line after line 5 of
+    # Sources/A.swift, and meanwhile another issue merges a line at the same
+    # place into dev, so taking dev in conflicts. With STUB_OTHER=moves, the
+    # other issue also moves the file to Shared/, outside the scope, and
+    # this issue's marker goes in a second file too. With STUB_OTHER=deletes,
+    # the other issue deletes the file instead. Later calls are fix rounds,
+    # which put the marker back.
+    if [ "$n" = 1 ]; then
+      awk 'NR==5{print; print "// FIXED by this issue"; next}1' Sources/A.swift > Sources/A.tmp && mv Sources/A.tmp Sources/A.swift
+      file=Sources/A.swift
+      if [ "$STUB_OTHER" = moves ]; then echo "// FIXED as well" > Sources/B.swift; file=Shared/A.swift; fi
+      git clone --quiet "$STUB_DIR/../origin.git" "$STUB_DIR/elsewhere"
+      ( cd "$STUB_DIR/elsewhere"
+        case "$STUB_OTHER" in
+          moves) mkdir -p Shared && git mv Sources/A.swift "$file" ;;
+          deletes) git rm --quiet Sources/A.swift ;;
+        esac
+        if [ -f "$file" ]; then awk 'NR==5{print; print "// another issue"; next}1' "$file" > A.tmp && mv A.tmp "$file"; fi
+        git add -A && git commit --quiet -m "feat: another issue" && git push --quiet origin dev )
+    else
+      echo "// FIXED again in call $n" >> Sources/A.swift
     fi ;;
   commits-itself)
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
@@ -2335,6 +2387,278 @@ fn a_new_attempt_starts_from_dev_as_it_is_now_and_expects_that_commit() {
     assert!(second.contains(&format!("from dev at {}", &dev[..10])), "{text}");
     assert!(!second.contains("merging it in"), "{text}");
     assert!(second.contains("MERGED into dev"), "{text}");
+}
+
+/// A trial whose dev has `Sources/A.swift` with ten numbered lines, for
+/// this issue and another one to add a line to at the same place, and
+/// another file beside it, so that moving A.swift doesn't move the folder.
+fn conflict_trial(name: &str, workflow: &str) -> Trial {
+    let trial = Trial::build(name, workflow, ISSUE_BODY);
+    let repo = trial.dir.join("repo");
+    fs::create_dir_all(repo.join("Sources")).unwrap();
+    fs::write(repo.join("Sources/A.swift"), (1..=10).map(|n| format!("line {n}\n")).collect::<String>()).unwrap();
+    fs::write(repo.join("Sources/App.swift"), "let app = 1\n").unwrap();
+    trial.git(&repo, &["add", "-A"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "seed"]);
+    trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
+    trial
+}
+
+/// Runs issue 7 all the way to its merge. Its developer meets a conflict
+/// with dev, and does what `round` says in its conflict round.
+fn run_conflict(trial: &Trial, round: &str, env: &[(&str, &str)]) -> (Output, String) {
+    let base = [("STUB_DEV", "conflict"), ("STUB_CONFLICT", round), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green")];
+    trial.factory(&[], &base.iter().chain(env).copied().collect::<Vec<_>>())
+}
+
+/// Each row of the steps table as `step verdict module`, oldest first.
+fn step_rows(trial: &Trial) -> Vec<String> {
+    trial
+        .log()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|row| format!("{} {} {}", row["step"].as_str().unwrap(), row["verdict"].as_str().unwrap(), row["module"].as_str().unwrap()))
+        .collect()
+}
+
+/// The commit dev's tip is at on the stand-in origin.
+fn dev_tip(trial: &Trial) -> String {
+    trial.git(&trial.dir.join("origin.git"), &["rev-parse", "dev"])
+}
+
+/// A file as the pushed branch has it.
+fn pushed_file(trial: &Trial, path: &str) -> String {
+    trial.git(&trial.dir.join("origin.git"), &["show", &format!("factory/issue-7-a:{path}")])
+}
+
+/// What a conflict round that does not resolve it leaves: the issue
+/// blocked, the merge undone, nothing pushed or merged.
+fn assert_left_for_a_person(trial: &Trial, text: &str) {
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    let merging = trial.command("git").args(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).current_dir(&worktree).output().unwrap();
+    assert!(!merging.status.success(), "the merge was left in progress: {text}");
+    assert_eq!(trial.git(&worktree, &["diff", "--name-only", "HEAD"]), "", "{text}");
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]), "{text}");
+    assert_eq!(trial.stub("merge.json"), "", "{text}");
+    assert_eq!(trial.stub("codex.count"), "2", "develop, then the one conflict round: {text}");
+}
+
+#[test]
+fn a_conflict_with_dev_is_resolved_by_the_developer_and_merged() {
+    // As on BLNK-Tracker-Water #101 on 2026-12-17: approved, it only had to
+    // merge, and another issue had added a line next to one of its own. The
+    // full run in the merge queue takes dev in, the developer keeps both
+    // lines, and the engine commits the merge, which is checked and merged.
+    let trial = conflict_trial("conflict-resolved", &queued_workflow());
+    let (output, text) = run_conflict(&trial, "keep-both", &[]);
+    assert!(output.status.success(), "{text}");
+    let other = dev_tip(&trial);
+    assert!(text.contains(&format!("full: dev moved to {}, merging it in conflicts in A.swift: the developer resolves them", &other[..10])), "{text}");
+    assert!(text.contains("conflict: codex call, attempt 1, continuing its session"), "{text}");
+    assert!(text.contains("develop: conflict round, resolved 1 file\n"), "{text}");
+    assert!(text.contains("\"merge: dev into factory/issue-7-a\""), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // The round is not a fix round.
+    assert!(!text.contains("fix round"), "{text}");
+
+    // The same developer, in its own session, got a short brief.
+    assert_eq!(trial.stub("codex.roles"), "develop\nconflict");
+    assert!(trial.stub("codex.args.2").starts_with("exec resume stub-session"), "{}", trial.stub("codex.args.2"));
+    let brief = trial.stub("conflict.prompt");
+    for expected in [format!("`dev` at `{other}`"), "- `Sources/A.swift`".to_string(), "both sides' intent is kept".to_string(), "Change nothing outside the conflict hunks".to_string(), "Do not run git commands".to_string(), "`CANNOT KEEP BOTH:`".to_string()] {
+        assert!(brief.contains(&expected), "no {expected:?} in {brief}");
+    }
+
+    // The engine's merge commit holds both lines and no marker, and is what merged.
+    assert_eq!(trial.pushed(), vec!["feat(a): attempt 1", "merge: dev into factory/issue-7-a"]);
+    assert!(pushed_file(&trial, "Sources/A.swift").contains("line 5\n// FIXED by this issue\n// another issue\nline 6"), "{}", pushed_file(&trial, "Sources/A.swift"));
+    assert_eq!(trial.git(&trial.dir.join("origin.git"), &["rev-parse", "factory/issue-7-a^2"]), other);
+    assert_eq!(trial.json("merge.json")["sha"].as_str().unwrap(), trial.pushed_head());
+
+    // Verify ran on the merge commit before the full run, which ran once.
+    // dev's line now sits next to the issue's own, so that change was
+    // reviewed again.
+    assert_eq!(full_and_scoped_runs(&trial), (1, 2), "{text}");
+    assert_eq!(trial.stub("claude.count"), "2", "{text}");
+
+    // The round has rows of its own, and the pull request says what happened.
+    let rows = step_rows(&trial);
+    for row in ["full conflict engine/full", "conflict replied agent/dev", "conflict-files pass engine/conflict-files", "conflict-markers pass engine/conflict-markers", "full resolved engine/full"] {
+        assert!(rows.contains(&row.to_string()), "no {row} in {rows:?}");
+    }
+    let body = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(body.contains(&format!("Conflict with `dev`: merging it in at `{}` conflicted in `Sources/A.swift`. The developer resolved it in `", &other[..10])), "{body}");
+    assert!(!body.contains("Conflict round: the developer also resolved"), "{body}");
+}
+
+#[test]
+fn a_conflict_outside_the_scope_may_change_that_file_and_nothing_else() {
+    // dev moved Sources/A.swift to Shared/, outside the scope, and added its
+    // line next to this issue's. The round may change Shared/A.swift, and
+    // the developer's self-check accepts that change.
+    let trial = conflict_trial("conflict-outside", &queued_workflow());
+    let (output, text) = run_conflict(&trial, "keep-both-and-check", &[("STUB_OTHER", "moves")]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("merging it in conflicts in A.swift: the developer resolves them"), "{text}");
+    let brief = trial.stub("conflict.prompt");
+    assert!(brief.contains("- `Shared/A.swift`") && brief.contains("It checks only a change the engine would accept in this round: the conflicted files, and nothing else."), "{brief}");
+
+    // The self-check ran on the resolution.
+    let answers = checks(&trial);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answer_text(&answers[0]).starts_with("Self-check 1 of 3 passed"), "{}", answer_text(&answers[0]));
+    assert!(text.contains("conflict: self-check 1 of 3 passed"), "{text}");
+
+    assert!(text.contains("MERGED into dev"), "{text}");
+    assert!(pushed_file(&trial, "Shared/A.swift").contains("line 5\n// FIXED by this issue\n// another issue\nline 6"), "{text}");
+    let body = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(body.contains("Conflict round: the developer also resolved conflicts with `dev` in `Shared/A.swift`, outside the scope, and changed nothing else"), "{body}");
+}
+
+#[test]
+fn a_conflict_round_that_changes_another_file_goes_to_a_person() {
+    let trial = conflict_trial("conflict-another", &github_workflow(2));
+    let (output, text) = run_conflict(&trial, "touches-another", &[]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("sync: the conflict round did not resolve it, conflict-files gate: the developer changed files that did not conflict: Sources/Other.swift"), "{text}");
+    assert!(text.contains("FAILED at sync") && text.contains("merging it in conflicts in: Sources/A.swift. The developer's conflict round did not resolve it") && text.contains("A person resolves this"), "{text}");
+    assert!(step_rows(&trial).contains(&"conflict-files fail engine/conflict-files".to_string()));
+    assert_left_for_a_person(&trial, &text);
+}
+
+#[test]
+fn a_conflict_round_that_leaves_markers_goes_to_a_person() {
+    let trial = conflict_trial("conflict-markers", &github_workflow(2));
+    let (output, text) = run_conflict(&trial, "leaves-markers", &[]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("conflict-markers gate: conflict markers are left in Sources/A.swift"), "{text}");
+    assert!(step_rows(&trial).contains(&"conflict-markers fail engine/conflict-markers".to_string()));
+    assert_left_for_a_person(&trial, &text);
+}
+
+#[test]
+fn a_developer_that_cant_keep_both_sides_leaves_it_to_the_judgment() {
+    let workflow = format!("{}judgment: {{ module: judgment/stuck, vendor: claude }}\n", github_workflow(2));
+    let trial = conflict_trial("conflict-sides", &workflow);
+    let (output, text) = run_conflict(&trial, "cannot-keep", &[]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("conflict-sides gate: the developer says the two sides can't both be kept. Its notes: CANNOT KEEP BOTH: dev removed the list"), "{text}");
+    assert!(text.contains("judgment: escalate"), "{text}");
+    // The judgment saw why, and the round in the run's history.
+    let judged = trial.stub("judge.prompt.1");
+    assert!(judged.contains("stopped at the `sync` step") && judged.contains("The developer's conflict round did not resolve it") && judged.contains("CANNOT KEEP BOTH: dev removed the list"), "{judged}");
+    assert!(judged.contains("conflict (codex): replied") && judged.contains("conflict-sides: fail"), "{judged}");
+    assert_left_for_a_person(&trial, &text);
+}
+
+#[test]
+fn a_conflict_without_markers_goes_to_a_person_without_a_round() {
+    // dev deleted the file this issue changed. Nothing in the file marks the
+    // conflict, so no marker check could show the developer resolved it.
+    let trial = conflict_trial("conflict-deleted", &github_workflow(2));
+    let (output, text) = run_conflict(&trial, "keep-both", &[("STUB_OTHER", "deletes")]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("FAILED at sync") && text.contains("There is no conflict round for it: Sources/A.swift holds no conflict markers") && text.contains("A person resolves this"), "{text}");
+    assert_eq!(trial.stub("codex.roles"), "develop", "{text}");
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert!(!trial.command("git").args(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).current_dir(&worktree).output().unwrap().status.success(), "{text}");
+    assert_eq!(trial.git(&worktree, &["status", "--porcelain"]), "", "{text}");
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]), "{text}");
+}
+
+#[test]
+fn a_conflict_in_a_flow_goes_to_a_person_without_a_round() {
+    // dev took the path of the flow this issue adds. Flows are a person's
+    // to change, so no conflict round touches them.
+    let workflow = format!("{WORKFLOW_WITH_ACCEPTANCE}github:\n  review_check: review\n");
+    let trial = Trial::build("conflict-flow", &workflow, ISSUE_WITH_FLOW);
+    let env = [("STUB_DEV", "id-base-takes-the-flow"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green")];
+    let (output, text) = trial.factory(&[], &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("merging it in conflicts in a.yaml, and .maestro/a.yaml is a file developers may not change: a person resolves this"), "{text}");
+    assert!(
+        text.contains("FAILED at sync") && text.contains("There is no conflict round for it: .maestro/a.yaml is a file developers may not change (flows, skills, workflows or factory.yaml). A person resolves this"),
+        "{text}"
+    );
+    // No conflict call: the developer was called once, to develop.
+    assert_eq!(trial.stub("codex.roles"), "develop", "{text}");
+    assert!(!step_rows(&trial).iter().any(|row| row.starts_with("conflict ")), "{:?}", step_rows(&trial));
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert!(!trial.command("git").args(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).current_dir(&worktree).output().unwrap().status.success(), "{text}");
+    assert_eq!(trial.git(&worktree, &["status", "--porcelain"]), "", "{text}");
+    assert_eq!(trial.json("labels-7.json")["labels"], serde_json::json!(["blocked"]), "{text}");
+}
+
+#[test]
+fn a_resolution_that_fails_verify_goes_back_to_the_developer() {
+    // The developer keeps only dev's side, which loses this issue's marker.
+    // Verify fails on the merge commit, and that is an ordinary fix round.
+    let trial = conflict_trial("conflict-verify", &github_workflow(2));
+    let (output, text) = run_conflict(&trial, "takes-theirs", &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("develop: conflict round, resolved 1 file"), "{text}");
+    assert!(text.contains("fix round 1 of 3: back to develop after verify failed"), "{text}");
+    let prompt = trial.stub("codex.prompt.3");
+    assert!(prompt.contains("at the `verify` step") && prompt.contains("Sources/A.swift lacks the FIXED marker"), "{prompt}");
+    assert_eq!(trial.pushed(), vec!["feat(a): attempt 1", "merge: dev into factory/issue-7-a", "feat(a): attempt 3"]);
+    assert!(text.contains("passed after 1 fix round(s)") && text.contains("MERGED into dev"), "{text}");
+}
+
+#[test]
+fn a_second_conflict_in_the_same_merge_goes_to_a_person() {
+    // While the developer resolves the first conflict, a third issue merges
+    // a line at the same place, so taking dev in conflicts again.
+    let trial = conflict_trial("conflict-twice", &github_workflow(2));
+    let (output, text) = run_conflict(&trial, "keep-both-then-moves", &[]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("develop: conflict round, resolved 1 file"), "{text}");
+    assert!(text.contains("FAILED at sync") && text.contains("This is a second conflict: the attempt had its one conflict round already, at sync at"), "{text}");
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert_eq!(trial.git(&worktree, &["log", "-1", "--format=%s"]), "merge: dev into factory/issue-7-a", "{text}");
+    assert_left_for_a_person(&trial, &text);
+}
+
+#[test]
+fn an_interrupted_conflict_round_starts_over_on_the_same_commits() {
+    let trial = conflict_trial("conflict-resume", &github_workflow(2));
+    let mark = trial.dir.join("stub/crash");
+    let cut = [("FACTORY_TEST_CRASH_AT", "conflict"), ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap())];
+    let (output, text) = run_conflict(&trial, "keep-both", &cut);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    // Cut off once the developer had answered: the merge is still in
+    // progress, and the round is in the run's state with both sides.
+    let other = dev_tip(&trial);
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    let ours = trial.git(&worktree, &["rev-parse", "HEAD"]);
+    assert_eq!(trial.git(&worktree, &["rev-parse", "MERGE_HEAD"]), other);
+    let progress: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_folder(&trial).join("progress.json")).unwrap()).unwrap();
+    assert_eq!(progress["names"][progress["index"].as_u64().unwrap() as usize], "sync");
+    let conflict = &progress["conflict"];
+    assert_eq!((conflict["step"].as_str(), conflict["theirs"].as_str(), conflict["ours"].as_str()), (Some("sync"), Some(other.as_str()), Some(ours.as_str())), "{progress}");
+    assert_eq!(conflict["files"], serde_json::json!(["Sources/A.swift"]));
+    assert!(conflict["merged"].is_null(), "{progress}");
+
+    // dev moves on meanwhile. The round starts over on the commit it was
+    // merging, and the later commit comes in after it.
+    let elsewhere = trial.dir.join("stub/elsewhere");
+    trial.git(&elsewhere, &["pull", "--quiet"]);
+    fs::write(elsewhere.join("Other.txt"), "from a third issue\n").unwrap();
+    trial.git(&elsewhere, &["add", "-A"]);
+    trial.git(&elsewhere, &["commit", "--quiet", "-m", "feat: a third issue"]);
+    trial.git(&elsewhere, &["push", "--quiet", "origin", "dev"]);
+    let third = dev_tip(&trial);
+
+    let (output, text) = run_conflict(&trial, "keep-both", &cut);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'sync'"), "{text}");
+    assert!(text.contains(&format!("sync: picking up the conflict round, merging dev at {} in again", &other[..10])), "{text}");
+    assert!(text.contains("develop: conflict round, resolved 1 file"), "{text}");
+    assert!(text.contains(&format!("sync: dev moved to {}, merging it in", &third[..10])), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // The developer answered the round twice: before the cut, and after it.
+    assert_eq!(trial.stub("codex.roles"), "develop\nconflict\nconflict");
+    assert_eq!(trial.pushed(), vec!["feat(a): attempt 1", "merge: dev into factory/issue-7-a", "merge: dev into factory/issue-7-a"]);
+    assert!(!pushed_file(&trial, "Sources/A.swift").contains("<<<<<<<"), "{text}");
 }
 
 #[test]

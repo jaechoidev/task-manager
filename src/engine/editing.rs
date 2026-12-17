@@ -284,8 +284,9 @@ mod tests {
         assert_eq!(parse_with(&files, &text).unwrap().steps[2].module, "agent/strict-review");
         // A built-in's own name starts an override of it, with every file.
         let overridden = scaffold("agent/dev", None).unwrap();
-        assert_eq!(overridden.len(), 4);
+        assert_eq!(overridden.len(), 5);
         assert!(overridden[0].1.starts_with("name: dev\n"));
+        assert!(overridden.iter().any(|(p, t)| p == "modules/agent/dev/conflict.md" && t.contains("{{conflicts}}")));
         assert_eq!(scaffold("judgment/careful", None).unwrap().len(), 3);
     }
 

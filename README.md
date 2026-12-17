@@ -146,7 +146,7 @@ The rest of the body repeats the same data as markdown for people.
    - **review**: one read-only agent call, by a different vendor from the developer. Only the changes it asks for send the issue back. Checks only a person can do and suggestions go in the pull request: see [What a review's items count as](#what-a-reviews-items-count-as). A gap it finds already on the base branch, outside the scope, is filed as an issue of its own: see [Follow-ups](#follow-ups).
    - **full**: the repo's plain `./verify.sh`, once, after the review approves. It runs every flow, split across up to three free simulators. A flow that fails runs once more first, and a failure that stands goes back to the developer like any other.
 3. The engine's own steps, which are not in `factory.yaml`:
-   - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was. Under a scoped workflow with a `github` block, the full run, the pull request and the merge hold the project's merge lock, so the full run happens once per merge on the latest base branch. If taking the base branch in there changes the issue's own change, the run lets the lock go and goes back for a round and a review. A run with `--no-pr` or `--no-merge` doesn't queue.
+   - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was. Under a scoped workflow with a `github` block, the full run, the pull request and the merge hold the project's merge lock, so the full run happens once per merge on the latest base branch. If taking the base branch in there changes the issue's own change, the run lets the lock go and goes back for a round and a review. A run with `--no-pr` or `--no-merge` doesn't queue. When taking it in conflicts, here, at the full run or at the merge, the developer resolves the conflict in a conflict round: see [Conflicts with the base branch](#conflicts-with-the-base-branch).
    - **pr**: push, and open the pull request with the verified commit, the flows, the verify result and the review verdict in its body.
    - **github**: wait for the checks and the review on the pull request's head commit.
    - **merge**: merge at exactly that commit, then delete the branch and the worktree.
@@ -182,6 +182,7 @@ What the engine does itself, and no workflow file can turn off:
 - Only the engine commits, pushes and opens pull requests. Agents are confined to the worktree and get no git or network commands. See "How agents are confined".
 - After acceptance: the writer must have written exactly the flow files the issue names as new, and nothing else. A flow may use only plain Maestro commands: no AI commands and no scripts. Every ID a flow looks for must be in the issue's list, declared by the writer as added, or already in the code.
 - After develop: git history must be untouched, `.maestro/` must be untouched, every changed file must be inside the issue's scope, and every accessibility ID must appear as a string literal somewhere in the app's code. An ID an earlier issue made on a screen outside the scope, such as a tab bar, counts where it is.
+- After a conflict round: git history must be untouched with the merge still in progress, only the conflicted files may have changed, and no conflict marker may be left in them.
 - After every step: the branch must still be at the engine's latest commit, with a clean tree.
 - The reviewer must name the commit it judged, and it must be that commit.
 - Agent output must match its JSON schema. One retry, then the step fails.
@@ -245,9 +246,36 @@ A failure the developer can fix sends the issue back to the dev step. The develo
 
 The rounds are limited: 3 by default, set with `limits.fix_rounds` in `factory.yaml`, 5 at most. The limit is shared by every failure before the pull request. Failures found on GitHub have their own limit. When the rounds run out, the run stops and the issue is labelled `blocked`.
 
+A conflict with the base branch is not a fix round and doesn't count against `fix_rounds`: see [Conflicts with the base branch](#conflicts-with-the-base-branch). A failure after it, such as verify failing on the merge commit, is an ordinary fix round.
+
 Some failures are never retried, because another attempt would not help: an agent whose reply is unusable twice, a developer who changes no files, a check that times out or exits 75 to say it couldn't run, a reviewer who names the wrong commit, and any change to git history.
 
 Later reviews see what the earlier review asked for, and are told not to raise new matters of taste.
+
+### Conflicts with the base branch
+
+The engine takes the base branch in at sync, at the full run in the merge queue, and at the merge. When that merge conflicts, it doesn't stop at once. It leaves the merge in progress in the worktree, conflict markers and all, records the conflicted files and both commits in `progress.json`, and gives the developer one conflict round:
+
+- **Who.** The developer continues its own session, with the same provider and model. It gets a short brief, `conflict.md` in `agent/dev`: the base commit being merged in, the conflicted files, and the rule. It resolves every conflict so that both sides' intent is kept, changes nothing outside the conflict hunks, runs no git command, and starts `notes` with `CANNOT KEEP BOTH:` when the two sides can't both be kept. Where the workflow offers a [self-check](#the-developers-self-check), the round has one too, so the developer can see the result still builds.
+- **What may change.** The conflicted files, even outside the issue's scope, and nothing else.
+- **What the engine checks.** Git history untouched with the merge still in progress, no file changed but the conflicted ones, and no conflict marker left in them. Then it commits the merge in its usual style, `merge: <base> into <branch>`, with both parents.
+- **Then.** As after any new commit, every step after develop runs again: verify first, then the review, which is skipped when the issue's own change is the one already approved, then the full run, the pull request, GitHub and the merge. A failure there is an ordinary fix round, with its feedback.
+- **Limits.** One conflict round per attempt. It is not a fix round. Like a clean merge, it counts as one of the 3 times the base branch may move in a run.
+- **When it goes to a person.** The developer says the two sides can't both be kept, changes another file, leaves markers, gives no usable answer or touches git, or a second conflict appears before the issue merges. A conflict in a file that holds no markers, as a binary file or one that one side deleted, gets no round at all, since nothing could show it resolved. Nor does a conflict in a file developers may not change: a flow in `.maestro/`, a skill or setting in `.claude/`, a workflow in `.github/`, or `factory.yaml`. The merge is undone, the reason goes in the log, and the run stops at the step that took the base branch in, for the judgment or a person, as before conflict rounds.
+
+The log says, for example:
+
+```
+  full: dev moved to 691e4a87a9, merging it in conflicts in HomeView.swift, PickingJar.swift: the developer resolves them
+  conflict: codex call, attempt 1, continuing its session
+  conflict: replied in 85 s
+  develop: conflict round, resolved 2 files
+  committed 3f2a9c1d0e "merge: dev into factory/issue-101-settings-list"
+```
+
+The steps table has the call as a row named `conflict`, of kind `agent`, with the developer's module. The engine's checks are gates named `conflict-files`, `conflict-markers` and `conflict-sides`, and the step that took the base branch in has a row `conflict` when the merge conflicted and `resolved` once it is committed. The pull request lists the round under "For a human to check", and names any conflicted file outside the scope under "Verification".
+
+A repository with its own copy of `agent/dev` gets the built-in brief until its `module.yaml` names one with `conflict_prompt`.
 
 ### What a review's items count as
 
@@ -316,7 +344,7 @@ A green check is not an approval. The review workflow posts a comment whose firs
 
 A GitHub fix round is a full round: the developer continues its session, then verify and the local review run again, and only then is the new commit pushed. GitHub rounds have their own limit, separate from `fix_rounds`.
 
-If the default branch moves during a run, the engine merges it into the issue's branch, which makes a commit nothing has judged, so verify, the local review and GitHub all run again. It uses a merge, not a rebase, so it never force-pushes. A conflict stops the run for a person. This may happen 3 times in one run.
+If the default branch moves during a run, the engine merges it into the issue's branch, which makes a commit nothing has judged, so verify, the local review and GitHub all run again. It uses a merge, not a rebase, so it never force-pushes. A conflict goes to the developer for one conflict round, see [Conflicts with the base branch](#conflicts-with-the-base-branch). This may happen 3 times in one run.
 
 ### When GitHub doesn't answer
 
@@ -349,11 +377,11 @@ The developer's sandbox blocks the build, the unit tests and the simulator. Even
 - **What it runs.** The workflow's check of the issue's flows, as `check/verify-flows` defines it: `./verify.sh --only <flows>` on the worktree as it is, which builds the app, runs the unit tests, then runs the flows. With no `flows`, it runs the flows verify would run: the issue's own, and those a failed full run carried. The developer may name some of them, by path or file name, or an empty list to only build and run the unit tests. A name that is none of the issue's flows is refused, so nothing but the engine's own paths reaches the command. A check has the same timeout as that step.
 - **The simulator.** A check takes one slot of this Mac's `simulator` pool, the pool verify uses, and lets it go as soon as the check ends. When no slot is free within 2 minutes, the answer says so, to try again later or hand over, and the request does not count. A check never uses a lent Mac: it gets no flows runner.
 - **The cap.** At most 3 checks per call, `MAX_SELF_CHECKS_PER_CALL` in `src/engine/self_check.rs`. A fourth request is answered that the cap is reached. Each call of the step has its own three, a fix round's call too.
-- **Only a change the engine would accept.** A check runs only when git history is untouched, nothing in `.maestro/` changed and every changed file is inside the issue's scope. So it never runs a `verify.sh` the developer edited, unless the scope allows that edit, and then verify runs it too. The checks run code the developer wrote, such as its unit tests, outside the sandbox, as verify does after the call.
+- **Only a change the engine would accept.** A check runs only when git history is untouched, nothing in `.maestro/` changed and every changed file is inside the issue's scope. So it never runs a `verify.sh` the developer edited, unless the scope allows that edit, and then verify runs it too. In a conflict round, it runs when only the conflicted files changed, wherever they are. The checks run code the developer wrote, such as its unit tests, outside the sandbox, as verify does after the call.
 - **What is kept.** One line per check in the run's log, such as `develop: self-check 1 of 3 failed in 101 s, exit code 1` or `develop: self-check 2 of 3 passed in 94 s`. Its output next to the call's own files, as `<call>.self-check-<n>.stdout.log` and `.stderr.log`. A row in the steps table named `self-check`, of kind `check`, with the check's module, the check's number as its attempt, and `pass`, `fail` or `stopped`. A check still running when the call ends is stopped.
 - **The prompt.** The `agent/dev` prompt and fix prompt have a section, "Checking your work", filled in from `{{self_check}}`: how to ask, what it runs, the cap, and to ask before handing over a change to code or tests. A repository with its own copy of `agent/dev` still gets the tool, with its description, but gets the section only once it adds `{{self_check}}`. A workflow without a check of the issue's flows offers no self-check, and the section says, as before, that the developer may try `./verify.sh` itself.
 
-Verify, review and the full run still run after the developer hands over, and they decide. Nothing outside develop gets a self-check.
+Verify, review and the full run still run after the developer hands over, and they decide. Nothing but develop and its conflict round gets a self-check.
 
 ### Accessibility IDs
 
@@ -402,6 +430,8 @@ Code decides what an answer may do:
 - `retry` and `switch-vendor` are refused once the issue has used its new attempts. The LLM can't grant itself more.
 - A split goes through the same validator as a plan written by a person. An invalid one goes back to the LLM once, with the validator's errors.
 - No action skips a check. A new attempt goes through every gate again. The one check it may leave out is red, for kept flows that already failed on the same base commit.
+
+A conflict with the base branch that the developer's [conflict round](#conflicts-with-the-base-branch) did not resolve reaches the judgment as a failure of the step that took the base branch in, with why: the developer's `CANNOT KEEP BOTH:` notes, the files it should not have changed, the files with markers left, or that it was a second conflict, one without markers or one in a file developers may not change. The record it gets shows the round as the `conflict` call and its gates.
 
 The judgment sees each item of the review with what it [counts as](#what-a-reviews-items-count-as), and the review's [follow-ups](#follow-ups). Its prompt says only a change blocks and the engine files follow-ups by itself, so a follow-up, a person check or a suggestion alone is no reason to escalate.
 
@@ -739,6 +769,7 @@ Before each step the engine writes what the run knows to `progress.json` in the 
 
 - The worktree is put back to the engine's last commit. Whatever the interrupted step left half done is discarded, because that step runs again from its start.
 - Steps that finished are not repeated. A run cut off while waiting on GitHub goes back to waiting, with the same pull request.
+- A run cut off during a conflict round merges the same base commit into the same branch commit again, and the round starts over. A later move of the base branch comes in after it.
 - `--restart` starts over, when nothing was pushed yet.
 - A workflow whose steps changed since can't be picked up.
 - A run whose labels now pick another device than the one it started on isn't picked up either. It stops before any step and is labelled `blocked`, as for an unlisted device. `factory retry` starts it over on the new device, or putting the label back lets it pick up. A run from before devices recorded none, and picks up as before.
