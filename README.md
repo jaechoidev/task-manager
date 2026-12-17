@@ -915,7 +915,7 @@ The full run of a scoped workflow also gets `FACTORY_FLOWS_RUNNER`, a program th
 
 When the full run fails, the engine reads the flows that failed from the JUnit report `verify.sh` leaves at `build/verify/report.xml`. It removes that file before every check that runs every flow, so it never reads an earlier check's report. Those flows are carried: they join every later round's `--only` list, after the issue's own, until a full run passes. A flow that passed on its rerun isn't among them. A restart keeps them. A failure that leaves no report, such as a failed build, carries none. A workflow on `check/verify` carries nothing, since its rounds already run every flow.
 
-The template repo's `verify.sh` does all three for an Xcode project and an iOS simulator. It runs the unit tests only when `Tests/` has a Swift file, one at a time so they stay on the first slot's simulator, and never with `--red`. With more than one simulator, plain `./verify.sh` installs the app on each and splits the flows with `maestro test --shard-split`. It needs Maestro and Java 17 or newer:
+The template repo's `verify.sh` does all three for an Xcode project and an iOS simulator. It runs the unit tests only when `Tests/` has a Swift file, one at a time so they stay on the first slot's simulator, and never with `--red`. With more than one simulator, plain `./verify.sh` installs the app on each and splits the flows with `maestro test --shard-split`. Its `--red` still runs on the first simulator only: [docs/template/verify-red-speedup.md](docs/template/verify-red-speedup.md) has the change that splits red's flows too and skips a macOS build there. It needs Maestro and Java 17 or newer:
 
 ```bash
 brew trust --formula mobile-dev-inc/tap/maestro
