@@ -34,7 +34,7 @@ Attempt {{attempt}} stopped at the `{{failed_step}}` step:
 
 {{review}}
 
-Follow-ups, when the verdict lists any, are gaps the review found already on the base branch, in files outside this issue's scope. The engine files each one as an issue of its own, and none holds this issue back. Don't escalate only for a follow-up.
+Each item of the verdict says what it counts as. Of those, only a `change` holds the issue back. A `person check` goes to a person and a `suggestion` is a note, and neither blocks. Follow-ups, when the verdict lists any, are gaps the review found already on the base branch, in files outside this issue's scope. The engine files each one as an issue of its own, and none holds this issue back. Don't escalate only for a follow-up, a person check or a suggestion.
 
 ## Earlier attempts and decisions
 

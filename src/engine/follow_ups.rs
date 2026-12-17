@@ -151,26 +151,6 @@ pub fn request(found: &FollowUp, why: &str) -> String {
     format!("{text} The reviewer offered this as a follow-up, and it is a change for this issue: {why}.")
 }
 
-/// Whether a criterion line says the criterion is unmet.
-pub fn unmet(criterion: &str) -> bool {
-    criterion.to_lowercase().contains("unmet")
-}
-
-/// Whether a review approves once its follow-ups are checked. A follow-up
-/// that failed the check is a change request, so nothing approves with one.
-/// A review that asked for changes approves when the follow-ups that held
-/// were all it asked for, and it marked no criterion unmet.
-pub fn approves(verdict: &str, items: &[String], criteria: &[String], held: usize, failed: usize) -> bool {
-    if failed > 0 {
-        return false;
-    }
-    match verdict {
-        "approve" => true,
-        "changes" => held > 0 && items.iter().all(|item| item.trim().is_empty()) && !criteria.iter().any(|c| unmet(c)),
-        _ => false,
-    }
-}
-
 /// What every follow-up's body says about where it came from. A retry finds
 /// the issue it filed before by this and the title.
 pub fn found_by(issue: u64) -> String {
@@ -311,26 +291,6 @@ mod tests {
         let found = finding(&["`./Shared/Health/HealthSync.swift:103-121`", " Shared/Health/ ", ""]);
         assert_eq!(found.paths(), vec!["Shared/Health/HealthSync.swift", "Shared/Health"]);
         assert_eq!(found.places(), "`Shared/Health/HealthSync.swift:103-121`, `Shared/Health:103-121`");
-    }
-
-    #[test]
-    fn only_follow_ups_that_held_let_a_review_approve() {
-        let none: &[String] = &[];
-        let met = strings(&["Tap-only permissions met at Sources/UI/Settings/SettingsSheet.swift:93"]);
-        let unmet_one = strings(&["Tap-only permissions unmet: Shared/Health/HealthSync.swift:112 asks on a synced preference"]);
-        // Asked for changes, and a follow-up was all it asked for.
-        assert!(approves("changes", none, &met, 1, 0));
-        assert!(approves("changes", &strings(&[" "]), &met, 1, 0));
-        // A criterion it marked unmet, a change it asked for, or a follow-up
-        // that failed the check still sends the issue back.
-        assert!(!approves("changes", none, &unmet_one, 1, 0));
-        assert!(!approves("changes", &strings(&["Sources/A.swift: rename it"]), &met, 1, 0));
-        assert!(!approves("changes", none, &met, 1, 1));
-        assert!(!approves("approve", none, &met, 0, 1));
-        // Changes with nothing at all to show for it are not an approval.
-        assert!(!approves("changes", none, &met, 0, 0));
-        assert!(approves("approve", none, &unmet_one, 2, 0));
-        assert!(!approves("maybe", none, &met, 1, 0));
     }
 
     #[test]

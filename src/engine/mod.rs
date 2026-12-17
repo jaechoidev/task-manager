@@ -29,6 +29,7 @@ pub mod providers_edit;
 pub mod qualify;
 pub mod queue;
 pub mod remote;
+pub mod review_items;
 pub mod rounds;
 pub mod self_check;
 pub mod shards;
@@ -44,6 +45,7 @@ use crate::gh;
 use anyhow::{anyhow, bail, Context, Result};
 use issue::Issue;
 use providers::Candidate;
+use review_items::Kind as ItemKind;
 use rounds::{End, Feedback, Limits, Outcome, Start, Used};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -222,12 +224,27 @@ struct Verdict {
     #[serde(default)]
     criteria: Vec<String>,
     summary: String,
-    items: Vec<String>,
+    /// Each a change, a person check or a suggestion. Plain text from a
+    /// reviewer module that doesn't mark them.
+    items: Vec<review_items::Item>,
     /// Problems already on the base branch, in files outside the issue's
     /// scope that the change doesn't touch. The engine checks each one. Empty
     /// from a reviewer module that doesn't ask for them.
     #[serde(default)]
     follow_ups: Vec<follow_ups::FollowUp>,
+}
+
+impl Verdict {
+    /// The texts of the items that count as `kind`, in order.
+    fn of(&self, kind: ItemKind) -> Vec<String> {
+        self.items.iter().filter(|item| item.sort(&self.verdict).0 == kind).map(|item| item.text().to_string()).collect()
+    }
+
+    /// Every item as one line with what it counts as, for an agent that
+    /// reads the record.
+    fn lines(&self) -> Vec<String> {
+        self.items.iter().map(|item| item.line(&self.verdict)).collect()
+    }
 }
 
 /// What a step left on disk, for the request log.
@@ -1256,7 +1273,7 @@ impl Run<'_> {
             .collect();
         let fixes: Vec<String> = self.fixes.iter().map(|f| format!("`{}` failed: {} Fixed in \"{}\"", f.from, f.why, f.subject)).collect();
         let review = match &self.review {
-            Some((vendor, verdict)) => format!("{} by {vendor}: {}\n{}{}", verdict.verdict, verdict.summary.trim(), bullets(&verdict.items, false), self.follow_ups_note()),
+            Some((vendor, verdict)) => format!("{} by {vendor}: {}\n{}{}", verdict.verdict, verdict.summary.trim(), bullets(&verdict.lines(), false), self.follow_ups_note()),
             None => "No review ran.".to_string(),
         };
         let mut values = self.issue_values();
@@ -2145,7 +2162,7 @@ impl Run<'_> {
                     Some(earlier) => format!(
                         "An earlier commit, `{}`, was reviewed and these changes were asked for. The developer has worked on them since. Check each one, and don't ask for something new that the earlier review could have raised unless it is a bug or an unmet criterion.\n\n{}",
                         earlier.head_sha.trim(),
-                        bullets(&earlier.items, false)
+                        bullets(&earlier.of(ItemKind::Change), false)
                     ),
                     None => "None. This is the first review.".to_string(),
                 },
@@ -2195,21 +2212,34 @@ impl Run<'_> {
         for found in &held {
             self.file_follow_up(&step.name, found);
         }
+        // Each item counts as its mark says where the engine can check the
+        // mark: a change needs a tie, and a person check may not ask for code.
+        let (mut changes, mut others) = (0, 0);
+        for (i, item) in verdict.items.iter().enumerate() {
+            let (kind, why) = item.sort(&verdict.verdict);
+            if let Some(why) = why {
+                println!("  {}: item {} \"{}\": {why}", step.name, i + 1, first_line(item.text()));
+            }
+            match kind {
+                ItemKind::Change => changes += 1,
+                _ => others += 1,
+            }
+        }
         let known = matches!(verdict.verdict.as_str(), "approve" | "changes");
-        if follow_ups::approves(&verdict.verdict, &verdict.items, &verdict.criteria, held.len(), sent_back.len()) {
+        if review_items::approves(&verdict.verdict, changes, others, &verdict.criteria, held.len(), sent_back.len()) {
             if verdict.verdict != "approve" {
-                println!("  {}: counts as approved, the only requests left are follow-ups", step.name);
+                println!("  {}: counts as approved, nothing it lists blocks: only follow-ups, person checks and suggestions", step.name);
                 verdict.verdict = "approve".to_string();
             }
-        } else if known && !sent_back.is_empty() {
+        } else if known {
             verdict.verdict = "changes".to_string();
-            verdict.items.extend(sent_back);
+            verdict.items.extend(sent_back.into_iter().map(review_items::Item::Text));
         }
         self.approved_patch = if verdict.verdict == "approve" { Some(patch) } else { None };
         let result = match verdict.verdict.as_str() {
             "approve" => Outcome::Pass,
             "changes" => {
-                let items: Vec<String> = verdict.items.iter().enumerate().map(|(i, item)| format!("R{}: {}", i + 1, item.trim())).collect();
+                let items: Vec<String> = verdict.of(ItemKind::Change).iter().enumerate().map(|(i, item)| format!("R{}: {}", i + 1, item)).collect();
                 self.earlier_review = Some(verdict.clone());
                 Outcome::Rework(format!(
                     "The reviewer ({vendor}) asked for changes on commit `{head}`.\n\n{}\n\nFix each of these:\n\n{}{}",
@@ -2565,7 +2595,7 @@ impl Run<'_> {
                 verdict.verdict,
                 verdict.head_sha.trim(),
                 verdict.summary.trim(),
-                bullets(&verdict.items, false),
+                bullets(&verdict.lines(), false),
                 self.follow_ups_note()
             ),
             None => "No review ran.".to_string(),
@@ -2721,6 +2751,12 @@ impl Run<'_> {
             }
         }
         out.push_str(&follow_ups::pr_section(&self.follow_ups, &self.base));
+        if let Some(suggestions) = self.review.as_ref().map(|(_, verdict)| verdict.of(ItemKind::Suggestion)).filter(|list| !list.is_empty()) {
+            out.push_str(&format!(
+                "\n## Suggestions\n\nThe review's notes beyond the acceptance criteria, for a person to weigh. None of them held this change back.\n\n{}\n",
+                bullets(&suggestions, false)
+            ));
+        }
         out.push_str("\n## For a human to check\n\n");
         let mut notes: Vec<String> = Vec::new();
         if let Some(summary) = &self.summary {
@@ -2748,7 +2784,7 @@ impl Run<'_> {
         }
         if let Some((_, verdict)) = &self.review {
             notes.push(format!("Reviewer: {}", verdict.summary.trim()));
-            notes.extend(verdict.items.iter().map(|i| i.trim().to_string()));
+            notes.extend(verdict.of(ItemKind::PersonCheck));
         }
         notes.extend(self.flaky.iter().map(|line| format!("Flaky flow in {line}")));
         out.push_str(&bullets(&notes, false));
@@ -3598,13 +3634,15 @@ mod tests {
         let old = r#"{"verdict":"changes","head_sha":"350965b7de","criteria":["Tap-only permissions unmet: Shared/Health/HealthSync.swift:112"],"summary":"s","items":["Shared/Health/HealthSync.swift:103-121: require a local opt-in"]}"#;
         let verdict: Verdict = serde_json::from_str(old).unwrap();
         assert!(verdict.follow_ups.is_empty());
-        assert_eq!(verdict.items.len(), 1);
+        // Its plain items count as change requests, as they always did.
+        assert_eq!(verdict.of(ItemKind::Change), vec!["Shared/Health/HealthSync.swift:103-121: require a local opt-in"]);
         let older: Verdict = serde_json::from_str(r#"{"verdict":"approve","head_sha":"abc1234","summary":"s","items":[]}"#).unwrap();
         assert!(older.criteria.is_empty() && older.follow_ups.is_empty());
 
-        let new = r#"{"verdict":"approve","head_sha":"abc1234","criteria":[],"summary":"s","items":[],"follow_ups":[{"title":"Opt in to Health locally","files":[{"path":"Shared/Health/HealthSync.swift","lines":"103-121"}],"problem":"p","fix":"f"}]}"#;
+        let new = r#"{"verdict":"approve","head_sha":"abc1234","criteria":[],"summary":"s","items":[{"kind":"person_check","text":"A person should look on an iPad","tie":""}],"follow_ups":[{"title":"Opt in to Health locally","files":[{"path":"Shared/Health/HealthSync.swift","lines":"103-121"}],"problem":"p","fix":"f"}]}"#;
         let verdict: Verdict = serde_json::from_str(new).unwrap();
         assert_eq!(verdict.follow_ups[0].paths(), vec!["Shared/Health/HealthSync.swift"]);
+        assert_eq!(verdict.of(ItemKind::PersonCheck), vec!["A person should look on an iPad"]);
         // A misspelt field is still refused, so the reviewer is asked again.
         assert!(serde_json::from_str::<Verdict>(&new.replace("follow_ups", "followups")).is_err());
 

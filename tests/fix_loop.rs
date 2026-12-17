@@ -584,6 +584,11 @@ case "$STUB_REVIEW" in
     # The first review asks for a change and finds a follow-up. Every later one approves and finds it again.
     if [ "$n" = 1 ]; then verdict=changes; items='["Sources/A.swift: rename the constant"]'; fi
     extra=$(follow_up Shared/Health/HealthSync.swift) ;;
+  notes-only)
+    # As #101's last reviews: changes, for a check only a person can do and
+    # for things beyond the criteria, one of them marked as a change with no tie.
+    verdict=changes
+    items='[{"kind":"person_check","text":"A person should compare the dot positions on an iPad.","tie":""},{"kind":"suggestion","text":"Sources/A.swift: show the save error in the list instead.","tie":""},{"kind":"change","text":"Sources/A.swift: cap the name at 30 characters while composing.","tie":""}]' ;;
 esac
 echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"structured_output\":{\"verdict\":\"$verdict\",\"head_sha\":\"$sha\",\"criteria\":[\"Adds the file: met at Sources/A.swift:1\"],$extra\"summary\":\"looked at it\",\"items\":$items}}"
 "#;
@@ -1278,7 +1283,7 @@ fn a_review_whose_only_request_is_a_follow_up_approves_and_files_it() {
     let trial = Trial::new("follow-up", 3).with_gap_on_dev();
     let (output, text) = trial.factory(&[], &[("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "follow-up")]);
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("review: counts as approved, the only requests left are follow-ups"), "{text}");
+    assert!(text.contains("review: counts as approved, nothing it lists blocks: only follow-ups, person checks and suggestions"), "{text}");
     assert!(text.contains("review: follow-up filed as #100 (Shared/Health/HealthSync.swift, already on dev)"), "{text}");
     assert_eq!(trial.stub("codex.count"), "1", "no fix round: {text}");
 
@@ -1300,6 +1305,26 @@ fn a_review_whose_only_request_is_a_follow_up_approves_and_files_it() {
     assert!(pr.contains("- Review (claude): approve on `"), "{pr}");
     assert!(pr.contains("\n## Follow-ups\n\nThe review found these already on `dev`"), "{pr}");
     assert!(pr.contains("- #100: Ask for Health access only after a local opt-in (`Shared/Health/HealthSync.swift:3-5`)\n"), "{pr}");
+}
+
+#[test]
+fn person_checks_and_suggestions_never_block_and_go_in_the_pull_request() {
+    let trial = Trial::new("notes-only", 3);
+    let (output, text) = trial.factory(&[], &[("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "notes-only")]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("review: item 3 \"Sources/A.swift: cap the name at 30 characters while composing.\": it names no criterion, anti-goal or regression, so it is a suggestion"), "{text}");
+    assert!(text.contains("review: counts as approved, nothing it lists blocks"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "no fix round: {text}");
+
+    let pr = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(pr.contains("- Review (claude): approve on `"), "{pr}");
+    assert!(
+        pr.contains("\n## Suggestions\n\nThe review's notes beyond the acceptance criteria, for a person to weigh. None of them held this change back.\n\n- Sources/A.swift: show the save error in the list instead.\n- Sources/A.swift: cap the name at 30 characters while composing.\n"),
+        "{pr}"
+    );
+    let human = pr.split("## For a human to check").nth(1).unwrap();
+    assert!(human.contains("- A person should compare the dot positions on an iPad."), "{pr}");
+    assert!(!human.contains("cap the name"), "{pr}");
 }
 
 #[test]

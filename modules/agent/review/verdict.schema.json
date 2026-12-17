@@ -7,7 +7,19 @@
     "head_sha": { "type": "string" },
     "criteria": { "type": "array", "items": { "type": "string" } },
     "summary": { "type": "string" },
-    "items": { "type": "array", "items": { "type": "string" } },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "text", "tie"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["change", "person_check", "suggestion"] },
+          "text": { "type": "string" },
+          "tie": { "type": "string" }
+        }
+      }
+    },
     "follow_ups": {
       "type": "array",
       "items": {
