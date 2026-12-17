@@ -259,6 +259,11 @@ mod tests {
         // Any other plan pull request stays the person's to merge.
         assert!(plan.contains("**The person merges it.**"));
         assert!(plan.contains("gh pr merge <number> --merge --admin --match-head-commit <sha>"));
+        // A moving screen needs a time a flow can check, and changed flows go through Existing flows.
+        assert!(plan.contains("Maestro waits up to 3 s"), "factory-plan must say why a moving screen needs a time");
+        assert!(plan.contains("see [Existing flows](#existing-flows)"), "the timing rule must point at Existing flows");
+        // A criterion's code is in scope, or the criterion is its own issue.
+        assert!(plan.contains("**Scope covers the code behind every criterion.**"), "factory-plan must keep the scope rule for criteria");
     }
 
     #[test]
