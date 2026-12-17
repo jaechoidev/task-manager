@@ -501,6 +501,18 @@ fn label(repo: &str, number: u64, add: Option<&str>, remove: Option<&str>) {
     }
 }
 
+/// The failed flows of a round that run once more: all of them, when none
+/// is one of the issue's `new` flows. A new flow fails on purpose until the
+/// developer makes it pass, and while one has failed the round fails
+/// whatever a rerun says, so then none run again.
+fn worth_rerunning(failed: Vec<String>, new: &[String]) -> Vec<String> {
+    if failed.iter().any(|flow| new.contains(flow)) {
+        Vec::new()
+    } else {
+        failed
+    }
+}
+
 /// The end of a log file, for a prompt.
 fn tail(path: &Path) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -1777,12 +1789,14 @@ impl Run<'_> {
     }
 
     /// The flows a failed round runs once more: each flow its report says
-    /// failed. None when a failed name matches no flow file, since only
-    /// files can be run alone, so the round's failure stands as it is.
+    /// failed, when every one is a flow the base branch has. None when a
+    /// failed name matches no flow file, since only files can be run alone,
+    /// or when one of the issue's new flows failed. Either way the round's
+    /// failure stands as it is.
     fn flows_to_try_again(&self) -> Vec<String> {
         let (failed, _, unmatched) = self.report_flows();
         if unmatched.is_empty() {
-            failed
+            worth_rerunning(failed, &self.flow_paths(true))
         } else {
             Vec::new()
         }
@@ -3064,6 +3078,17 @@ mod tests {
                 "TodoTrial.xcodeproj/project.pbxproj"
             ]
         );
+    }
+
+    #[test]
+    fn a_round_reruns_only_flows_the_base_branch_has() {
+        let paths = |list: &[&str]| list.iter().map(|flow| format!(".maestro/{flow}.yaml")).collect::<Vec<_>>();
+        let new = paths(&["new"]);
+        // A flaky flow the base branch has runs once more.
+        assert_eq!(worth_rerunning(paths(&["kept", "carried"]), &new), paths(&["kept", "carried"]));
+        // The issue's new flow fails on purpose during development, alone or not.
+        assert!(worth_rerunning(paths(&["new"]), &new).is_empty());
+        assert!(worth_rerunning(paths(&["kept", "new"]), &new).is_empty());
     }
 
     #[test]

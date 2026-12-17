@@ -529,18 +529,23 @@ XML
   fi
   echo "red: $*"; exit 0
 fi
-# With STUB_ROUND_FLAKY, the first round fails its first flow once, as a
-# flaky flow does. With STUB_ROUND_REPORT, every round that fails says its
-# first flow failed. Both leave the report a real round leaves.
+# With STUB_ROUND_FLAKY naming a flow, such as `b`, the first round that
+# runs it fails it once, as a flaky flow does. With STUB_ROUND_REPORT, every
+# round that fails says its first flow failed. Both leave the report a real
+# round leaves.
 round_report() {
   mkdir -p build/verify
   printf '%s\n' "<testsuites><testsuite name=\"Test Suite\"><testcase id=\"$1\" name=\"$1\" classname=\"$1\" time=\"1.0\" status=\"ERROR\"><failure>Element not found</failure></testcase></testsuite></testsuites>" > build/verify/report.xml
   echo "flows: failed"
   exit 1
 }
-if [ "$1" = "--only" ] && [ -n "$2" ] && [ -n "$STUB_ROUND_FLAKY" ] && [ ! -f "$STUB_DIR/round.failed" ]; then
-  touch "$STUB_DIR/round.failed"
-  round_report "$(basename "$2" .yaml)"
+if [ "$1" = "--only" ] && [ -n "$STUB_ROUND_FLAKY" ] && [ ! -f "$STUB_DIR/round.failed" ]; then
+  for flow in "$@"; do
+    if [ "$(basename "$flow" .yaml)" = "$STUB_ROUND_FLAKY" ]; then
+      touch "$STUB_DIR/round.failed"
+      round_report "$STUB_ROUND_FLAKY"
+    fi
+  done
 fi
 if [ "$1" = "--only" ] && [ -n "$2" ] && [ -n "$STUB_ROUND_REPORT" ] && ! grep -rq FIXED Sources 2>/dev/null; then
   round_report "$(basename "$2" .yaml)"
@@ -3307,8 +3312,9 @@ fn the_last_project_to_stop_exporting_leaves_only_its_handoffs_in_the_vault() {
 
 #[test]
 fn a_round_whose_flow_fails_once_passes_on_its_rerun() {
+    // The issue keeps a.yaml, which the base branch has.
     let trial = full_run_trial("round-flaky");
-    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_FLAKY", "1")];
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_FLAKY", "a")];
     let (output, text) = trial.factory(&[], &env);
     assert!(output.status.success(), "{text}");
     // The round's flow failed, ran alone once more, and passed: no fix round.
@@ -3320,6 +3326,38 @@ fn a_round_whose_flow_fails_once_passes_on_its_rerun() {
     assert!(trial.stub("claude.prompt.1").contains("verify: a failed, then passed on a rerun (flaky)"), "{text}");
     let body = trial.json("pr.json")["body"].as_str().unwrap_or_default().to_string();
     assert!(body.contains("- Flaky flow in pass 1: verify: a failed, then passed on a rerun (flaky)"), "{body}");
+}
+
+/// An issue that adds the flow `a.yaml` and keeps `b.yaml`, which the
+/// base branch has.
+const ISSUE_ADDING_AND_KEEPING: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"The element can be tapped\"],\"flows\":[{\"file\":\"a.yaml\",\"new\":true},{\"file\":\"b.yaml\",\"new\":false}],\"accessibility_ids\":[\"a.b\"]} -->\n\nAdd the element.\n";
+
+#[test]
+fn a_round_reruns_the_existing_flow_that_failed_alongside_a_new_one() {
+    let trial = flows_trial("round-kept", WORKFLOW_WITH_RED_AND_FULL_RUN, ISSUE_ADDING_AND_KEEPING, &["b"]);
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_FLAKY", "b")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // The round ran both flows, then only b, the one that failed, once more.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml .maestro/b.yaml", "--only .maestro/b.yaml"], "{text}");
+    assert!(text.contains("  verify: b failed, then passed on a rerun (flaky)"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "{text}");
+}
+
+#[test]
+fn a_round_where_only_the_issues_new_flow_fails_has_no_rerun() {
+    // The new flow fails on purpose until the developer makes it pass.
+    let trial = flows_trial("round-new", WORKFLOW_WITH_RED_AND_FULL_RUN, ISSUE_WITH_FLOW, &[]);
+    let env = [("STUB_DEV", "id-then-fixed"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_REPORT", "1")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // The failed round, then the fix round. Nothing ran a second time alone.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml"; 2], "{text}");
+    assert!(!text.contains("once more") && !text.contains("on a rerun"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "2", "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("Sources/A.swift lacks the FIXED marker") || prompt.contains("flows: failed"), "{prompt}");
+    assert!(!prompt.contains("ran once more"), "{prompt}");
 }
 
 #[test]
