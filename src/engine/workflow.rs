@@ -21,6 +21,7 @@ const BUILTIN: &[(&str, &str, &str)] = &[
     ("agent/dev", "module.yaml", include_str!("../../modules/agent/dev/module.yaml")),
     ("agent/dev", "prompt.md", include_str!("../../modules/agent/dev/prompt.md")),
     ("agent/dev", "fix.md", include_str!("../../modules/agent/dev/fix.md")),
+    ("agent/dev", "conflict.md", include_str!("../../modules/agent/dev/conflict.md")),
     ("agent/dev", "report.schema.json", include_str!("../../modules/agent/dev/report.schema.json")),
     ("agent/review", "module.yaml", include_str!("../../modules/agent/review/module.yaml")),
     ("agent/review", "prompt.md", include_str!("../../modules/agent/review/prompt.md")),
@@ -144,6 +145,9 @@ pub struct ModuleDef {
     /// dev: the prompt for a fix round. Without it, a fix round reuses
     /// `prompt` with the failure added at the end.
     pub fix_prompt: Option<String>,
+    /// dev: the prompt for a conflict round, when merging the base branch
+    /// in conflicts. Without it, the built-in `agent/dev` one is used.
+    pub conflict_prompt: Option<String>,
     /// acceptance: the prompt and schema for ruling on a flow change request.
     pub ruling_prompt: Option<String>,
     pub ruling_schema: Option<String>,
@@ -364,6 +368,7 @@ pub struct Step {
     pub prompt: Option<String>,
     pub schema: Option<String>,
     pub fix_prompt: Option<String>,
+    pub conflict_prompt: Option<String>,
     pub ruling_prompt: Option<String>,
     pub ruling_schema: Option<String>,
 }
@@ -548,6 +553,7 @@ fn chain(entries: &[StepEntry], on_fail: &BTreeMap<String, String>, read: &dyn F
         let mut prompt = None;
         let mut schema = None;
         let mut fix_prompt = None;
+        let mut conflict_prompt = None;
         let mut ruling_prompt = None;
         let mut ruling_schema = None;
         match def.kind {
@@ -582,6 +588,7 @@ fn chain(entries: &[StepEntry], on_fail: &BTreeMap<String, String>, read: &dyn F
                     ("prompt", &def.prompt, &mut prompt, true),
                     ("output_schema", &def.output_schema, &mut schema, true),
                     ("fix_prompt", &def.fix_prompt, &mut fix_prompt, false),
+                    ("conflict_prompt", &def.conflict_prompt, &mut conflict_prompt, false),
                     ("ruling_prompt", &def.ruling_prompt, &mut ruling_prompt, false),
                     ("ruling_schema", &def.ruling_schema, &mut ruling_schema, false),
                 ] {
@@ -622,6 +629,7 @@ fn chain(entries: &[StepEntry], on_fail: &BTreeMap<String, String>, read: &dyn F
             prompt,
             schema,
             fix_prompt,
+            conflict_prompt,
             ruling_prompt,
             ruling_schema,
         });
@@ -931,6 +939,7 @@ fn side_step(block: &str, spec: &StepSpec, kind: Kind, role: Option<Role>, read:
         prompt: Some(prompt),
         schema: Some(schema),
         fix_prompt: None,
+        conflict_prompt: None,
         ruling_prompt: None,
         ruling_schema: None,
     })
@@ -1148,6 +1157,7 @@ on_fail:
         assert_eq!(workflow.fix_rounds, 3);
         assert_eq!(workflow.on_fail.get("verify").map(String::as_str), Some("develop"));
         assert!(workflow.steps[2].fix_prompt.as_deref().unwrap().contains("{{feedback}}"));
+        assert!(workflow.steps[2].conflict_prompt.as_deref().unwrap().contains("{{conflicts}}"));
 
         let none = format!("{WITH_ACCEPTANCE}limits:\n  fix_rounds: 0\n");
         assert_eq!(parse(&none, &builtin).unwrap().fix_rounds, 0);
@@ -1239,7 +1249,7 @@ on_fail:
         assert!(names.contains(&"agent/dev") && names.contains(&"judgment/stuck") && names.contains(&"check/verify"), "{names:?}");
         assert_eq!(names.len(), names.iter().collect::<std::collections::BTreeSet<_>>().len(), "no name twice");
         let files: Vec<&str> = builtin_files("agent/dev").iter().map(|(file, _)| *file).collect();
-        assert_eq!(files, vec!["module.yaml", "prompt.md", "fix.md", "report.schema.json"]);
+        assert_eq!(files, vec!["module.yaml", "prompt.md", "fix.md", "conflict.md", "report.schema.json"]);
         assert!(builtin_files("agent/nothing").is_empty());
     }
 

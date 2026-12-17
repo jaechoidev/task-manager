@@ -1,7 +1,7 @@
 //! The git operations the engine performs. Agents never run these.
 
 use anyhow::{anyhow, bail, Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Runs git and returns trimmed stdout. A non-zero exit is an error.
@@ -105,14 +105,90 @@ pub fn is_ancestor(worktree: &Path, ancestor: &str, descendant: &str) -> Result<
 }
 
 /// Merges `other` into the current branch and returns the new commit. When
-/// the merge conflicts, it is undone and the conflicting files are returned.
+/// the merge conflicts, it is left in progress, conflict markers and all,
+/// and the conflicting files are returned. A merge that fails without a
+/// conflict is undone, and is an error.
 pub fn merge_in(worktree: &Path, other: &str, message: &str) -> Result<std::result::Result<String, Vec<String>>> {
-    if git(worktree, &["merge", "--quiet", "--no-edit", "-m", message, other]).is_ok() {
-        return Ok(Ok(head(worktree)?));
+    let failed = match git(worktree, &["merge", "--quiet", "--no-edit", "-m", message, other]) {
+        Ok(_) => return Ok(Ok(head(worktree)?)),
+        Err(e) => e,
+    };
+    let conflicts: Vec<String> = git(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
+    if conflicts.is_empty() {
+        let _ = git(worktree, &["merge", "--abort"]);
+        return Err(failed);
     }
-    let conflicts = git(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-    git(worktree, &["merge", "--abort"])?;
-    Ok(Err(conflicts.lines().map(str::to_string).filter(|l| !l.is_empty()).collect()))
+    Ok(Err(conflicts))
+}
+
+/// The commit a merge in progress is taking in. None when no merge is in
+/// progress.
+pub fn merging(worktree: &Path) -> Option<String> {
+    git(worktree, &["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).ok()
+}
+
+/// Undoes a merge in progress: tracked files go back to HEAD. New files
+/// someone wrote during the merge stay. Nothing happens without a merge.
+pub fn abort_merge(worktree: &Path) -> Result<()> {
+    if merging(worktree).is_some() {
+        git(worktree, &["merge", "--abort"])?;
+    }
+    Ok(())
+}
+
+/// The work tree as it is now, as a tree object: every tracked file and
+/// every new one that isn't ignored, conflict markers and all. It is written
+/// through a copy of the index, so the index, its lock and a merge in
+/// progress stay as they are, as an agent at work left them.
+pub fn snapshot(worktree: &Path) -> Result<String> {
+    let index = PathBuf::from(git(worktree, &["rev-parse", "--git-path", "index"])?);
+    let index = if index.is_absolute() { index } else { worktree.join(index) };
+    let copy = index.with_file_name(format!("factory-snapshot-{}", std::process::id()));
+    std::fs::copy(&index, &copy).with_context(|| format!("copying {}", index.display()))?;
+    let with_copy = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(worktree)
+            .env("GIT_INDEX_FILE", &copy)
+            .output()
+            .with_context(|| format!("running git {}", args.join(" ")))?;
+        if !output.status.success() {
+            bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let tree = with_copy(&["add", "-A"]).and_then(|_| with_copy(&["write-tree"]));
+    let _ = std::fs::remove_file(&copy);
+    tree
+}
+
+/// The files that differ between two trees. A rename counts as both of its
+/// paths.
+pub fn changed_between(worktree: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let names = git(worktree, &["diff-tree", "-r", "--name-only", "--no-renames", from, to])?;
+    Ok(names.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
+}
+
+/// Whether a text still holds a conflict marker, as `git diff --check` finds
+/// one: a line that starts with seven of `<`, `=`, `>` or `|`, followed by a
+/// space or the end of the line.
+pub fn has_markers(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_end_matches('\r');
+        ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
+            .iter()
+            .any(|marker| line.strip_prefix(marker).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
+    })
+}
+
+/// The files among `files` that still hold a conflict marker. A file that
+/// is gone holds none.
+pub fn with_markers(worktree: &Path, files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|file| std::fs::read(worktree.join(file)).is_ok_and(|bytes| has_markers(&String::from_utf8_lossy(&bytes))))
+        .cloned()
+        .collect()
 }
 
 /// Applies the change commit `sha` made to the work tree and the index,
@@ -212,6 +288,69 @@ mod tests {
         // A commit that isn't there fails the same way, with no file to name.
         assert_eq!(pick(&dir, &"0".repeat(40)).unwrap(), Err(Vec::new()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conflicting_merge_is_left_in_progress_and_a_snapshot_leaves_it_so() {
+        let dir = std::env::temp_dir().join(format!("factory-git-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sources")).unwrap();
+        let run = |args: &[&str]| git(&dir, &["-c", "user.name=T", "-c", "user.email=t@example.invalid"].iter().chain(args).copied().collect::<Vec<_>>()).unwrap();
+        let lines = |extra: &str| format!("one\ntwo\n{extra}three\n");
+        std::fs::write(dir.join("Sources/A.swift"), lines("")).unwrap();
+        std::fs::write(dir.join("Sources/B.swift"), "b\n").unwrap();
+        run(&["init", "--quiet", "-b", "dev"]);
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "start"]);
+        run(&["checkout", "--quiet", "-b", "issue"]);
+        std::fs::write(dir.join("Sources/A.swift"), lines("issue\n")).unwrap();
+        run(&["commit", "--quiet", "-am", "issue"]);
+        let ours = head(&dir).unwrap();
+        run(&["checkout", "--quiet", "dev"]);
+        std::fs::write(dir.join("Sources/A.swift"), lines("dev\n")).unwrap();
+        std::fs::write(dir.join("Sources/B.swift"), "b, changed on dev\n").unwrap();
+        run(&["commit", "--quiet", "-am", "dev"]);
+        let theirs = head(&dir).unwrap();
+        run(&["checkout", "--quiet", "issue"]);
+
+        // The conflict stays, markers and all, with what merged cleanly.
+        assert_eq!(merge_in(&dir, "dev", "merge: dev into issue").unwrap(), Err(vec!["Sources/A.swift".to_string()]));
+        assert_eq!(merging(&dir).as_deref(), Some(theirs.as_str()));
+        assert_eq!(head(&dir).unwrap(), ours);
+        assert_eq!(with_markers(&dir, &["Sources/A.swift".to_string(), "Sources/B.swift".to_string()]), ["Sources/A.swift"]);
+
+        // A snapshot is taken twice the same, and leaves the merge as it was.
+        let left = snapshot(&dir).unwrap();
+        assert_eq!(snapshot(&dir).unwrap(), left);
+        assert_eq!(git(&dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap(), "Sources/A.swift");
+        assert_eq!(merging(&dir).as_deref(), Some(theirs.as_str()));
+
+        // Resolving the file changes only it. Another file, new or not, shows.
+        std::fs::write(dir.join("Sources/A.swift"), lines("issue\ndev\n")).unwrap();
+        assert!(with_markers(&dir, &["Sources/A.swift".to_string()]).is_empty());
+        assert_eq!(changed_between(&dir, &left, &snapshot(&dir).unwrap()).unwrap(), ["Sources/A.swift"]);
+        std::fs::write(dir.join("Sources/C.swift"), "c\n").unwrap();
+        assert_eq!(changed_between(&dir, &left, &snapshot(&dir).unwrap()).unwrap(), ["Sources/A.swift", "Sources/C.swift"]);
+
+        // Undone, the tracked files are as they were before the merge.
+        abort_merge(&dir).unwrap();
+        assert_eq!(merging(&dir), None);
+        assert_eq!(std::fs::read_to_string(dir.join("Sources/A.swift")).unwrap(), lines("issue\n"));
+        assert_eq!(std::fs::read_to_string(dir.join("Sources/B.swift")).unwrap(), "b\n");
+        abort_merge(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_markers_are_found_as_git_finds_them() {
+        assert!(has_markers("a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> dev\n"));
+        assert!(has_markers("a\n=======\n"));
+        assert!(has_markers("a\r\n>>>>>>> origin/dev:Shared/A.swift\r\n"));
+        assert!(has_markers("||||||| merged common ancestors\n"));
+        // Longer runs, other text after the marker, and indented ones are not markers.
+        assert!(!has_markers("========\n<<<<<<<<\n"));
+        assert!(!has_markers("=======x\n  <<<<<<< HEAD\n"));
+        assert!(!has_markers("let a = 1\n"));
     }
 
     #[test]

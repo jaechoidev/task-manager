@@ -434,6 +434,46 @@ struct Fix {
     subject: String,
 }
 
+/// A merge of the base branch that conflicted, left in the worktree for the
+/// developer's conflict round. An attempt has one such round.
+#[derive(Clone, Serialize, Deserialize)]
+struct Conflict {
+    /// The step that took the base branch in: sync, full or merge.
+    step: String,
+    /// The base branch's commit being merged in, and the branch's commit it
+    /// is merged into.
+    theirs: String,
+    ours: String,
+    /// The files the merge left conflict markers in.
+    files: Vec<String>,
+    /// The merge commit, once the developer resolved the files and the
+    /// engine committed them. None while the round is under way, or when it
+    /// did not resolve the conflict.
+    #[serde(default)]
+    merged: Option<String>,
+    /// What the developer said about its resolution.
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    notes: String,
+}
+
+/// What a developer's notes start with when the two sides of a conflict
+/// can't both be kept. The conflict prompt asks for it.
+const CANNOT_KEEP_BOTH: &str = "CANNOT KEEP BOTH";
+
+/// Whether people keep this file, so that no conflict round may change it:
+/// the acceptance flows, the agents' skills and settings, GitHub's
+/// workflows, and `factory.yaml`.
+fn kept_by_people(path: &str) -> bool {
+    path == "factory.yaml" || [".maestro/", ".claude/", ".github/"].iter().any(|folder| path.starts_with(folder))
+}
+
+/// A file's name without its folders, for a line of the log.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 /// Everything a run knows that is not on disk or on GitHub already, written
 /// before each step so an interrupted run can pick up at that step.
 #[derive(Serialize, Deserialize)]
@@ -496,6 +536,10 @@ struct Progress {
     acceptance_step: Option<String>,
     #[serde(default)]
     red_step: Option<String>,
+    /// The attempt's conflict round, if it had one. A run cut off during the
+    /// round merges the same commit in again and starts the round over.
+    #[serde(default)]
+    conflict: Option<Conflict>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -667,6 +711,12 @@ struct Run<'a> {
     /// fail, by name, for `progress.json`.
     acceptance_step: Option<String>,
     red_step: Option<String>,
+    /// The attempt's conflict round with the base branch, once it had one.
+    conflict: Option<Conflict>,
+    /// The worktree as the conflicting merge left it, as a tree object,
+    /// while the developer resolves it. A self-check then allows changes to
+    /// the conflicted files only.
+    conflict_left: Option<String>,
 }
 
 /// How merging the base branch in went.
@@ -675,7 +725,9 @@ enum BaseMerge {
     Unmoved,
     /// It moved and merged in cleanly, with the line to log.
     Merged(String),
-    /// It moved and conflicts. The outcome stops the run.
+    /// It moved and conflicted. The outcome is what the step ends with:
+    /// Again when the developer resolved the conflict and the merge is
+    /// committed, Stop when a person resolves it.
     Conflict(Outcome),
 }
 
@@ -1019,13 +1071,29 @@ impl Run<'_> {
             red_stands: self.red_stands.clone(),
             acceptance_step: self.acceptance_step.clone(),
             red_step: self.red_step.clone(),
+            conflict: self.conflict.clone(),
         };
-        // Written whole or not at all, so a crash never leaves half a file.
+        self.write_progress(&progress)
+    }
+
+    /// Writes `progress.json`, whole or not at all, so a crash never leaves
+    /// half a file.
+    fn write_progress(&self, progress: &Progress) -> Result<()> {
         let file = self.run_dir.join("progress.json");
         let partial = self.run_dir.join("progress.json.partial");
-        std::fs::write(&partial, serde_json::to_string_pretty(&progress)?)?;
+        std::fs::write(&partial, serde_json::to_string_pretty(progress)?)?;
         std::fs::rename(&partial, &file)?;
         Ok(())
+    }
+
+    /// Adds the conflict round to what was saved before the step that is
+    /// running, so a run cut off during the round picks it up again.
+    fn save_conflict(&self) -> Result<()> {
+        let file = self.run_dir.join("progress.json");
+        let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+        let mut progress: Progress = serde_json::from_str(&text).with_context(|| format!("reading {}", file.display()))?;
+        progress.conflict = self.conflict.clone();
+        self.write_progress(&progress)
     }
 
     /// Takes up what an interrupted run knew, and puts the worktree back to
@@ -1065,6 +1133,7 @@ impl Run<'_> {
         self.flaky = progress.flaky;
         self.keep = progress.keep;
         self.red_stands = progress.red_stands;
+        self.conflict = progress.conflict;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
 
@@ -1138,8 +1207,13 @@ impl Run<'_> {
     /// and the next takes over. When all are out, the call waits for the
     /// first to come back.
     fn ask<T: for<'de> Deserialize<'de>>(&self, index: usize, step: &Step, ask: &Ask, verdict_of: fn(&T) -> String) -> Result<Answered<T>> {
+        self.ask_of(index, step, ask, self.order(step)?, verdict_of)
+    }
+
+    /// As `ask`, with who may answer already chosen: `order`, in the order
+    /// to try.
+    fn ask_of<T: for<'de> Deserialize<'de>>(&self, index: usize, step: &Step, ask: &Ask, order: Vec<Candidate>, verdict_of: fn(&T) -> String) -> Result<Answered<T>> {
         let name = ask.name;
-        let order = self.order(step)?;
         let schema = ask.schema.unwrap_or("{}");
         let access = step.def.access.unwrap_or(Access::ReadOnly);
         let timeout = Duration::from_secs(step.def.timeout_minutes.unwrap_or(30) * 60);
@@ -2019,7 +2093,7 @@ impl Run<'_> {
             })?;
             self.merge_turn = Some(turn);
             println!("  {}: in the merge queue for {}", step.name, self.repo);
-            match self.take_in_base(&step.name)? {
+            match self.take_in_base(index, &step.name)? {
                 BaseMerge::Unmoved => {}
                 BaseMerge::Conflict(outcome) => return Ok(outcome),
                 // A clean merge can still change the issue's own change, when
@@ -2518,8 +2592,8 @@ impl Run<'_> {
     /// Takes in the base branch when it has moved since the branch last
     /// contained it. The branch then holds a commit nothing has judged, so
     /// every check runs again. `name` is the step doing the asking.
-    fn sync(&mut self, name: &str) -> Result<Outcome> {
-        Ok(match self.take_in_base(name)? {
+    fn sync(&mut self, index: usize, name: &str) -> Result<Outcome> {
+        Ok(match self.take_in_base(index, name)? {
             BaseMerge::Unmoved => Outcome::Pass,
             BaseMerge::Merged(why) => Outcome::Again(why),
             BaseMerge::Conflict(outcome) => outcome,
@@ -2540,42 +2614,224 @@ impl Run<'_> {
         git::patch_id(&self.worktree, &git::diff(&self.worktree, &from, "HEAD")?)
     }
 
-    /// Merges the base branch in when it moved, and says how it went.
-    fn take_in_base(&mut self, name: &str) -> Result<BaseMerge> {
+    /// Merges the base branch in when it moved, and says how it went. A
+    /// merge that conflicts is left in the worktree for the developer's
+    /// conflict round, once per attempt. `index` and `name` are the step
+    /// doing the asking.
+    fn take_in_base(&mut self, index: usize, name: &str) -> Result<BaseMerge> {
         let started = Instant::now();
         // The lock is held from a fetch that went through, and let go
         // while the network is waited for.
-        let _git = self.patiently(name, || {
+        let git_lock = self.patiently(name, || {
             let held = self.git_lock()?;
             git::git(&self.worktree, &["fetch", "--quiet", "origin"])?;
             Ok(held)
         })?;
-        if git::is_ancestor(&self.worktree, &self.base_ref, "HEAD")? {
-            if name == "sync" {
-                self.engine_step(name, "pass", started)?;
+        // A conflict round a cut-off run was in merges the same commit into
+        // the same one again, and starts over.
+        let pending = self.conflict.as_ref().filter(|c| c.merged.is_none() && c.ours == self.expected).map(|c| c.theirs.clone());
+        let tip = match &pending {
+            Some(theirs) => {
+                println!("  {name}: picking up the conflict round, merging {} at {} in again", self.base, &theirs[..theirs.len().min(10)]);
+                theirs.clone()
             }
-            return Ok(BaseMerge::Unmoved);
-        }
-        let tip = git::git(&self.worktree, &["rev-parse", &self.base_ref])?;
-        println!("  {name}: {} moved to {}, merging it in", self.base, &tip[..tip.len().min(10)]);
+            None if git::is_ancestor(&self.worktree, &self.base_ref, "HEAD")? => {
+                if name == "sync" {
+                    self.engine_step(name, "pass", started)?;
+                }
+                return Ok(BaseMerge::Unmoved);
+            }
+            None => git::git(&self.worktree, &["rev-parse", &self.base_ref])?,
+        };
+        let short = tip[..tip.len().min(10)].to_string();
         let message = format!("merge: {} into {}", self.base, self.branch);
-        match git::merge_in(&self.worktree, &self.base_ref, &message)? {
+        let from = if pending.is_some() { tip.as_str() } else { self.base_ref.as_str() };
+        let files = match git::merge_in(&self.worktree, from, &message)? {
             Ok(sha) => {
+                println!("  {name}: {} moved to {short}, merging it in", self.base);
+                if pending.is_some() {
+                    // It no longer conflicts, so there is no round to pick up.
+                    self.conflict = None;
+                }
                 self.store.set_head(&self.repo, self.issue.number, &sha)?;
                 self.expected = sha.clone();
                 self.head_sha = Some(sha.clone());
                 self.engine_step(name, "merged-base", started)?;
-                Ok(BaseMerge::Merged(format!("{} moved to {tip} and was merged in as {sha}", self.base)))
+                return Ok(BaseMerge::Merged(format!("{} moved to {tip} and was merged in as {sha}", self.base)));
             }
-            Err(conflicts) => {
-                self.engine_step(name, "conflict", started)?;
-                Ok(BaseMerge::Conflict(Outcome::Stop(format!(
-                    "{} moved to {tip}, and merging it in conflicts in: {}. A person resolves this",
-                    self.base,
-                    conflicts.join(", ")
-                ))))
+            Err(files) => files,
+        };
+        // Nothing the round does touches what other runs share.
+        drop(git_lock);
+        self.engine_step(name, "conflict", started)?;
+        let names = files.iter().map(|f| file_name(f)).collect::<Vec<_>>().join(", ");
+        if let Some(earlier) = self.conflict.as_ref().filter(|c| c.merged.is_some()) {
+            let at = format!("{} at {}", earlier.step, &earlier.theirs[..earlier.theirs.len().min(10)]);
+            git::abort_merge(&self.worktree)?;
+            println!("  {name}: {} moved to {short}, merging it in conflicts in {names}, and this attempt had its conflict round already, at {at}: a person resolves this", self.base);
+            return Ok(BaseMerge::Conflict(Outcome::Stop(format!(
+                "{} moved to {tip}, and merging it in conflicts in: {}. This is a second conflict: the attempt had its one conflict round already, at {at}. A person resolves this",
+                self.base,
+                files.join(", ")
+            ))));
+        }
+        // A conflict without markers, as in a binary file or a file one side
+        // deleted, would pass the marker check untouched, with one side lost.
+        let marked = git::with_markers(&self.worktree, &files);
+        let unmarked: Vec<String> = files.iter().filter(|f| !marked.contains(f)).cloned().collect();
+        if !unmarked.is_empty() {
+            git::abort_merge(&self.worktree)?;
+            let unmarked = unmarked.join(", ");
+            println!("  {name}: {} moved to {short}, merging it in conflicts in {names}, and {unmarked} holds no conflict markers: a person resolves this", self.base);
+            return Ok(BaseMerge::Conflict(Outcome::Stop(format!(
+                "{} moved to {tip}, and merging it in conflicts in: {}. There is no conflict round for it: {unmarked} holds no conflict markers, as a binary file or a file one side deleted holds none. A person resolves this",
+                self.base,
+                files.join(", ")
+            ))));
+        }
+        // Files people keep are never the developer's to change, in a round
+        // or out of one.
+        let kept: Vec<String> = files.iter().filter(|f| kept_by_people(f)).cloned().collect();
+        if !kept.is_empty() {
+            git::abort_merge(&self.worktree)?;
+            let kept = kept.join(", ");
+            println!("  {name}: {} moved to {short}, merging it in conflicts in {names}, and {kept} is a file developers may not change: a person resolves this", self.base);
+            return Ok(BaseMerge::Conflict(Outcome::Stop(format!(
+                "{} moved to {tip}, and merging it in conflicts in: {}. There is no conflict round for it: {kept} is a file developers may not change (flows, skills, workflows or factory.yaml). A person resolves this",
+                self.base,
+                files.join(", ")
+            ))));
+        }
+        println!("  {name}: {} moved to {short}, merging it in conflicts in {names}: the developer resolves them", self.base);
+        self.conflict = Some(Conflict { step: name.to_string(), theirs: tip, ours: self.expected.clone(), files, merged: None, summary: String::new(), notes: String::new() });
+        self.save_conflict()?;
+        // The run goes back to verify after the round in any case, so the
+        // project's merge queue goes on while the developer works.
+        self.merge_turn = None;
+        let round = self.conflict_round(index, name);
+        self.conflict_left = None;
+        // Whatever did not resolve it leaves the branch as it was, and a
+        // person resolves it, as before conflict rounds.
+        match round {
+            Ok(BaseMerge::Conflict(Outcome::Again(why))) => Ok(BaseMerge::Conflict(Outcome::Again(why))),
+            Ok(other) => {
+                git::abort_merge(&self.worktree)?;
+                Ok(other)
+            }
+            Err(e) => {
+                let _ = git::abort_merge(&self.worktree);
+                Err(e)
             }
         }
+    }
+
+    /// The developer's conflict round: it continues its session, with the
+    /// same provider and model, and resolves the conflicts the merge left in
+    /// the worktree. It may change those files and nothing else, even
+    /// outside the issue's scope. The engine checks that, and that no marker
+    /// is left, then commits the merge. Verify runs on it next, as on any
+    /// new commit. Anything else goes to a person.
+    fn conflict_round(&mut self, index: usize, name: &str) -> Result<BaseMerge> {
+        let started = Instant::now();
+        let conflict = self.conflict.clone().ok_or_else(|| anyhow!("no conflict to resolve"))?;
+        let step = self.dev_step.clone().ok_or_else(|| anyhow!("the workflow has no dev step"))?;
+        self.conflict_left = Some(git::snapshot(&self.worktree)?);
+
+        // Only the developer's own provider and model can continue its session.
+        let order: Vec<Candidate> = self.order(&step)?.into_iter().filter(|c| self.dev_by.as_deref().is_none_or(|by| c.limit_key() == by)).collect();
+        if order.is_empty() {
+            let by = self.dev_by.clone().unwrap_or_default();
+            return self.unresolved(name, None, format!("{by} developed this issue, and it may no longer develop on this machine"));
+        }
+        let template = step.conflict_prompt.clone().or_else(|| workflow::builtin("agent/dev", "conflict.md")).unwrap_or_default();
+        let mut values = self.issue_values();
+        values.extend([
+            ("base", self.base.clone()),
+            ("base_sha", conflict.theirs.clone()),
+            ("head_sha", conflict.ours.clone()),
+            ("conflicts", bullets(&conflict.files, true)),
+            ("self_check", self.self_check_note()),
+        ]);
+        let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let prompt = render(&template, &pairs);
+        let session = self.dev_session.clone();
+        let ask = Ask { name: "conflict", prompt: &prompt, schema: step.schema.as_deref(), resume: session.as_deref() };
+        let (report, session, by) = match self.ask_of::<DevReport>(index, &step, &ask, order, |_| "replied".to_string())? {
+            Ok(found) => found,
+            Err(error) => return self.unresolved(name, None, format!("the developer gave no usable answer: {error}")),
+        };
+        if session.is_some() {
+            self.dev_session = session;
+            self.dev_by = Some(by.limit_key());
+        }
+        #[cfg(debug_assertions)]
+        test_crash("conflict");
+
+        // Fixed gates, as after develop, with the conflicted files as the scope.
+        if let Some(problem) = self.history_changed("the developer")? {
+            return self.unresolved(name, Some("history"), problem);
+        }
+        if git::merging(&self.worktree).as_deref() != Some(conflict.theirs.as_str()) {
+            return self.unresolved(name, Some("history"), "the developer ended the merge itself. Only the engine runs git".to_string());
+        }
+        let notes = report.notes.trim();
+        if notes.to_ascii_uppercase().starts_with(CANNOT_KEEP_BOTH) {
+            return self.unresolved(name, Some("conflict-sides"), format!("the developer says the two sides can't both be kept. Its notes: {notes}"));
+        }
+        let left = self.conflict_left.clone().unwrap_or_default();
+        let changed = git::changed_between(&self.worktree, &left, &git::snapshot(&self.worktree)?)?;
+        let other: Vec<String> = changed.iter().filter(|f| !conflict.files.contains(f)).cloned().collect();
+        if !other.is_empty() {
+            return self.unresolved(name, Some("conflict-files"), format!("the developer changed files that did not conflict: {}", other.join(", ")));
+        }
+        self.gate("conflict-files", None)?;
+        let marked = git::with_markers(&self.worktree, &conflict.files);
+        if !marked.is_empty() {
+            return self.unresolved(name, Some("conflict-markers"), format!("conflict markers are left in {}", marked.join(", ")));
+        }
+        self.gate("conflict-markers", None)?;
+
+        let resolved = if conflict.files.len() == 1 { "1 file".to_string() } else { format!("{} files", conflict.files.len()) };
+        println!("  develop: conflict round, resolved {resolved}");
+        let subject = format!("merge: {} into {}", self.base, self.branch);
+        let body = format!("Issue #{}. The developer resolved the conflicts in {}.", self.issue.number, conflict.files.join(", "));
+        let sha = git::commit_all(&self.worktree, &subject, &body)?;
+        if git::merging(&self.worktree).is_some() || git::git(&self.worktree, &["rev-parse", "HEAD^2"]).ok().as_deref() != Some(conflict.theirs.as_str()) {
+            bail!("committing the resolved merge did not make a merge of {}", conflict.theirs);
+        }
+        println!("  committed {} \"{subject}\"", &sha[..sha.len().min(10)]);
+        self.store.set_head(&self.repo, self.issue.number, &sha)?;
+        self.expected = sha.clone();
+        self.head_sha = Some(sha.clone());
+        self.conflict = Some(Conflict { merged: Some(sha.clone()), summary: report.summary.trim().to_string(), notes: notes.to_string(), ..conflict.clone() });
+        self.engine_step(name, "resolved", started)?;
+        Ok(BaseMerge::Conflict(Outcome::Again(format!(
+            "{} moved to {}, and merging it in conflicted in {}. The developer resolved the conflicts, and the merge is committed as {sha}",
+            self.base,
+            conflict.theirs,
+            conflict.files.join(", ")
+        ))))
+    }
+
+    /// A conflict round that did not resolve the conflict. Logs the gate
+    /// that failed, when one did, and leaves it to a person as before
+    /// conflict rounds. `take_in_base` undoes the merge.
+    fn unresolved(&mut self, name: &str, gate: Option<&str>, why: String) -> Result<BaseMerge> {
+        let conflict = self.conflict.clone().ok_or_else(|| anyhow!("no conflict to resolve"))?;
+        let why = match gate {
+            Some(gate) => {
+                self.gate(gate, Some(why.clone()))?;
+                format!("{gate} gate: {why}")
+            }
+            None => why,
+        };
+        println!("  {name}: the conflict round did not resolve it, {}", first_line(&why));
+        Ok(BaseMerge::Conflict(Outcome::Stop(format!(
+            "{} moved to {}, and merging it in conflicts in: {}. The developer's conflict round did not resolve it: {why}. A person resolves this",
+            self.base,
+            conflict.theirs,
+            conflict.files.join(", ")
+        ))))
     }
 
     /// Pushes the branch and opens the pull request, or refreshes its body
@@ -2723,7 +2979,7 @@ impl Run<'_> {
     }
 
     /// Merges the pull request, at the commit everything was judged on.
-    fn merge(&mut self) -> Result<Outcome> {
+    fn merge(&mut self, index: usize) -> Result<Outcome> {
         // One merge at a time per repository. Without this, two issues can
         // both see an unmoved base branch and both merge, and the second
         // lands on code it was never verified with. It covers this machine's
@@ -2735,7 +2991,7 @@ impl Run<'_> {
             None => Some(lock::acquire(&self.home, &format!("merge-{}", util::repo_dir_name(&self.repo)), &|| println!("  merge: waiting for another issue's merge to finish"))?),
         };
         // The base branch may have moved while GitHub was checking.
-        match self.sync("merge")? {
+        match self.sync(index, "merge")? {
             Outcome::Pass => {}
             other => return Ok(other),
         }
@@ -2929,6 +3185,12 @@ impl Run<'_> {
         out.push_str(&format!("- Commit verified: `{head}`\n"));
         out.push_str(&format!("- Device: {}, flows in `{}/`\n", self.device.name, self.device.folder));
         out.push_str("- Scope gate: passed, every changed file is inside the issue's scope\n");
+        if let Some(conflict) = self.conflict.as_ref().filter(|c| c.merged.is_some()) {
+            let outside = outside_scope(&conflict.files, &self.issue.marker.scope);
+            if !outside.is_empty() {
+                out.push_str(&format!("- Conflict round: the developer also resolved conflicts with `{}` in {}, outside the scope, and changed nothing else\n", self.base, outside.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
+            }
+        }
         out.push_str("- Locked flows: the developer's change touches no file in `.maestro/`\n");
         out.push_str(&format!("- `./verify.sh`, run by the engine on this commit: {}\n", self.verify.as_deref().unwrap_or("not run")));
         if let Some((vendor, verdict)) = &self.review {
@@ -2985,6 +3247,20 @@ impl Run<'_> {
         if let Some((_, verdict)) = &self.review {
             notes.push(format!("Reviewer: {}", verdict.summary.trim()));
             notes.extend(verdict.of(ItemKind::PersonCheck));
+        }
+        if let Some((conflict, sha)) = self.conflict.as_ref().and_then(|c| c.merged.as_ref().map(|sha| (c, sha))) {
+            let mut note = format!(
+                "Conflict with `{}`: merging it in at `{}` conflicted in {}. The developer resolved it in `{}`: {}",
+                self.base,
+                &conflict.theirs[..conflict.theirs.len().min(10)],
+                conflict.files.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "),
+                &sha[..sha.len().min(10)],
+                conflict.summary
+            );
+            if !conflict.notes.is_empty() {
+                note.push_str(&format!(" Its notes: {}", conflict.notes));
+            }
+            notes.push(note);
         }
         notes.extend(self.flaky.iter().map(|line| format!("Flaky flow in {line}")));
         out.push_str(&bullets(&notes, false));
@@ -3267,6 +3543,8 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         flows_refused: flows_refused.take(),
         acceptance_step: acceptance_index.map(|i| steps[i].name.clone()),
         red_step: red_index.map(|i| steps[i].name.clone()),
+        conflict: None,
+        conflict_left: None,
     };
 
     let start = match interrupted {
@@ -3294,10 +3572,10 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         store.set_stage(&repo, issue.number, name, "running", None)?;
         let result = match steps.get(index) {
             None => match name.as_str() {
-                "sync" => run.sync("sync"),
+                "sync" => run.sync(index, "sync"),
                 "pr" => run.publish(index, summary.as_ref()),
                 "github" => run.github(),
-                "merge" => run.merge(),
+                "merge" => run.merge(index),
                 other => Err(anyhow!("'{other}' is not a step the engine knows")),
             },
             Some(step) => match (step.def.kind, step.def.role) {
