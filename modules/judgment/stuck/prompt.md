@@ -50,6 +50,8 @@ Attempt {{attempt}} stopped at the `{{failed_step}}` step:
 
 None of these skips a check. A new attempt goes through every gate again.
 
+A new attempt starts from nothing, except for the acceptance flows when you say they are not part of the problem. It then keeps them instead of having them written again, and checks again that they fail on the app as it is when the base branch has moved.
+
 Pick only an action listed as available. An unavailable or unknown action is treated as `escalate`.
 
 # Your final message
@@ -58,6 +60,7 @@ Reply with only the JSON object described by the output schema:
 
 - `action`: one of the actions above.
 - `reason`: what went wrong and why this action, in two to five sentences. A person will read it.
+- `keep_flows`: `true` when the acceptance flows are not part of the problem, as when the developer's approach failed or the environment broke, so a new attempt keeps them. `false` when a flow may be wrong, may test the wrong thing, or may be why the attempt failed, and when you are not sure. It matters only for `retry`, `switch-vendor` and `research`.
 - `split`: an empty list unless the action is `split`. Otherwise one entry per new issue:
   - `key`: a short lowercase name, unique among the entries, such as `store` or `list-ui`.
   - `title` and `summary`.

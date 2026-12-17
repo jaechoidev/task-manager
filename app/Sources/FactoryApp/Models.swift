@@ -710,8 +710,9 @@ enum VerdictTone: Equatable {
     case good, warn, bad
 }
 
-/// Verdicts the engine writes for a step that went as it should.
-let goodVerdicts: Set<String> = ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed"]
+/// Verdicts the engine writes for a step that went as it should. `reused`
+/// is an acceptance or red step that kept an earlier attempt's flows.
+let goodVerdicts: Set<String> = ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed", "reused"]
 /// Neither a failure nor a plain pass: a step skipped or held by a usage
 /// limit, or a judgment that sends the issue on another way.
 let warnVerdicts: Set<String> = ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split"]

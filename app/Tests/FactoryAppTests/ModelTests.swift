@@ -264,7 +264,7 @@ final class ModelTests: XCTestCase {
     func testOnlyKnownGoodVerdictsShowAsPasses() {
         // Every verdict the engine writes: steps, gates, agents, the flow
         // ruling and the judgment.
-        for verdict in ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed"] {
+        for verdict in ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed", "reused"] {
             XCTAssertEqual(verdictTone(verdict), .good, verdict)
         }
         for verdict in ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split"] {

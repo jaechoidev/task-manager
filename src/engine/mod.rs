@@ -130,6 +130,59 @@ struct Acceptance {
     report: AcceptanceReport,
 }
 
+/// An attempt's acceptance flows, carried into the next attempt because they
+/// were not the problem. That attempt's acceptance step commits them again
+/// instead of asking for new ones.
+#[derive(Clone, Serialize, Deserialize)]
+struct KeptFlows {
+    /// The attempt they come from.
+    attempt: u32,
+    /// What that attempt's acceptance step left, with the commit they are in.
+    acceptance: Acceptance,
+    /// Who made the writer's model. The next developer must still differ.
+    family: Option<String>,
+    /// Every accessibility ID development must implement: the plan's, plus
+    /// any the writer added.
+    ids: Vec<String>,
+    /// The base commit the red check found them failing on, and what it said.
+    /// None when the workflow has no red check.
+    red: Option<(String, String)>,
+}
+
+/// How an attempt ended, as far as its acceptance flows go.
+struct Ending<'a> {
+    /// The step it stopped at.
+    stopped_at: &'a str,
+    /// The steps that write the flows and check that they fail.
+    acceptance: &'a str,
+    red: Option<&'a str>,
+    /// Whether the judgment said the flows are not part of the problem.
+    keep_flows: bool,
+    /// Whether the developer asked for a flow change in this attempt, and
+    /// whether the acceptance writer accepted one.
+    asked: bool,
+    accepted: bool,
+}
+
+/// Whether an attempt's flows may go on to the next attempt. Only what the
+/// engine knows counts, never the judgment's free text. Err says why the
+/// flows are written again.
+fn flows_stand(ending: &Ending) -> std::result::Result<(), String> {
+    if ending.stopped_at == ending.acceptance || Some(ending.stopped_at) == ending.red {
+        return Err(format!("the attempt stopped at `{}`", ending.stopped_at));
+    }
+    if ending.accepted {
+        return Err("an accepted flow change request changed them".to_string());
+    }
+    if ending.asked {
+        return Err("the developer asked for a flow change".to_string());
+    }
+    if !ending.keep_flows {
+        return Err("the judgment did not say they are not part of the problem".to_string());
+    }
+    Ok(())
+}
+
 /// The researcher's final message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -256,6 +309,11 @@ struct Progress {
     carried: Vec<String>,
     #[serde(default)]
     flaky: Vec<String>,
+    /// Flows an earlier attempt left, for the acceptance step to keep.
+    #[serde(default)]
+    keep: Option<KeptFlows>,
+    #[serde(default)]
+    red_stands: Option<String>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -411,6 +469,12 @@ struct Run<'a> {
     /// log with the pass it was in: `pass 3: full: after-drop failed, then
     /// passed on a rerun (flaky)`.
     flaky: Vec<String>,
+    /// Acceptance flows an earlier attempt wrote, which this attempt keeps
+    /// when they still apply. The acceptance step takes them.
+    keep: Option<KeptFlows>,
+    /// Why the red step need not run: the acceptance step kept flows whose
+    /// red check stands for this base. What the red step logs.
+    red_stands: Option<String>,
 }
 
 /// How merging the base branch in went.
@@ -758,6 +822,8 @@ impl Run<'_> {
             approved_patch: self.approved_patch.clone(),
             carried: self.carried.clone(),
             flaky: self.flaky.clone(),
+            keep: self.keep.clone(),
+            red_stands: self.red_stands.clone(),
         };
         // Written whole or not at all, so a crash never leaves half a file.
         let file = self.run_dir.join("progress.json");
@@ -801,6 +867,8 @@ impl Run<'_> {
         self.approved_patch = progress.approved_patch;
         self.carried = progress.carried;
         self.flaky = progress.flaky;
+        self.keep = progress.keep;
+        self.red_stands = progress.red_stands;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
 
@@ -1231,13 +1299,20 @@ impl Run<'_> {
         Ok(None)
     }
 
-    /// Writes the issue's new acceptance flows, before any code exists.
-    fn acceptance(&mut self, index: usize, step: &Step) -> Result<Outcome> {
+    /// Writes the issue's new acceptance flows, before any code exists. When
+    /// an earlier attempt's flows were not the problem, it keeps those
+    /// instead. `red` is the workflow's check that they fail, if it has one.
+    fn acceptance(&mut self, index: usize, step: &Step, red: Option<&Step>) -> Result<Outcome> {
         let new = self.flow_paths(true);
         if new.is_empty() {
             println!("  {}: skipped, the issue adds no flow", step.name);
             self.note(step, "skipped")?;
             return Ok(Outcome::Pass);
+        }
+        if let Some(kept) = self.keep.take() {
+            if let Some(outcome) = self.keep_flows(index, step, red, kept)? {
+                return Ok(outcome);
+            }
         }
         let values = self.issue_values();
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1303,6 +1378,136 @@ impl Run<'_> {
         self.acceptance_family = Some(by.family.clone());
         self.acceptance = Some(Acceptance { vendor: by.provider, sha, report });
         Ok(Outcome::Pass)
+    }
+
+    /// Commits the flows an earlier attempt wrote, on this attempt's base, in
+    /// place of a new call. The engine makes the commit, as for new flows.
+    /// When the base moved, the red check runs on them first. None when they
+    /// no longer apply: the worktree is then as it was, and the flows are
+    /// written again.
+    fn keep_flows(&mut self, index: usize, step: &Step, red: Option<&Step>, kept: KeptFlows) -> Result<Option<Outcome>> {
+        let from = kept.attempt;
+        let before = self.expected.clone();
+        let short = |sha: &str| sha[..sha.len().min(10)].to_string();
+        if let Err(conflicts) = git::pick(&self.worktree, &kept.acceptance.sha)? {
+            let why = if conflicts.is_empty() {
+                format!("their commit {} could not be applied", short(&kept.acceptance.sha))
+            } else {
+                format!("applying them conflicts with {} in {}", self.base, conflicts.join(", "))
+            };
+            return self.write_flows_again(step, from, &before, &why);
+        }
+        // The same gates new flows pass: exactly the issue's new flow files,
+        // plain Maestro, and IDs that are listed or in the code.
+        let new = self.flow_paths(true);
+        let mut changed = git::changed_files(&self.worktree, &before)?;
+        let mut wanted = new.clone();
+        changed.sort();
+        wanted.sort();
+        if changed != wanted {
+            return self.write_flows_again(step, from, &before, &format!("they change {changed:?}, and the issue adds {wanted:?}"));
+        }
+        if let Some((_, problem)) = self.flow_problems(&new, &kept.ids)? {
+            return self.write_flows_again(step, from, &before, &problem);
+        }
+        let subject = format!("test(acceptance): flows for #{}", self.issue.number);
+        let body = format!("Issue #{}\n\nKept from attempt {from}, where they were {}.", self.issue.number, short(&kept.acceptance.sha));
+        let sha = git::commit_all(&self.worktree, &subject, &body)?;
+        println!("  committed {} \"{subject}\": {}", short(&sha), new.join(", "));
+        self.expected = sha.clone();
+        self.ids = kept.ids;
+        self.acceptance_family = kept.family;
+        self.acceptance = Some(Acceptance { sha, ..kept.acceptance });
+        match (red, kept.red) {
+            (None, _) => println!("  {}: kept the flows from attempt {from}", step.name),
+            // They already failed on this exact app.
+            (Some(_), Some((base, result))) if base == self.base_sha => {
+                println!("  {}: kept the flows from attempt {from} (base unchanged, red skipped)", step.name);
+                self.red = Some(result);
+                self.red_stands = Some(format!("the kept flows failed on this same base in attempt {from}"));
+            }
+            // They must still fail on the new base. Run here, so that a
+            // failure can still fall back to writing them again.
+            (Some(red), earlier) => {
+                let since = if earlier.is_some() { format!(" since {} moved", self.base) } else { String::new() };
+                println!("  {}: kept the flows from attempt {from}, red again{since}", step.name);
+                let outcome = self.check(index, red)?;
+                if let Outcome::Rework(why) | Outcome::Stop(why) | Outcome::Again(why) = &outcome {
+                    let why = format!("`{}` did not pass on them: {}", red.name, first_line(why));
+                    return self.write_flows_again(step, from, &before, &why);
+                }
+                self.red_stands = Some(format!("it already ran on the kept flows, at the {} step", step.name));
+            }
+        }
+        self.note(step, "reused")?;
+        Ok(Some(Outcome::Pass))
+    }
+
+    /// Puts the worktree back to `before`, when kept flows no longer apply,
+    /// and says why. None: the acceptance step writes the flows again.
+    fn write_flows_again(&mut self, step: &Step, from: u32, before: &str, why: &str) -> Result<Option<Outcome>> {
+        println!("  {}: could not keep the flows from attempt {from}: {why}. Writing them again", step.name);
+        git::git(&self.worktree, &["reset", "--quiet", "--hard", before])?;
+        git::git(&self.worktree, &["clean", "--quiet", "-fd"])?;
+        self.expected = before.to_string();
+        self.ids = self.issue.marker.accessibility_ids.clone();
+        self.acceptance_family = None;
+        self.acceptance = None;
+        self.red = None;
+        self.red_stands = None;
+        Ok(None)
+    }
+
+    /// The red step, when the acceptance step kept flows whose red check
+    /// stands for this base.
+    fn reuse_red(&mut self, step: &Step) -> Result<Outcome> {
+        let why = self.red_stands.take().unwrap_or_default();
+        println!("  {}: skipped, {why}", step.name);
+        self.note(step, "reused")?;
+        Ok(Outcome::Pass)
+    }
+
+    /// Whether the developer asked for a flow change in this attempt, and
+    /// whether the acceptance writer accepted one.
+    fn flow_requests(&self) -> (bool, bool) {
+        let accepted = matches!(self.ruling, Some((_, Some(_))));
+        let asked = self.ruling.is_some() || self.dev.as_ref().is_some_and(|d| d.flow_change_request.is_some());
+        (asked, accepted)
+    }
+
+    /// What the next attempt keeps of this one's flows, once a judgment
+    /// asked for a new attempt. None when this attempt committed none.
+    /// Otherwise the flows, or why they are written again. `next_dev` is the
+    /// next attempt's developer step and `avoid` the families it rules out.
+    fn flows_for_next(&self, attempt: u32, ending: &Ending, next_dev: &Step, avoid: &[String]) -> Option<std::result::Result<KeptFlows, String>> {
+        let acceptance = self.acceptance.clone()?;
+        if let Err(why) = flows_stand(ending) {
+            return Some(Err(why));
+        }
+        // The next developer must still come from another family than the
+        // writer, also when the vendors are swapped.
+        if let Some(family) = &self.acceptance_family {
+            if !self.can_develop_apart(next_dev, avoid, family) {
+                return Some(Err(format!("{family} wrote them, and nobody from another family may develop next")));
+            }
+        }
+        Some(Ok(KeptFlows {
+            attempt,
+            acceptance,
+            family: self.acceptance_family.clone(),
+            ids: self.ids.clone(),
+            red: self.red.clone().map(|result| (self.base_sha.clone(), result)),
+        }))
+    }
+
+    /// Whether someone qualified may develop who is from neither `family`
+    /// nor a family in `avoid`. Quota is left out, since a wait fixes that.
+    fn can_develop_apart(&self, dev: &Step, avoid: &[String], family: &str) -> bool {
+        let Ok(order) = self.order(dev) else {
+            return false;
+        };
+        let not: Vec<String> = avoid.iter().cloned().chain([family.to_string()]).collect();
+        providers::choose(&order, &|c| self.qualified(c), &not, &|_| None).is_ok()
     }
 
     /// The developer's turn. With `feedback`, this is a fix round: the
@@ -2226,9 +2431,11 @@ impl Run<'_> {
     }
 
     /// Asks the judgment module what should happen to a stuck issue. The
-    /// answer is one action from a fixed menu, checked by code.
+    /// answer is one action from a fixed menu, checked by code. Also says
+    /// whether the judgment found the acceptance flows are not part of the
+    /// problem.
     #[allow(clippy::too_many_arguments)]
-    fn judge(&mut self, index: usize, step: &Step, attempt: u32, failed: &str, failure: &str, earlier: &[String], menu: judgment::Menu) -> Result<(judgment::Action, String)> {
+    fn judge(&mut self, index: usize, step: &Step, attempt: u32, failed: &str, failure: &str, earlier: &[String], menu: judgment::Menu) -> Result<(judgment::Action, String, bool)> {
         let mut history: Vec<String> = self
             .store
             .steps(&self.repo, self.issue.number, &self.run_id)?
@@ -2262,7 +2469,9 @@ impl Run<'_> {
         self.store.set_stage(&self.repo, self.issue.number, "judgment", "running", None)?;
         let ask = Ask { name: "judgment", prompt: &prompt, schema: step.schema.as_deref(), resume: None };
         let reply = self.ask::<judgment::Decision>(index, step, &ask, |d| d.action.clone())?.map(|(decision, _, _)| decision);
-        Ok(judgment::settle(reply, menu))
+        let keep_flows = reply.as_ref().is_ok_and(|decision| decision.keep_flows);
+        let (action, reason) = judgment::settle(reply, menu);
+        Ok((action, reason, keep_flows))
     }
 
     /// Turns a proposed split into a plan file on its own branch and opens a
@@ -2529,6 +2738,11 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         .iter()
         .position(|s| s.def.role == Some(Role::Dev))
         .ok_or_else(|| anyhow!("the workflow has no dev step"))?;
+    // The check that the new flows fail, between writing them and developing.
+    let acceptance_index = steps.iter().position(|s| s.def.role == Some(Role::Acceptance));
+    let red_index = acceptance_index.and_then(|first| {
+        (first + 1..dev_index).find(|&i| steps[i].def.kind == Kind::Check && steps[i].def.run.as_deref().unwrap_or("").contains("{{new_flows}}"))
+    });
     // After the workflow's own steps come the engine's: take in a moved base
     // branch, push and open the pull request, wait on GitHub, merge. A repo
     // with no `github` block stops with the pull request open.
@@ -2550,10 +2764,12 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     let worktree = home.join("worktrees").join(&name).join(format!("issue-{}", issue.number));
     let runs = home.join("runs").join(&name).join(format!("issue-{}", issue.number));
     // One pass through this loop is one attempt at the issue. A judgment may
-    // ask for another, which starts from nothing.
+    // ask for another, which starts from nothing, except for the acceptance
+    // flows when they were not the problem.
     let mut attempt = 1u32;
     let mut earlier: Vec<String> = Vec::new();
     let mut research_question: Option<String> = None;
+    let mut kept_flows: Option<KeptFlows> = None;
     let mut git_lock = Some(git_lock);
     loop {
     // An earlier run that was cut off, or stopped by hand, picks up where it
@@ -2679,6 +2895,8 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         approved_patch: None,
         carried: Vec::new(),
         flaky: Vec::new(),
+        keep: kept_flows.take(),
+        red_stands: None,
     };
 
     let start = match interrupted {
@@ -2714,7 +2932,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
             },
             Some(step) => match (step.def.kind, step.def.role) {
                 (Kind::Agent, Some(Role::Research)) => run.research(index, step),
-                (Kind::Agent, Some(Role::Acceptance)) => run.acceptance(index, step),
+                (Kind::Agent, Some(Role::Acceptance)) => run.acceptance(index, step, red_index.map(|i| &steps[i])),
                 (Kind::Agent, Some(Role::Dev)) => run.develop(index, step, turn.feedback).and_then(|outcome| {
                     // A flow change request is ruled on before anything judges the code.
                     let request = run.dev.as_ref().and_then(|d| d.flow_change_request.clone()).filter(|r| !r.trim().is_empty());
@@ -2724,6 +2942,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                     }
                 }),
                 (Kind::Agent, Some(Role::Review)) => run.review(index, step),
+                (Kind::Check, _) if Some(index) == red_index && run.red_stands.is_some() => run.reuse_red(step),
                 (Kind::Check, _) => run.check(index, step),
                 _ => Err(anyhow!("step '{}' has a kind the engine can't run yet", step.name)),
             },
@@ -2758,16 +2977,16 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         if let Some(judge) = &judgment {
             let menu = judgment::Menu { attempts_left: judgments.saturating_sub(attempt - 1), research: can_research };
             let mut notes = earlier.clone();
-            let mut decided = (judgment::Action::Escalate, String::new());
+            let mut decided = (judgment::Action::Escalate, String::new(), false);
             for round in 0..2 {
-                let (action, reason) = run.judge(names.len(), judge, attempt, &step, &failure, &notes, menu)?;
+                let (action, reason, keep_flows) = run.judge(names.len(), judge, attempt, &step, &failure, &notes, menu)?;
                 let judgment::Action::Split(list) = &action else {
-                    decided = (action, reason);
+                    decided = (action, reason, keep_flows);
                     break;
                 };
                 match run.propose_split(list, &reason)? {
                     Ok(url) => {
-                        decided = (action, format!("{reason}\nThe split is proposed as a plan in {url}. Nothing is created until a person merges it."));
+                        decided = (action, format!("{reason}\nThe split is proposed as a plan in {url}. Nothing is created until a person merges it."), keep_flows);
                         break;
                     }
                     Err(problems) if round == 0 => {
@@ -2775,11 +2994,11 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                         notes.push(format!("You proposed a split, and it is not a valid plan:\n{problems}\nPropose a valid one, or choose another action."));
                     }
                     Err(problems) => {
-                        decided = (judgment::Action::Escalate, format!("The judgment proposed a split twice, and neither was a valid plan:\n{problems}"));
+                        decided = (judgment::Action::Escalate, format!("The judgment proposed a split twice, and neither was a valid plan:\n{problems}"), false);
                     }
                 }
             }
-            let (action, reason) = decided;
+            let (action, reason, keep_flows) = decided;
             println!("  judgment: {}. {}", action.name(), first_line(&reason));
             if matches!(action, judgment::Action::Retry | judgment::Action::SwitchVendor | judgment::Action::Research) {
                 if action == judgment::Action::Research {
@@ -2804,6 +3023,23 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                         }
                     }
                 }
+                // The flows go on to the next attempt when nothing the engine
+                // knows says they were the problem.
+                let (asked, accepted) = run.flow_requests();
+                let acceptance_name = acceptance_index.map(|i| steps[i].name.clone()).unwrap_or_default();
+                let red_name = red_index.map(|i| steps[i].name.clone());
+                let ending = Ending { stopped_at: &step, acceptance: &acceptance_name, red: red_name.as_deref(), keep_flows, asked, accepted };
+                kept_flows = match run.flows_for_next(attempt, &ending, &steps[dev_index], &avoid_dev) {
+                    Some(Ok(kept)) => {
+                        println!("  the next attempt keeps the acceptance flows of this one");
+                        Some(kept)
+                    }
+                    Some(Err(why)) => {
+                        println!("  the next attempt writes its acceptance flows again: {why}");
+                        None
+                    }
+                    None => None,
+                };
                 attempt += 1;
                 continue;
             }
@@ -3188,6 +3424,51 @@ mod tests {
         assert_eq!(reconciled("merged", "done", "merged"), None);
         assert_eq!(reconciled("github", "running", "merged"), None);
         assert_eq!(reconciled("develop", "waiting", "closed"), None);
+    }
+
+    #[test]
+    fn flows_go_on_only_when_nothing_says_they_were_the_problem() {
+        let ending = |stopped_at, keep_flows, asked, accepted| Ending { stopped_at, acceptance: "acceptance", red: Some("red"), keep_flows, asked, accepted };
+        // As BLNK-Tracker-Water #98 and #101: the developer's approach failed review.
+        assert_eq!(flows_stand(&ending("review", true, false, false)), Ok(()));
+        assert_eq!(flows_stand(&ending("github", true, false, false)), Ok(()));
+        // The judgment did not clear them, which is also what a reply without the field says.
+        assert!(flows_stand(&ending("review", false, false, false)).unwrap_err().contains("the judgment did not say"));
+        // A flow change request, asked or accepted, whatever the judgment says.
+        assert!(flows_stand(&ending("verify", true, true, false)).unwrap_err().contains("asked for a flow change"));
+        assert!(flows_stand(&ending("verify", true, true, true)).unwrap_err().contains("accepted flow change request"));
+        // The attempt failed writing them or checking that they fail.
+        assert_eq!(flows_stand(&ending("acceptance", true, false, false)), Err("the attempt stopped at `acceptance`".to_string()));
+        assert_eq!(flows_stand(&ending("red", true, false, false)), Err("the attempt stopped at `red`".to_string()));
+        // A workflow without a red check has no step of that name to stop at.
+        assert_eq!(flows_stand(&Ending { red: None, ..ending("red", true, false, false) }), Ok(()));
+    }
+
+    #[test]
+    fn a_progress_file_from_before_kept_flows_still_resumes() {
+        // As this version of the engine wrote it, before `keep` and `red_stands`.
+        let old = r#"{
+            "names": ["acceptance", "red", "develop", "verify", "review"], "index": 3,
+            "used": {"local": 0, "github": 0, "syncs": 0}, "feedback": null,
+            "base_sha": "aaa", "expected": "bbb", "head_sha": "bbb",
+            "acceptance": {"vendor": "claude", "sha": "ccc", "report": {"summary": "s", "flows": [".maestro/a.yaml"], "added_ids": [], "notes": ""}},
+            "red": "passed (exit 0, 3 s)", "ids": ["a.b"], "fixes": [], "pr": null, "merged": false,
+            "dev": null, "dev_vendor": "codex", "dev_subject": null, "first_subject": null, "dev_session": null,
+            "earlier_review": null, "ruling": null, "verify": null, "review": null
+        }"#;
+        let progress: Progress = serde_json::from_str(old).unwrap();
+        assert!(progress.keep.is_none() && progress.red_stands.is_none());
+        assert_eq!(progress.acceptance.map(|a| a.sha), Some("ccc".to_string()));
+
+        // What this version writes comes back whole.
+        let mut value: Value = serde_json::from_str(old).unwrap();
+        let kept = json!({"attempt": 1, "acceptance": value["acceptance"].clone(), "family": "anthropic", "ids": ["a.b"], "red": ["aaa", "passed (exit 0, 3 s)"]});
+        value["keep"] = kept;
+        value["red_stands"] = json!("the kept flows failed on this same base in attempt 1");
+        let progress: Progress = serde_json::from_value(value).unwrap();
+        let kept = progress.keep.unwrap();
+        assert_eq!((kept.attempt, kept.family.as_deref(), kept.red), (1, Some("anthropic"), Some(("aaa".to_string(), "passed (exit 0, 3 s)".to_string()))));
+        assert!(progress.red_stands.unwrap().contains("same base"));
     }
 
     #[test]

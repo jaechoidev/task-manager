@@ -2,8 +2,10 @@
 //! code decides whether that pick is allowed.
 //!
 //! No menu item skips a gate. `retry` and `switch-vendor` start the issue
-//! over, through every check again. `split` only proposes a plan for a
-//! person to approve. Anything else, and anything malformed, is `escalate`.
+//! over, through every check again. Only the acceptance flows may carry over,
+//! when `keep_flows` says they were not the problem, and the engine has the
+//! last word on that. `split` only proposes a plan for a person to approve.
+//! Anything else, and anything malformed, is `escalate`.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,12 @@ pub struct Decision {
     pub reason: String,
     #[serde(default)]
     pub split: Vec<SplitIssue>,
+    /// Whether the acceptance flows are not part of the problem, so a new
+    /// attempt may keep them instead of having them written again. A reply
+    /// without it, as from a judgment module older than this field, counts
+    /// as false: the flows are written again, as before.
+    #[serde(default)]
+    pub keep_flows: bool,
 }
 
 /// What the engine will do.
@@ -202,7 +210,7 @@ mod tests {
             accessibility_ids: Vec::new(),
             depends_on: if n == 2 { vec!["part-1".into()] } else { Vec::new() },
         };
-        Decision { action: action.into(), reason: "The developer went in circles.".into(), split: (1..=split).map(issue).collect() }
+        Decision { action: action.into(), reason: "The developer went in circles.".into(), split: (1..=split).map(issue).collect(), keep_flows: false }
     }
 
     const OPEN: Menu = Menu { attempts_left: 1, research: false };
@@ -237,6 +245,19 @@ mod tests {
         // A split of one issue is not a split. It is still allowed with no attempts left.
         assert!(settle(Ok(decision("split", 1)), OPEN).1.contains("at least two issues"));
         assert!(matches!(settle(Ok(decision("split", 2)), SPENT).0, Action::Split(_)));
+    }
+
+    #[test]
+    fn a_reply_without_keep_flows_has_the_flows_written_again() {
+        // As an older judgment module answers: no field.
+        let old: Decision = serde_json::from_str(r#"{"action":"retry","reason":"A wrong path.","split":[]}"#).unwrap();
+        assert!(!old.keep_flows);
+        let new: Decision = serde_json::from_str(r#"{"action":"retry","reason":"A wrong path.","split":[],"keep_flows":true}"#).unwrap();
+        assert!(new.keep_flows);
+        // The built-in module asks for it, as a strict schema needs every field.
+        let schema: serde_json::Value = serde_json::from_str(&crate::engine::workflow::builtin("judgment/stuck", "decision.schema.json").unwrap()).unwrap();
+        assert_eq!(schema["properties"]["keep_flows"]["type"], "boolean");
+        assert!(schema["required"].as_array().unwrap().iter().any(|field| field == "keep_flows"));
     }
 
     #[test]
