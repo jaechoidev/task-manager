@@ -2093,7 +2093,7 @@ impl Run<'_> {
     /// created from it until a person merges that pull request. Returns the
     /// pull request's URL, or what the plan validator found wrong.
     fn propose_split(&self, issues: &[judgment::SplitIssue], reason: &str) -> Result<std::result::Result<String, String>> {
-        let plan_id = format!("{}-split-{}", self.issue.plan, self.issue.number);
+        let plan_id = judgment::split_plan_id(&self.issue.plan, self.issue.number);
         let milestone = self.issue.milestone.as_ref().map(|m| m.title.as_str());
         // The smaller issues run on the device this one runs on.
         let device = self.issue.labels.iter().find(|label| label.starts_with(workflow::DEVICE_LABEL)).map(String::as_str);

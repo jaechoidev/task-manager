@@ -74,7 +74,7 @@ pub fn drift(live: &[(String, String)], wanted: &[(String, String)]) -> Drift {
 }
 
 /// The sha git gives a file with this text, as GitHub's trees list it.
-fn blob_sha(text: &str) -> Result<String> {
+pub fn blob_sha(text: &str) -> Result<String> {
     let mut child = Command::new("git")
         .args(["hash-object", "--stdin"])
         .stdin(Stdio::piped())
@@ -241,6 +241,24 @@ mod tests {
         // The interview sorts the Inbox and sets `carded`, and a tagged release sets `shipped`, through it.
         assert!(text("factory-interview").contains("`factory-roadmap`"), "the interview must use factory-roadmap");
         assert!(text("factory-promote").contains("`factory-roadmap`"), "a tagged release must mark the roadmap through factory-roadmap");
+    }
+
+    #[test]
+    fn a_fix_plan_merges_on_plan_validate_and_any_other_plan_waits_for_the_person() {
+        let (_, plan) = BUNDLED
+            .iter()
+            .find(|(path, _)| *path == ".claude/skills/factory-plan/SKILL.md")
+            .expect("factory-plan is not bundled");
+        let fixes = &plan[plan.find("## Fix plans").expect("factory-plan must have a Fix plans section")..];
+        for word in ["`-fixes`", "`size:S`", "`plan-validate`", "said in this conversation to file this fix", "`today` still needs the person's word"] {
+            assert!(fixes.contains(word), "the Fix plans section must keep {word}");
+        }
+        // No bypass for a fix plan: its merge goes through the rules like anyone's.
+        assert!(fixes.contains("gh pr merge <number> --merge --match-head-commit <sha>"));
+        assert!(!fixes.contains("--admin"), "a fix plan is never merged with --admin");
+        // Any other plan pull request stays the person's to merge.
+        assert!(plan.contains("**The person merges it.**"));
+        assert!(plan.contains("gh pr merge <number> --merge --admin --match-head-commit <sha>"));
     }
 
     #[test]

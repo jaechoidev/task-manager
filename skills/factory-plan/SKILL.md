@@ -123,7 +123,7 @@ A plan is named after the release it ships in, version first, so a release's pla
 | `docs/0.2.0.md` | none | The release: what goes in, its parts and its decisions |
 | `plans/0.2.0-<name>.md` | `plans/0.2.0-<name>.yaml` | One part of the release, such as `0.2.0-albums`. The file is its intent card |
 | `docs/0.2.0-check.md` | none | The person's check of the release on a device, before the tag |
-| none | `plans/0.2.0-fixes.yaml` | Fixes the check found, shipped in the same release. Fixes need no card |
+| none | `plans/0.2.0-fixes.yaml` | Fixes the check found, shipped in the same release. See [Fix plans](#fix-plans) |
 | none | `plans/0.2.1-fixes.yaml` | A fix after the tag is the next patch release |
 
 - A card lives in `plans/`, next to its plan and under the same name, because only plan files and promotions reach `main`. It merges in the plan's pull request, and unlike the plan it can be changed later, as the `factory-interview` skill says.
@@ -177,6 +177,24 @@ Then switch the checkout back to the branch it was on.
 ## After the pull request
 
 - The `plan-validate` check comments the batches it will run. Read it, and tell the person the pull request link and the batches. If `factory` couldn't run here, this comment is the first validation: fix what it reports before anything else.
-- **The person merges it.** `main` needs an approval the owner may bypass, and merging is how they approve the work. Merge it yourself only when the person says so in this conversation, for this pull request, then `gh pr merge <number> --merge --admin --match-head-commit <sha>`.
+- **The person merges it.** `main` needs the owner's review, which the owner may bypass, and merging is how they approve the work. Merge it yourself only when the person says so in this conversation, for this pull request, then `gh pr merge <number> --merge --admin --match-head-commit <sha>`. A fix plan's pull request is the one exception: see [Fix plans](#fix-plans).
 - After the merge, `plan-create` comments the issue numbers on the pull request. Tell the person, and that labelling them `today` starts the work. Don't label them yourself unless asked.
 - Once the card is on `main`, the branch `card/<plan-id>` is no longer needed. Ask before deleting it.
+
+## Fix plans
+
+A plan whose ID has `-fixes`, as in `0.3.0-fixes`, `0.3.0-fixes-2` or `0.3.0-fixes-amend`, is a fix plan. `main`'s CODEOWNERS gives `plans/*-fixes*.yaml` no owner, so its pull request needs no approval. Every other file still needs the owner's.
+
+- **Every issue is `size:S`.** The validator refuses any other issue in a fix plan. A fix that needs more goes in a plan with another name, which the person merges.
+- **It needs no card.** Its pull request holds the plan file and nothing else. Any other file in it needs the owner's review again.
+- **Merge it yourself only when both hold:** the person said in this conversation to file this fix, and the `plan-validate` check passed on the pull request's head commit. Read the commit, check, then merge it as a merge commit:
+
+  ```bash
+  gh pr view <number> --json headRefOid --jq .headRefOid
+  gh pr checks <number>
+  gh pr merge <number> --merge --match-head-commit <sha>
+  ```
+
+  If GitHub refuses it for a missing review, this repository's `main` still needs 1 approval for everything. Tell the person, who merges it, and that `factory repo init` on the owner's machine sets up fix plans.
+- **Then tell the person the new issue numbers,** once `plan-create` has commented them on the pull request.
+- **Adding `today` still needs the person's word,** as for any plan.

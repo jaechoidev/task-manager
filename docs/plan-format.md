@@ -61,7 +61,7 @@ An unknown field is an error, so a typo like `depend_on` is caught.
 
 A plan is named after the release it ships in, version first: `<version>-<name>`, as in `0.3.0-water`. A release's plans then sort together in `plans/`. The version matches the milestone, without its `v`.
 
-- `<version>-fixes`, as in `0.3.0-fixes`, holds the fixes a release's check finds before it is tagged.
+- `<version>-fixes`, as in `0.3.0-fixes`, holds the fixes a release's check finds before it is tagged. Every issue in it is `size:S`, and it needs no card. A pull request that changes only fix plans merges once `plan-validate` passes, with no review, in a repository whose `main` has CODEOWNERS (see the README).
 - A fix after the tag goes in the next patch version: `0.3.1-fixes`.
 - A plan's intent card sits next to it under the same name, `plans/0.3.0-water.md`. The `factory-interview` skill writes it. A project that keeps release documents in `docs/` names the release `docs/0.3.0.md`.
 - A new flow is named after the plan ID and the issue key, joined by `_`, with every `-` turned into `_`: `0.3.0_water_entry_ui.yaml`.
@@ -119,6 +119,8 @@ After the merge, `plan create` writes a line like "From #12, #15" in each new is
 | Device labels | With two or more devices in `factory.yaml`, an issue with no `device:` label in a plan the pull request changes. In a plan merged before, that's only a warning, and the issue runs on the first device. In any project, an issue with two, or with one naming a device the file doesn't list (`ios` is the only one when it lists none) |
 | Milestone and `from:` | `milestone: ""`, `from: [0]`, or `from: [12, 12]` |
 | File name | `plans/a.yaml` holding `plan: b` |
+| Fix plans | An issue without `size:S` in a plan whose ID has `-fixes`, such as `0.3.0-fixes` or `0.3.0-fixes-2`, in a plan the pull request changes. In a plan merged before, that's only a warning |
+| Merged plans stay | A plan file the pull request deletes or renames, with `--changed-since` as `plan-validate` runs it. Its issues link to it |
 
 It can't check a dependency you forgot when scopes don't overlap, whether an issue is the right size, or whether the acceptance criteria are good. Review the batch list for those.
 
