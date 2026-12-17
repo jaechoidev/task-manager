@@ -54,6 +54,13 @@ pub struct Entry {
     pub until: Option<u64>,
     /// Waiting: what for.
     pub waits_on: Option<String>,
+    /// Running: started outside this scheduler, as by `factory run` or
+    /// `factory retry` typed by a person, a retry from the API, or another
+    /// scheduler. It holds a place and its files all the same. `since` is
+    /// when it took the issue, as far as the scheduler can tell. A board
+    /// written before this field was kept reads as false.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 fn dir(home: &Path) -> PathBuf {
@@ -145,5 +152,16 @@ mod tests {
         remove(&home, std::process::id());
         assert!(live(&home).is_empty());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_board_written_before_runs_outside_were_marked_still_reads() {
+        let old = r#"{"number": 7, "key": "a", "title": "Add it", "since": 100, "until": null, "waits_on": null}"#;
+        let entry: Entry = serde_json::from_str(old).unwrap();
+        assert!(!entry.outside);
+        assert_eq!(entry.since, Some(100));
+        // Written again, the new field is there and the old ones are unchanged.
+        let written = serde_json::to_value(Entry { outside: true, ..entry }).unwrap();
+        assert_eq!(written, serde_json::json!({"number": 7, "key": "a", "title": "Add it", "since": 100, "until": null, "waits_on": null, "outside": true}));
     }
 }

@@ -124,6 +124,13 @@ pub fn stopping(home: &Path, repo: &str, number: u64) -> bool {
     lock::note_path(home, &super::issue_lock(repo, number), "stopping").exists()
 }
 
+/// True while a `factory stop` of this issue is still at work: its marker
+/// names a process that is alive. A stop that died leaves its marker behind.
+pub fn under_way(home: &Path, repo: &str, number: u64) -> bool {
+    let marker = lock::note_path(home, &super::issue_lock(repo, number), "stopping");
+    std::fs::read_to_string(marker).ok().and_then(|text| text.trim().parse::<u32>().ok()).is_some_and(util::alive)
+}
+
 /// Ends the run of an issue and everything it started, and keeps the issue
 /// for a person. `Ok(false)` when nothing was running it.
 pub fn stop(repo_dir: &Path, number: u64) -> Result<bool> {
@@ -230,7 +237,7 @@ fn stoppable(row: &IssueRow) -> bool {
 }
 
 /// Where an issue stands, after "it is".
-fn standing(row: &IssueRow) -> String {
+pub(crate) fn standing(row: &IssueRow) -> String {
     match (row.stage.as_str(), row.status.as_str()) {
         ("merged", _) => "merged".to_string(),
         (stage, "stopped") => format!("already stopped at {stage}"),

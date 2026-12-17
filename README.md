@@ -561,7 +561,7 @@ The build number is the upload time in UTC, as in `202612151430`. It only goes u
 | `GET /v1/providers` | What `factory providers` shows, as data: every provider and tier with what its check found, each job's list, the jobs a list can be given for, and the tiers being checked right now |
 | `POST /v1/providers` | Changes `providers.yaml`: `{"tiers": [{"provider", "tier", "model"}], "roles": {"<job>": [{"use", "tier"}]}, "check": true}`. Refused with every reason when the result would not be consistent. With `check`, each tier whose model changed is checked at once |
 | `POST /v1/providers/check` | Starts `factory providers check` for `{"provider", "tier"}` |
-| `GET /v1/schedule` | What runs where: each running scheduler's places with what holds them, what waits and what for, what is parked until when, who holds each slot of each pool, who is out of quota, the lent Macs, and `here_paused`, whether this Mac's own simulators are paused for full runs |
+| `GET /v1/schedule` | What runs where: each running scheduler's places with what holds them, what waits and what for, what is parked until when, who holds each slot of each pool, who is out of quota, the lent Macs, and `here_paused`, whether this Mac's own simulators are paused for full runs. Each issue has `outside`, true for a running issue the scheduler did not start, such as `factory run` or `factory retry` typed by a person or a retry from this API |
 | `GET /v1/capacity` | What `factory capacity` reports, as data |
 | `POST /v1/issues/<owner>/<repo>/<n>/retry` | Starts `factory retry` for the issue. A body of `{"fresh": true}` adds `--fresh`. The answer's `keep_flows` says whether the new attempt keeps the last run's acceptance flows, and `flows` says why, as the retry's log does |
 | `POST /v1/issues/<owner>/<repo>/<n>/drop` | Runs `factory drop` for the issue |
@@ -585,9 +585,10 @@ The engine returns data and no layout. Clients poll: there is no event stream ye
 
 The scheduler and `serve` are separate processes, so the scheduler writes down what it decided and `serve` reads it. None of these files decides anything. A lock holds a slot, and the scheduler's own memory holds the places.
 
-- **A scheduler's board** is `~/.factory/schedulers/<pid>.json`, written whole each time something starts, ends or is parked. It lists each project's running, waiting and parked issues. A board whose process is gone is ignored, and the next scheduler removes it.
+- **A scheduler's board** is `~/.factory/schedulers/<pid>.json`, written whole each time something starts, ends or is parked. It lists each project's running, waiting and parked issues. A running issue the scheduler did not start is among them, with `outside` set and `since` from when its run took the issue. A board whose process is gone is ignored, and the next scheduler removes it.
+- **A run's issue lock** is `~/.factory/locks/issue-<owner>__<repo>-<n>.lock`, with a `.pid` note next to it naming the run's process for as long as it holds the lock. The scheduler reads these to find the runs it did not start: see [Runs the scheduler did not start](#runs-the-scheduler-did-not-start).
 - **A slot's note** is `~/.factory/locks/<pool>-<slot>.holder`, left by the run that holds the slot and removed when it lets go: the issue, the step and since when. For an agent call it also names the model. A note whose process is gone is ignored.
-- **What an issue that has not started waits on** is one of: a person (the `blocked` label), other issues to be closed, an issue that changes the same files, the machine being busy, its project's own limit, the project ahead of it, or a free place.
+- **What an issue that has not started waits on** is one of: a person (the `blocked` label), other issues to be closed, an issue that changes the same files, the machine being busy, its project's own limit, the project ahead of it, a free place, or a process that holds its lock without being a run. An issue running outside the scheduler holds files and places as one of its own does.
 - **Quota** is `~/.factory/availability.json`, as in [Usage limits](#usage-limits).
 
 ## The queue
@@ -598,21 +599,33 @@ The scheduler and `serve` are separate processes, so the scheduler writes down w
 | --- | --- |
 | Ready | The issue was made by `plan create`, is open, carries the label, and everything it is blocked by is closed. GitHub's blocked-by links are the graph |
 | Order | `priority:high`, then unlabelled or `priority:normal`, then `priority:low`. Lower issue numbers first within one priority |
-| At once | Up to `--parallel` issues. By default 2, or the size of this machine's simulator pool when that is larger. Two issues whose scopes overlap never run together, whatever the plan said |
-| Looking again | When a run ends, and every 30 seconds while a place is free. An issue labelled while the queue runs is picked up |
-| Held back | An issue with the `blocked` label waits for a person. An issue the queue already ran is not started twice in one session |
+| At once | Up to `--parallel` issues. By default 2, or the size of this machine's simulator pool when that is larger. Two issues whose scopes overlap never run together, whatever the plan said. A run the queue did not start counts as one of its own |
+| Looking again | When a run ends, and every 30 seconds while a place is free or a run the queue did not start is going on. An issue labelled while the queue runs is picked up |
+| Held back | An issue with the `blocked` label waits for a person. An issue the queue already ran, or saw another process run, is not started by it in one session |
 
 Each issue runs as its own `factory run` process, with its output in `~/.factory/queue/<repo>/`. One that dies takes nothing else with it.
 
 What keeps parallel runs apart:
 
-- **A lock per issue.** A second process for the same issue is refused.
+- **A lock per issue.** A second process for the same issue is refused. The scheduler counts every issue whose lock is held, whoever started its run: see below.
 - **Resource pools.** A module names shared resources in `locks`, and the engine holds one slot of each while its command runs. A pool has one slot unless this machine's config says more, so by default verify, which needs the simulator, runs one at a time. See [Pools](#pools).
 - **A lock around shared git state.** Fetches, pushes and worktree changes in one checkout take turns.
 - **The moved-base check.** When one issue merges while another is still working, the second merges the base branch in and is judged again.
 - **One merge at a time per repository.** The last look at the base branch and the merge happen under one lock. Under a scoped workflow with a `github` block, the lock is held from the full run on, a merge queue per project: the full run takes the base branch in and runs once, on what will merge. Without it two issues could both see an unmoved base and both merge, and the second would land on code it was never verified with. This covers the runs of one machine. Against a person or a second machine merging in that moment, only a GitHub rule that branches be up to date helps.
 
 Locks are files under `~/.factory/locks/`, held with the operating system's file lock. The system releases them when a process exits, so a crash leaves none behind.
+
+### Runs the scheduler did not start
+
+An issue can run without the scheduler: `factory run <n>` or `factory retry <n>` typed by a person, `POST /v1/issues/<owner>/<repo>/<n>/retry` from the app, or another scheduler on the same machine. Each such run holds the issue's lock, and the scheduler treats it as running.
+
+- **It holds a place.** It counts toward `--parallel` and toward its project's own `--max-parallel`, as one of the scheduler's own runs does.
+- **It holds its files.** Nothing of its project whose scope overlaps it starts until it ends. Its scope is the one in its issue, from the labelled list or else from the issue on GitHub. A scope that can't be read counts as overlapping everything, and is read again at the next look.
+- **It is never started again by the scheduler,** not while it runs and not once it has ended. So the scheduler makes no attempt that `factory run` would refuse as already being run by another process. The one exception is a process that takes the issue between a look and a start. The scheduler's attempt is then refused, and it counts that process's run as above.
+- **It is shown.** The log says `#101 settings-list running (started outside the scheduler, process 4242)` when the scheduler first sees it. The board and `GET /v1/schedule` list it among the running issues with `outside` set.
+- **How it is found.** At each look, the scheduler tries each issue lock of the project and lets go at once, the same test `factory stop` makes. A lock that can't be taken has a live holder. It is a run when its `.pid` note names that process, as `factory stop` requires of a run it stops. A lock left by a run that was killed can always be taken, because the system let go of it when the process ended, so it never counts, whatever note is next to it. A lock held with no such note, as by `factory drop`, or by `factory stop` while it marks an issue stopped, is no run: its issue doesn't start while it is held, and nothing else waits for it.
+- **When it ends,** the scheduler notices at its next look and goes on. Ended means its lock is free, and no `factory stop` of it is still under way. It says how the issue stands, from the database. The issue is not counted as blocked by the scheduler, and is not started again. Two cases go on as they would for the scheduler's own run: one parked for quota is picked up when its time comes, if it carries the label, and one stopped by a person comes back to a watching scheduler once they lift the `blocked` label.
+- **A `factory queue` that is not watching** waits for such a run only while work waits on it, for a place or for its files. Otherwise it ends and says the run is still going.
 
 ### Several projects on one machine
 
@@ -637,7 +650,7 @@ The simulators and the agent subscriptions are already shared between projects, 
 - **Inside a project nothing changes.** Priority labels, blocked-by links and the rule that overlapping scopes never run together work as in `factory queue`. Scopes are only compared within a project.
 - **The machine guard.** A further issue starts only while `factory capacity` would say the machine has room. The first one always starts. `--no-guard` turns this off.
 - **`--watch`** never ends. With nothing to do it looks again every 30 seconds, so labelling an issue `today` is all it takes to start it. This is the long-running form, and what the service runs. A watching scheduler does not end when GitHub fails to answer: it says so once, keeps what it listed last, and looks again.
-- **An issue someone else is running** is left alone and not counted as blocked.
+- **An issue someone else is running** is left to that run. It holds a place and its files, is never started by the scheduler, and is not counted as blocked. See [Runs the scheduler did not start](#runs-the-scheduler-did-not-start).
 
 Projects are kept in `~/.factory/config.yaml`, in the order they were added. A watching scheduler reads the list again at each look, so `project add` and `remove` need no restart. `factory serve` with no `--repo-dir` serves the registered projects. In the output an issue is named with its repository, as in `todo-trial#37`.
 
@@ -1166,7 +1179,7 @@ cargo install --path .
 | `.claude/skills/` | This repository's own skills: making a project, registering it on the engine's machine, updating the engine, updating projects |
 | `src/engine/mod.rs` | The steps and the fixed gates |
 | `src/engine/rounds.rs` | The loop: what runs next, and when the rounds run out |
-| `src/engine/queue.rs` | The scheduler: which issues are ready, in what order, how many at once, and which project gets the next place |
+| `src/engine/queue.rs` | The scheduler: which issues are ready, in what order, how many at once, which project gets the next place, and the runs it did not start |
 | `src/engine/judgment.rs` | What a judgment's answer is allowed to do, and a split as a plan file |
 | `src/engine/handoff.rs` | The handoff document and the promote pull request |
 | `src/engine/upgrade.rs` | `factory upgrade check`, the upgrade test at promote |

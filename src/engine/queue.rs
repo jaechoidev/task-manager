@@ -8,9 +8,15 @@
 //! places for all of them. The simulators and the agent subscriptions are
 //! already shared, through the pools. What this adds is who gets the next
 //! free place.
+//!
+//! A run the scheduler did not start, such as `factory run` or `factory
+//! retry` typed by a person, or a retry from the API, counts as running
+//! too. The scheduler finds it by its issue lock, at each look.
 
 use super::board::{self, Board, Entry, ProjectBoard};
 use super::issue;
+use super::lock;
+use super::state::{IssueRow, Store};
 use super::util;
 use crate::gh;
 use crate::plan::create::parse_marker;
@@ -293,6 +299,212 @@ struct Running {
     started_at: u64,
 }
 
+/// A run of a project's issue that this scheduler did not start: `factory
+/// run` or `factory retry` typed by a person, a retry from the API, or
+/// another scheduler's run. Its process holds the issue's lock, and the
+/// note next to the lock names it. It holds a place and its files here as
+/// the scheduler's own runs do, and the scheduler never starts its issue.
+struct Outside {
+    /// Which project it belongs to, by position.
+    project: usize,
+    candidate: Candidate,
+    /// The process the lock's note names.
+    pid: u32,
+    /// When it took the issue, by its note, or else when this scheduler
+    /// first saw it. Seconds since 1970.
+    since: u64,
+    /// False while the issue's scope could not be read. It then counts as
+    /// changing every file, and is read again at the next look.
+    scope_known: bool,
+}
+
+/// The scope of an issue whose own could not be read: one entry that is
+/// not a path, which `scopes_overlap` counts as overlapping every scope.
+const ANY_FILE: &str = "";
+
+/// The issues of `repo` whose lock a live process holds, each with the
+/// process its note names, leaving out those `skip` says. A lock file that
+/// nobody holds is no run, whatever note was left next to it: see
+/// `lock::hold`.
+fn held_issues(home: &Path, repo: &str, skip: &dyn Fn(u64) -> bool) -> Result<Vec<(u64, Option<u32>)>> {
+    let mut found = Vec::new();
+    for rest in lock::files_starting(home, &super::issue_lock_prefix(repo)) {
+        // `o__r-7` is issue 7 of o/r. `o__r-2-7` belongs to o/r-2.
+        let Some(number) = rest.parse::<u64>().ok().filter(|number| number.to_string() == rest) else { continue };
+        if skip(number) {
+            continue;
+        }
+        if let lock::Hold::Held(pid) = lock::hold(home, &super::issue_lock(repo, number))? {
+            found.push((number, pid));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// When the process the issue's note names took the issue: the note is
+/// written right after the lock is taken.
+fn noted_since(home: &Path, repo: &str, number: u64) -> Option<u64> {
+    let modified = std::fs::metadata(lock::note_path(home, &super::issue_lock(repo, number), "pid")).ok()?.modified().ok()?;
+    modified.duration_since(std::time::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_secs())
+}
+
+impl Outside {
+    /// A run as the scheduler first sees it. It took the issue when its
+    /// note was left, or else now.
+    fn new(home: &Path, repo: &str, project: usize, candidate: Candidate, pid: u32, scope_known: bool) -> Outside {
+        let since = noted_since(home, repo, candidate.number).unwrap_or_else(util::now_secs);
+        Outside { project, candidate, pid, since, scope_known }
+    }
+
+    /// The log line that says the scheduler saw it, with `more` at its end.
+    fn seen(&self, names: &Names, more: &str) -> String {
+        let files = if self.scope_known { "" } else { ". Its scope can't be read, so nothing of its project starts beside it" };
+        format!("  {} {} running (started outside the scheduler, process {}){more}{files}", names.tag(self.project, self.candidate.number), self.candidate.key, self.pid)
+    }
+}
+
+/// An issue run outside the scheduler, as the scheduler compares it with
+/// others. From the labelled list when it is there, as for the scheduler's
+/// own runs. Otherwise from its contract line on GitHub, with the
+/// database's key and title when GitHub can't say. The second value says
+/// whether its scope is its own.
+fn outside_candidate(repo: &str, number: u64, all: &[Candidate], row: Option<&IssueRow>) -> (Candidate, bool) {
+    if let Some(candidate) = all.iter().find(|candidate| candidate.number == number) {
+        return (candidate.clone(), true);
+    }
+    let value = gh::api("GET", &format!("repos/{repo}/issues/{number}"), None).ok();
+    let text = |field: &str| value.as_ref().and_then(|value| value.get(field)).and_then(Value::as_str).map(str::to_string);
+    let marker = text("body").as_deref().and_then(parse_marker);
+    let key = marker.as_ref().and_then(|marker| marker.key.clone()).or_else(|| row.map(|row| row.key.clone())).unwrap_or_default();
+    let title = text("title").or_else(|| row.map(|row| row.title.clone())).unwrap_or_default();
+    let known = marker.is_some();
+    let scope = marker.map(|marker| marker.scope).unwrap_or_else(|| vec![ANY_FILE.to_string()]);
+    (Candidate { number, key, title, scope, priority: 1, blockers: Vec::new(), held: false }, known)
+}
+
+/// How an issue stands once a run outside the scheduler has ended, read
+/// from its row in the database.
+fn ended_as(row: Option<&IssueRow>) -> String {
+    let Some(row) = row else { return "it has no row in the database".to_string() };
+    match row.status.as_str() {
+        // Its process ended without saying how it ended.
+        "running" => format!("it was cut off at {}. `factory run {}` picks it up there", row.stage, row.number),
+        "waiting" => match row.wake_at {
+            Some(wake) => format!("it is parked at {} until {}", row.stage, util::clock(wake)),
+            None => format!("it is parked at {}", row.stage),
+        },
+        _ => format!("it is {}", super::stop::standing(row)),
+    }
+}
+
+/// What the scheduler does with an issue once a run it did not start has
+/// ended. Never what it does with its own failed runs: the issue is not
+/// counted as blocked, and it is not started again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Afterwards {
+    /// Parked for quota, and labelled: picked up at this time, in seconds
+    /// since 1970, as the scheduler's own parked issues are.
+    Park(u64),
+    /// Stopped by a person: a watching scheduler takes it back once they
+    /// lift the `blocked` label, as it does its own.
+    Stopped,
+    /// Left as the run left it.
+    Leave,
+}
+
+/// Decides `Afterwards` from the issue's row, whether the issue is in the
+/// scheduler's labelled list, and the time now.
+fn afterwards(row: Option<&IssueRow>, labelled: bool, now: u64) -> Afterwards {
+    match row.map(|row| (row.status.as_str(), row.wake_at)) {
+        Some(("waiting", wake)) if labelled => Afterwards::Park(wake.unwrap_or(now + 60)),
+        Some(("stopped", _)) => Afterwards::Stopped,
+        _ => Afterwards::Leave,
+    }
+}
+
+/// Looks for runs of each project's issues that this scheduler did not
+/// start: any issue whose lock a live process holds, and whose note names
+/// that process, as `factory stop` requires of a run it stops. A new one
+/// counts as running from now on, and its issue is never started here. One
+/// whose lock is free has ended, and what comes next is read from its row.
+/// Returns whether one ended.
+#[allow(clippy::too_many_arguments)]
+fn look_outside(home: &Path, store: &Store, states: &mut [State], names: &Names, running: &[Running], outside: &mut Vec<Outside>, watch: bool, said: &mut BTreeSet<String>) -> Result<bool> {
+    let mut any_ended = false;
+    for (project, state) in states.iter_mut().enumerate() {
+        let mine: BTreeSet<u64> = running.iter().filter(|run| run.project == project).map(|run| run.candidate.number).collect();
+        let held = match held_issues(home, &state.repo, &|number| mine.contains(&number)) {
+            Ok(held) => held,
+            Err(e) => {
+                // What was seen before stands until the locks can be read again.
+                let message = format!("could not tell which issues of {} other processes are running: {e:#}", state.repo);
+                if said.insert(message.clone()) {
+                    eprintln!("warning: {message}");
+                }
+                continue;
+            }
+        };
+        // A lock held without a note is no run, and its issue is not started while held.
+        state.held_now = held.iter().filter(|(_, pid)| pid.is_none()).map(|(number, _)| *number).collect();
+        // A run has ended once its lock is free. While `factory stop` is
+        // ending it, the stop says how it ended once it is done.
+        let over = |run: &Outside| {
+            run.project == project && !held.iter().any(|(number, _)| *number == run.candidate.number) && !super::stop::under_way(home, &state.repo, run.candidate.number)
+        };
+        let (ended, kept): (Vec<Outside>, Vec<Outside>) = std::mem::take(outside).into_iter().partition(over);
+        *outside = kept;
+        for run in ended {
+            any_ended = true;
+            let number = run.candidate.number;
+            let row = store.issue(&state.repo, number)?;
+            let labelled = state.all.iter().any(|candidate| candidate.number == number);
+            let next = match afterwards(row.as_ref(), labelled, util::now_secs()) {
+                Afterwards::Park(wake) => {
+                    state.parked.push((run.candidate.clone(), wake));
+                    ". The scheduler picks it up then"
+                }
+                Afterwards::Stopped => {
+                    if watch {
+                        state.stopped.insert(number, false);
+                    }
+                    ""
+                }
+                Afterwards::Leave => "",
+            };
+            println!("  {} {} ended outside the scheduler: {}{next}", names.tag(project, number), run.candidate.key, ended_as(row.as_ref()));
+        }
+        for (number, pid) in held {
+            if let Some(known) = outside.iter_mut().find(|run| run.project == project && run.candidate.number == number) {
+                if let Some(pid) = pid {
+                    known.pid = pid;
+                }
+                if !known.scope_known {
+                    let row = store.issue(&state.repo, number)?;
+                    (known.candidate, known.scope_known) = outside_candidate(&state.repo, number, &state.all, row.as_ref());
+                }
+                continue;
+            }
+            let Some(pid) = pid else { continue };
+            let row = store.issue(&state.repo, number)?;
+            let (candidate, scope_known) = outside_candidate(&state.repo, number, &state.all, row.as_ref());
+            // Theirs now: this scheduler starts it neither while it runs nor once it has ended.
+            state.tried.insert(number);
+            let unparked = match state.parked.iter().position(|(parked, _)| parked.number == number) {
+                Some(at) => {
+                    state.parked.remove(at);
+                    ". It leaves the parked list"
+                }
+                None => "",
+            };
+            let run = Outside::new(home, &state.repo, project, candidate, pid, scope_known);
+            println!("{}", run.seen(names, unparked));
+            outside.push(run);
+        }
+    }
+    Ok(any_ended)
+}
+
 fn last_line(log: &Path) -> String {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -350,6 +562,10 @@ struct State {
     failed: Vec<u64>,
     /// Issues a person stopped, kept out until they lift the label. See `readmit`.
     stopped: BTreeMap<u64, bool>,
+    /// Issues whose lock a process held at the last look without a note
+    /// naming it, such as `factory drop`, or `factory stop` while it marks
+    /// one stopped. That is no run, but the issue doesn't start while held.
+    held_now: BTreeSet<u64>,
     /// No longer registered. What runs finishes, and nothing new starts.
     aside: bool,
 }
@@ -372,6 +588,7 @@ fn state_of(home: &Path, project: &Project) -> Result<State> {
         opened: Vec::new(),
         failed: Vec::new(),
         stopped: BTreeMap::new(),
+        held_now: BTreeSet::new(),
         aside: false,
     })
 }
@@ -435,26 +652,45 @@ fn take_in(home: &Path, states: &mut Vec<State>, names: &mut Names, running: &[R
 }
 
 /// What the scheduler is doing now, for other processes to read.
-fn board_of(opts: &Options, states: &[State], running: &[Running], held_back: Option<&str>, started_at: u64) -> Board {
+fn board_of(opts: &Options, states: &[State], running: &[Running], outside: &[Outside], held_back: Option<&str>, started_at: u64) -> Board {
     let entry = |candidate: &Candidate| Entry { number: candidate.number, key: candidate.key.clone(), title: candidate.title.clone(), ..Entry::default() };
     let mut projects = Vec::new();
     for (project, state) in states.iter().enumerate() {
         let mine: Vec<&Running> = running.iter().filter(|run| run.project == project).collect();
-        if state.aside && mine.is_empty() {
+        let theirs: Vec<&Outside> = outside.iter().filter(|run| run.project == project).collect();
+        if state.aside && mine.is_empty() && theirs.is_empty() {
             continue;
         }
-        let busy: Vec<Candidate> = mine.iter().map(|run| run.candidate.clone()).chain(state.parked.iter().map(|(candidate, _)| candidate.clone())).collect();
-        let limit = state.max.filter(|max| mine.len() >= *max);
+        let busy: Vec<Candidate> = mine
+            .iter()
+            .map(|run| run.candidate.clone())
+            .chain(theirs.iter().map(|run| run.candidate.clone()))
+            .chain(state.parked.iter().map(|(candidate, _)| candidate.clone()))
+            .collect();
+        let limit = state.max.filter(|max| mine.len() + theirs.len() >= *max);
         // In order, a project waits while one ahead of it has work running or ready.
-        let behind = opts.in_order && states[..project].iter().enumerate().any(|(ahead, other)| running.iter().any(|run| run.project == ahead) || !ready(&other.all, &other.tried).is_empty());
+        let behind = opts.in_order
+            && states[..project].iter().enumerate().any(|(ahead, other)| {
+                running.iter().any(|run| run.project == ahead) || outside.iter().any(|run| run.project == ahead) || !ready(&other.all, &other.tried).is_empty()
+            });
         let mut waiting: Vec<&Candidate> = state.all.iter().filter(|candidate| !state.tried.contains(&candidate.number)).collect();
         waiting.sort_by_key(|candidate| (candidate.held || !candidate.blockers.is_empty(), candidate.priority, candidate.number));
         projects.push(ProjectBoard {
             repo: state.repo.clone(),
             label: state.label.clone(),
             max_parallel: state.max,
-            running: mine.iter().map(|run| Entry { since: Some(run.started_at), ..entry(&run.candidate) }).collect(),
-            waiting: waiting.into_iter().map(|candidate| Entry { waits_on: Some(waits_on(candidate, &busy, limit, held_back, behind)), ..entry(candidate) }).collect(),
+            running: mine
+                .iter()
+                .map(|run| Entry { since: Some(run.started_at), ..entry(&run.candidate) })
+                .chain(theirs.iter().map(|run| Entry { since: Some(run.since), outside: true, ..entry(&run.candidate) }))
+                .collect(),
+            waiting: waiting
+                .into_iter()
+                .map(|candidate| {
+                    let why = if state.held_now.contains(&candidate.number) { "the process that holds it to let go".to_string() } else { waits_on(candidate, &busy, limit, held_back, behind) };
+                    Entry { waits_on: Some(why), ..entry(candidate) }
+                })
+                .collect(),
             parked: state.parked.iter().map(|(candidate, wake)| Entry { until: Some(*wake), ..entry(candidate) }).collect(),
             merged: state.merged.clone(),
             opened: state.opened.clone(),
@@ -509,8 +745,8 @@ pub fn run(opts: &Options) -> Result<bool> {
     board::sweep(&home);
     let began = util::now_secs();
     let warned = std::cell::Cell::new(false);
-    let publish = |states: &[State], running: &[Running], held_back: Option<&str>| {
-        if let Err(e) = board::write(&home, &board_of(opts, states, running, held_back, began)) {
+    let publish = |states: &[State], running: &[Running], outside: &[Outside], held_back: Option<&str>| {
+        if let Err(e) = board::write(&home, &board_of(opts, states, running, outside, held_back, began)) {
             if !warned.replace(true) {
                 eprintln!("warning: could not write down what the scheduler is doing: {e:#}");
             }
@@ -518,6 +754,8 @@ pub fn run(opts: &Options) -> Result<bool> {
     };
 
     let mut running: Vec<Running> = Vec::new();
+    // Runs this scheduler did not start, as found at the last look.
+    let mut outside: Vec<Outside> = Vec::new();
     // Repositories GitHub did not answer for at the last look, and issues
     // already said to be in another process's hands.
     let mut unreachable: BTreeSet<String> = BTreeSet::new();
@@ -568,6 +806,13 @@ pub fn run(opts: &Options) -> Result<bool> {
                 state.tried.remove(&number);
             }
         }
+        // Every issue whose lock a live process holds is running, whoever
+        // started it. One that ended outside the scheduler is noticed here.
+        if look_outside(&home, &store, &mut states, &names, &running, &mut outside, opts.watch, &mut said)? {
+            ended_since_handoff = true;
+        }
+        // What holds a place: this scheduler's runs and the others.
+        let taken = |running: &[Running], starts: &[(usize, Candidate)]| running.len() + outside.len() + starts.len();
         // A parked issue whose time has come goes first: it is half done.
         // One a person stopped meanwhile stays where it is.
         let now = util::now_secs();
@@ -591,7 +836,7 @@ pub fn run(opts: &Options) -> Result<bool> {
                         continue;
                     }
                 }
-                if wake <= now && running.len() + starts.len() < opts.parallel {
+                if wake <= now && taken(&running, &starts) < opts.parallel && !state.held_now.contains(&candidate.number) {
                     starts.push((project, candidate));
                 } else {
                     still.push((candidate, wake));
@@ -601,23 +846,25 @@ pub fn run(opts: &Options) -> Result<bool> {
         }
         // Then the free places, one at a time: who gets it, and which of
         // that project's issues.
-        while running.len() + starts.len() < opts.parallel {
+        while taken(&running, &starts) < opts.parallel {
             let mut loads = Vec::new();
             let mut first: Vec<Option<Candidate>> = Vec::new();
             for (project, state) in states.iter().enumerate() {
                 let starting: Vec<&Candidate> = starts.iter().filter(|(p, _)| *p == project).map(|(_, c)| c).collect();
                 let mine: Vec<&Candidate> = running.iter().filter(|r| r.project == project).map(|r| &r.candidate).collect();
+                // A run started outside the scheduler holds its files as one of its own does.
+                let theirs: Vec<&Candidate> = outside.iter().filter(|r| r.project == project).map(|r| &r.candidate).collect();
                 // A parked issue keeps its files, so nothing that overlaps it may start.
-                let busy: Vec<Candidate> = mine.iter().chain(starting.iter()).map(|c| (*c).clone()).chain(state.parked.iter().map(|(c, _)| c.clone())).collect();
-                let waiting: Vec<Candidate> = ready(&state.all, &state.tried).into_iter().filter(|c| !starting.iter().any(|s| s.number == c.number)).collect();
+                let busy: Vec<Candidate> = mine.iter().chain(theirs.iter()).chain(starting.iter()).map(|c| (*c).clone()).chain(state.parked.iter().map(|(c, _)| c.clone())).collect();
+                let waiting: Vec<Candidate> = ready(&state.all, &state.tried).into_iter().filter(|c| !starting.iter().any(|s| s.number == c.number) && !state.held_now.contains(&c.number)).collect();
                 let startable = pick(&waiting, &busy, usize::MAX);
-                loads.push(Load { running: mine.len() + starting.len(), startable: startable.len(), max: state.max });
+                loads.push(Load { running: mine.len() + theirs.len() + starting.len(), startable: startable.len(), max: state.max });
                 first.push(startable.into_iter().next());
             }
             let Some(project) = next_project(opts.in_order, &loads) else { break };
             let Some(candidate) = first[project].take() else { break };
             // A busy machine gets no further issue. The first one always starts.
-            if opts.guard && running.len() + starts.len() > 0 {
+            if opts.guard && taken(&running, &starts) > 0 {
                 let room = super::capacity::room();
                 if room.simulator_steps == 0 {
                     if held_back.as_deref() != Some(room.reason.as_str()) {
@@ -645,7 +892,7 @@ pub fn run(opts: &Options) -> Result<bool> {
             state.tried.insert(candidate.number);
             running.push(Running { project, candidate, child, log, started: Instant::now(), started_at: util::now_secs() });
         }
-        publish(&states, &running, held_back.as_deref());
+        publish(&states, &running, &outside, held_back.as_deref());
 
         if running.is_empty() {
             let wake = states.iter().flat_map(|state| state.parked.iter().map(|(_, wake)| *wake)).min();
@@ -654,8 +901,18 @@ pub fn run(opts: &Options) -> Result<bool> {
                 let list: Vec<String> = states.iter().enumerate().flat_map(|(project, state)| state.parked.iter().map(move |(c, _)| (project, c.number))).map(|(project, number)| names.tag(project, number)).collect();
                 println!("  waiting until {} for quota: {} parked", util::clock(wake), list.join(", "));
                 let wait = Duration::from_secs(wake.saturating_sub(util::now_secs()).max(1));
-                // With `watch`, new work may arrive before that.
-                std::thread::sleep(if opts.watch { wait.min(look_again()) } else { wait });
+                // With `watch`, new work may arrive before that, and a run
+                // started outside the scheduler may end.
+                std::thread::sleep(if opts.watch || !outside.is_empty() { wait.min(look_again()) } else { wait });
+                continue;
+            }
+            // Not watching, the scheduler still waits while only runs started
+            // outside it are left, or locks other processes hold, and work
+            // waits on them, for a place, for their files or for the lock.
+            // Their end is noticed at the next look.
+            let others = !outside.is_empty() || states.iter().any(|state| !state.held_now.is_empty());
+            if !opts.watch && others && states.iter().any(|state| !ready(&state.all, &state.tried).is_empty()) {
+                std::thread::sleep(look_again());
                 continue;
             }
             if opts.watch {
@@ -666,7 +923,11 @@ pub fn run(opts: &Options) -> Result<bool> {
                 std::thread::sleep(look_again());
                 continue;
             }
-            // Nothing runs and nothing can start. Say why for what is left.
+            // Nothing of this scheduler's runs, and nothing can start. Say
+            // why for what is left.
+            for run in &outside {
+                println!("  {} {} still running outside the scheduler: left to it", names.tag(run.project, run.candidate.number), run.candidate.key);
+            }
             for (project, state) in states.iter().enumerate() {
                 for candidate in state.all.iter().filter(|c| !state.tried.contains(&c.number)) {
                     let why = if candidate.held {
@@ -684,7 +945,8 @@ pub fn run(opts: &Options) -> Result<bool> {
         // Wait for one run to end. With a place free, also look again now
         // and then: an issue may have become ready without a run ending,
         // because a person labelled it, or because GitHub's list was a few
-        // seconds behind when the queue started.
+        // seconds behind when the queue started. A run started outside the
+        // scheduler is only seen to end by looking again, so look then too.
         let looked = Instant::now();
         let index = loop {
             let mut ended = None;
@@ -696,7 +958,7 @@ pub fn run(opts: &Options) -> Result<bool> {
             }
             match ended {
                 Some(index) => break Some(index),
-                None if running.len() < opts.parallel && looked.elapsed() >= look_again() => break None,
+                None if (running.len() + outside.len() < opts.parallel || !outside.is_empty()) && looked.elapsed() >= look_again() => break None,
                 None => std::thread::sleep(Duration::from_millis(200)),
             }
         };
@@ -713,7 +975,7 @@ pub fn run(opts: &Options) -> Result<bool> {
             let wake = store.issue(&state.repo, number)?.and_then(|row| row.wake_at).unwrap_or(util::now_secs() + 60);
             println!("  {name} {} parked after {:.0} s, until {}: {result}", done.candidate.key, done.started.elapsed().as_secs_f64(), util::clock(wake));
             state.parked.push((done.candidate, wake));
-            publish(&states, &running, held_back.as_deref());
+            publish(&states, &running, &outside, held_back.as_deref());
             continue;
         }
         // Stopped by a person, not failed. It carries the `blocked` label now.
@@ -725,14 +987,24 @@ pub fn run(opts: &Options) -> Result<bool> {
             if opts.watch {
                 state.stopped.insert(number, false);
             }
-            publish(&states, &running, held_back.as_deref());
+            publish(&states, &running, &outside, held_back.as_deref());
             continue;
         }
         if !status.success() && result.contains(super::ALREADY_RUNNING) {
-            // Someone started it by hand, or another scheduler has it. That
-            // is not a failure of the issue, and nobody needs to look.
+            // Another process took the issue between the last look and this
+            // run's start. That is not a failure of the issue, and nobody
+            // needs to look. A run that says who it is counts from now, as
+            // if the look had found it, and the next look sees it end.
+            if let Some(pid) = lock::noted_pid(&home, &super::issue_lock(&state.repo, number)) {
+                let run = Outside::new(&home, &state.repo, done.project, done.candidate, pid, true);
+                println!("{}", run.seen(&names, ""));
+                outside.push(run);
+                publish(&states, &running, &outside, held_back.as_deref());
+                continue;
+            }
+            // A process that names nobody, such as `factory drop`.
             if left_alone.insert(name.clone()) {
-                println!("  {name} {} left alone: another process is running it", done.candidate.key);
+                println!("  {name} {} left alone: another process holds it", done.candidate.key);
             }
             // A scheduler that watches looks at it again later: the other
             // process may have ended without finishing it.
@@ -750,7 +1022,7 @@ pub fn run(opts: &Options) -> Result<bool> {
         } else {
             state.opened.push(number);
         }
-        publish(&states, &running, held_back.as_deref());
+        publish(&states, &running, &outside, held_back.as_deref());
         if status.success() && result.starts_with("MERGED") {
             let state = &states[done.project];
             // GitHub closes the issue a moment after the merge. Issues it
@@ -971,6 +1243,136 @@ mod tests {
         assert!(!stopped_by_hand(false, Some(&row("stopped", "2026-12-02T07:59:00Z")), started));
         assert!(!stopped_by_hand(false, Some(&row("failed", "2026-12-02T08:00:05Z")), started));
         assert!(!stopped_by_hand(false, None, started));
+    }
+
+    fn row(status: &str, stage: &str, wake_at: Option<u64>) -> IssueRow {
+        IssueRow {
+            repo: "o/r".into(),
+            number: 7,
+            plan: "0.1".into(),
+            key: "a".into(),
+            title: "Add it".into(),
+            run_id: "r".into(),
+            stage: stage.into(),
+            status: status.into(),
+            head_sha: None,
+            pr_url: None,
+            failure: None,
+            updated_at: "2026-12-17T20:00:00Z".into(),
+            wake_at,
+            device: None,
+        }
+    }
+
+    #[test]
+    fn a_run_started_elsewhere_is_never_adopted_as_failed_once_it_ends() {
+        let now = 1_000;
+        // Blocked, merged, done with its pull request open, cut off, dropped,
+        // or never in the database: left as it is, and not started again.
+        for status in ["failed", "done", "open", "green", "passed", "running", "dropped"] {
+            assert_eq!(afterwards(Some(&row(status, "verify", None)), true, now), Afterwards::Leave, "{status}");
+        }
+        assert_eq!(afterwards(None, true, now), Afterwards::Leave);
+        // Parked for quota: picked up when its time comes, as the scheduler's
+        // own are. Only one the scheduler would run at all.
+        assert_eq!(afterwards(Some(&row("waiting", "develop", Some(5_000))), true, now), Afterwards::Park(5_000));
+        assert_eq!(afterwards(Some(&row("waiting", "develop", None)), true, now), Afterwards::Park(1_060));
+        assert_eq!(afterwards(Some(&row("waiting", "develop", Some(5_000))), false, now), Afterwards::Leave);
+        // Stopped by a person: back once they lift the label, as its own are.
+        assert_eq!(afterwards(Some(&row("stopped", "develop", None)), false, now), Afterwards::Stopped);
+    }
+
+    #[test]
+    fn the_end_of_a_run_started_elsewhere_is_said_from_its_row() {
+        assert_eq!(ended_as(None), "it has no row in the database");
+        assert_eq!(ended_as(Some(&row("done", "merged", None))), "it is merged");
+        assert_eq!(ended_as(Some(&row("failed", "full", None))), "it is blocked at full, waiting for a person");
+        assert_eq!(ended_as(Some(&row("stopped", "develop", None))), "it is already stopped at develop");
+        assert_eq!(ended_as(Some(&row("running", "verify", None))), "it was cut off at verify. `factory run 7` picks it up there");
+        // 2026-12-02T08:00:00Z
+        assert_eq!(ended_as(Some(&row("waiting", "develop", Some(1_796_198_400)))), "it is parked at develop until 2026-12-02 08:00 UTC");
+    }
+
+    #[test]
+    fn the_issues_another_process_holds_are_found_by_their_locks() {
+        let home = std::env::temp_dir().join(format!("factory-queue-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let take = |number: u64| lock::try_acquire(&home, &super::super::issue_lock("o/r", number)).unwrap().unwrap();
+        assert!(held_issues(&home, "o/r", &|_| false).unwrap().is_empty());
+        // 7 is held by a run that says who it is, 9 by a process that left no note.
+        let mut seven = take(7);
+        lock::note_pid(&home, &super::super::issue_lock("o/r", 7), &mut seven).unwrap();
+        let _nine = take(9);
+        // 8's run was killed: its lock file and its note are left, and nothing holds it.
+        drop(take(8));
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let gone = ended.id();
+        ended.wait().unwrap();
+        std::fs::write(lock::note_path(&home, &super::super::issue_lock("o/r", 8), "pid"), format!("{gone} Mon Jan  1 00:00:00 2001")).unwrap();
+        // 10 is one this scheduler runs. o/r-2 is another repository.
+        let _ten = take(10);
+        let _other = lock::try_acquire(&home, &super::super::issue_lock("o/r-2", 5)).unwrap().unwrap();
+        let me = std::process::id();
+        lock::settles(vec![(7, Some(me)), (9, None)], || held_issues(&home, "o/r", &|number| number == 10).unwrap());
+        assert_eq!(held_issues(&home, "o/r-2", &|_| false).unwrap(), vec![(5, None)]);
+        // When the note was left is when the run took the issue.
+        let since = noted_since(&home, "o/r", 7).unwrap();
+        assert!(since.abs_diff(util::now_secs()) < 60, "{since}");
+        assert_eq!(noted_since(&home, "o/r", 9), None);
+        // Once it lets go, it is no longer running.
+        drop(seven);
+        lock::settles(vec![(9, None)], || held_issues(&home, "o/r", &|number| number == 10).unwrap());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_run_started_elsewhere_is_on_the_board_and_holds_its_place_and_files() {
+        let state = |max: Option<usize>, all: Vec<Candidate>| State {
+            repo_dir: PathBuf::from("/code/r"),
+            repo: "o/r".into(),
+            label: "today".into(),
+            max,
+            logs: PathBuf::from("/tmp"),
+            all,
+            tried: BTreeSet::from([7]),
+            parked: Vec::new(),
+            merged: Vec::new(),
+            opened: Vec::new(),
+            failed: Vec::new(),
+            stopped: BTreeMap::new(),
+            held_now: BTreeSet::new(),
+            aside: false,
+        };
+        let opts = Options { projects: Vec::new(), parallel: 2, in_order: false, watch: true, no_merge: false, guard: false, single: true, registered: false };
+        let all = vec![candidate(7, &["Sources/UI/Home/"], 1), candidate(8, &["Sources/UI/Home/Jar/"], 1), candidate(9, &["Sources/Model/"], 1)];
+        let theirs = vec![Outside { project: 0, candidate: all[0].clone(), pid: 4242, since: 1_000, scope_known: true }];
+        let board = board_of(&opts, &[state(None, all.clone())], &[], &theirs, None, 900);
+        let project = &board.projects[0];
+        assert_eq!(project.running, vec![Entry { number: 7, key: "k7".into(), since: Some(1_000), outside: true, ..Entry::default() }]);
+        // What overlaps it waits for it, as for one of the scheduler's own runs.
+        let waits: Vec<(u64, &str)> = project.waiting.iter().map(|entry| (entry.number, entry.waits_on.as_deref().unwrap())).collect();
+        assert_eq!(waits, vec![(8, "#7, which changes the same files"), (9, "a free place")]);
+        // It counts toward its project's own limit.
+        let board = board_of(&opts, &[state(Some(1), all.clone())], &[], &theirs, None, 900);
+        assert_eq!(board.projects[0].waiting[1].waits_on.as_deref(), Some("this project's limit of 1 at once"));
+        // A lock held without a note is no run: nothing waits for its
+        // files, and its own issue waits for the lock.
+        let mut held = state(None, all);
+        held.tried.clear();
+        held.held_now.insert(7);
+        let board = board_of(&opts, &[held], &[], &[], None, 900);
+        let waits: Vec<(u64, &str)> = board.projects[0].waiting.iter().map(|entry| (entry.number, entry.waits_on.as_deref().unwrap())).collect();
+        assert_eq!(waits, vec![(7, "the process that holds it to let go"), (8, "a free place"), (9, "a free place")]);
+        assert!(board.projects[0].running.is_empty());
+        // As the scheduler compares issues, it is one more that runs.
+        assert_eq!(numbers(&pick(&[candidate(8, &["Sources/UI/Home/Jar/"], 1), candidate(9, &["Sources/Model/"], 1)], &[theirs[0].candidate.clone()], 2)), vec![9]);
+    }
+
+    #[test]
+    fn an_issue_whose_scope_cannot_be_read_overlaps_everything() {
+        let unknown = Candidate { scope: vec![ANY_FILE.to_string()], ..candidate(7, &[], 1) };
+        let others = [candidate(8, &["Sources/A/"], 1), candidate(9, &["README.md"], 1)];
+        assert!(pick(&others, std::slice::from_ref(&unknown), 2).is_empty());
     }
 
     #[test]

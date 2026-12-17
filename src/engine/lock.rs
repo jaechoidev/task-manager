@@ -66,9 +66,50 @@ pub fn holders(home: &Path) -> Vec<Holder> {
     found
 }
 
+/// A lock's name as its file is named: odd characters become `_`.
+pub fn file_stem(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect()
+}
+
 fn path(home: &Path, name: &str) -> PathBuf {
-    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
-    home.join("locks").join(format!("{safe}.lock"))
+    home.join("locks").join(format!("{}.lock", file_stem(name)))
+}
+
+/// The lock files under `<home>/locks/` whose stem starts with `prefix`,
+/// held or not, by the rest of their stem. `prefix` is given as a lock name.
+pub fn files_starting(home: &Path, prefix: &str) -> Vec<String> {
+    let prefix = file_stem(prefix);
+    let mut found: Vec<String> = std::fs::read_dir(home.join("locks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().and_then(|name| name.strip_suffix(".lock")?.strip_prefix(prefix.as_str()).map(str::to_string)))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Whether a process holds a lock, as another process can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Nobody holds it. A lock file left by a process that ended, and the
+    /// note next to it, are this too.
+    Free,
+    /// A process that is still running holds it: the one its pid note
+    /// names, while that note is current. None when it left no note.
+    Held(Option<u32>),
+}
+
+/// Whether a live process holds the lock `name`. This is the test `factory
+/// stop` makes: the lock is taken if it can be, and let go of at once. The
+/// system lets go of a lock when its process ends, however it ends, so a
+/// lock that can be taken has no live holder, whatever note was left next
+/// to it. One that can't be taken is held, and `noted_pid` says by whom.
+pub fn hold(home: &Path, name: &str) -> Result<Hold> {
+    match try_acquire(home, name)? {
+        Some(_free) => Ok(Hold::Free),
+        None => Ok(Hold::Held(noted_pid(home, name))),
+    }
 }
 
 /// Where a note about the lock `name` is kept, with this extension.
@@ -186,6 +227,22 @@ pub fn try_slot(home: &Path, name: &str, size: u32, who: Option<&Who>, taken: &[
         }
     }
     Ok(None)
+}
+
+/// Asks until the answer is `want`, for up to a second. Another test may be
+/// starting a child process at this instant, and for a moment that child
+/// holds a copy of a lock this process let go of.
+#[cfg(test)]
+pub(crate) fn settles<T: PartialEq + std::fmt::Debug>(want: T, ask: impl Fn() -> T) {
+    let mut answer = ask();
+    for _ in 0..50 {
+        if answer == want {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        answer = ask();
+    }
+    assert_eq!(answer, want);
 }
 
 #[cfg(test)]
@@ -310,6 +367,51 @@ mod tests {
         std::fs::write(&note, std::process::id().to_string()).unwrap();
         assert_eq!(noted_pid(&home, "issue o/r#8"), None);
         drop(held);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_lock_is_held_only_while_a_live_process_has_it_whatever_its_note_says() {
+        let home = std::env::temp_dir().join(format!("factory-lock-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let name = "issue-o__r-7";
+        let look = || hold(&home, name).unwrap();
+        // No file at all, and a file nobody holds.
+        settles(Hold::Free, look);
+        settles(Hold::Free, look);
+        // A run that was killed left its note: its process is gone, and the
+        // system let go of its lock. Nothing holds the issue.
+        std::fs::write(note_path(&home, name, "pid"), format!("{} Mon Jan  1 00:00:00 2001", ended_pid())).unwrap();
+        settles(Hold::Free, look);
+        // Looking took nothing: the lock can still be taken.
+        let taken = (0..50).find_map(|_| try_acquire(&home, name).unwrap().or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            None
+        }));
+        let mut held = taken.expect("a look must let go of the lock");
+        // Held, and the old note names nobody.
+        assert_eq!(look(), Hold::Held(None));
+        // Held with a current note, as a run holds its issue.
+        note_pid(&home, name, &mut held).unwrap();
+        assert_eq!(look(), Hold::Held(Some(std::process::id())));
+        drop(held);
+        settles(Hold::Free, look);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn lock_files_are_found_by_the_start_of_their_name() {
+        let home = std::env::temp_dir().join(format!("factory-lock-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(files_starting(&home, "issue-o__r-").is_empty());
+        for name in ["issue-o__r-7", "issue-o__r-12", "issue-o__r-2-5", "issue-o__x-3", "merge-o__r", "simulator-1"] {
+            drop(try_acquire(&home, name).unwrap());
+        }
+        std::fs::write(note_path(&home, "issue-o__r-7", "pid"), "1 x").unwrap();
+        // Only lock files, and every one with the start, whatever follows it.
+        assert_eq!(files_starting(&home, "issue-o__r-"), ["12", "2-5", "7"]);
+        assert_eq!(files_starting(&home, "issue o/x#"), Vec::<String>::new());
+        assert_eq!(files_starting(&home, "issue-o__x-"), ["3"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
