@@ -137,8 +137,8 @@ The rest of the body repeats the same data as markdown for people.
 1. A fresh git worktree on the branch `factory/issue-<n>-<key>`, cut from the default branch.
 2. Each step of `factory.yaml`, read from the default branch, or of the issue's [device](#devices) when it has steps of its own:
    - **research**: only for an issue labelled `needs-research`, or when a judgment asks for it. One agent call that writes `research/issue-<n>.md` with its sources. The engine commits it, and the acceptance writer and the developer are pointed at it.
-   - **acceptance**: one agent call, by a different vendor from the developer, that writes the Maestro flows the issue adds. The engine commits them as their own commit.
-   - **red**: `./verify.sh --red <new flows>`. It passes only when each new flow is valid Maestro and fails on the app as it is, which shows the flow tests something new.
+   - **acceptance**: one agent call, by a different vendor from the developer, that writes the Maestro flows the issue adds. The engine commits them as their own commit. A new attempt keeps an earlier attempt's flows when they were not the problem, see [Keeping the flows](#keeping-the-flows).
+   - **red**: `./verify.sh --red <new flows>`. It passes only when each new flow is valid Maestro and fails on the app as it is, which shows the flow tests something new. Kept flows skip it on the same base commit.
    - **develop**: one headless agent call that may only write inside the worktree.
    - **verify**: the repo's `./verify.sh --only <flows>`, which builds the app, runs the unit tests in `Tests/` if there are any, and runs only the issue's flows and those a failed full run carried. Exit code 0 is the only pass. Flows the base branch has that fail run once more before the failure counts: see [Flaky flows](#flaky-flows).
    - **review**: one read-only agent call, by a different vendor from the developer.
@@ -338,7 +338,7 @@ limits:
 
 | Action | What the engine does |
 | --- | --- |
-| `retry` | Throws the attempt away and starts the issue over from nothing, with the same agents |
+| `retry` | Throws the attempt away and starts the issue over from nothing, with the same agents. The acceptance flows may be kept, see below |
 | `switch-vendor` | Starts over with the vendors swapped, so a different model develops and the other one reviews. On a machine that lists who may develop, the family that failed is ruled out instead |
 | `split` | Writes the proposed smaller issues as a plan file and opens a pull request for it into `main`. Nothing is created until a person merges that pull request. Its name never makes it a fix plan: `-fixes` in the plan's ID becomes `-fix` |
 | `research` | Starts over with a research step first, on the question the judgment asked. Needs a research step in the workflow |
@@ -349,13 +349,32 @@ Code decides what an answer may do:
 - An action that is not on the menu, or a reply that can't be read, is `escalate`.
 - `retry` and `switch-vendor` are refused once the issue has used its new attempts. The LLM can't grant itself more.
 - A split goes through the same validator as a plan written by a person. An invalid one goes back to the LLM once, with the validator's errors.
-- No action skips a check. A new attempt goes through every gate again.
+- No action skips a check. A new attempt goes through every gate again. The one check it may leave out is red, for kept flows that already failed on the same base commit.
 
 A new attempt closes the pull request and deletes the branch the earlier attempt left on GitHub. Those are the engine's own.
 
 Without a `judgment` block, a stuck issue goes straight to a person. `factory blocked` lists everything that waits, `factory retry` starts one over, and `factory drop` takes one off the queue. Closing a stuck issue on GitHub, as after a judgment split it, also takes it off: the scheduler stops listing it as failed at its next look, and its row becomes dropped.
 
 `factory stop` ends an issue that is running: its run, and every process the run started, such as the agent at work or Maestro under `verify.sh`. The issue keeps its worktree, branch and pull request, and waits for a person with the `blocked` label, so no scheduler picks it up. `factory run` picks it up at the step it stopped at, and `factory retry` starts it over. A parked issue can be stopped too, so it doesn't continue by itself.
+
+### Keeping the flows
+
+A new attempt from `retry`, `switch-vendor` or `research` keeps the earlier attempt's acceptance flows instead of having them written again, unless one of these holds:
+
+- The judgment did not set `keep_flows` to true. It does when the failure lay elsewhere, such as in the developer's approach or a broken environment. A reply without the field, as from an older judgment module, counts as false.
+- The developer asked for a flow change in that attempt, whether the acceptance writer accepted it or not.
+- The attempt stopped at the acceptance or red step.
+- Nobody outside the writer's family could develop next, as when `switch-vendor` swaps the vendors onto it.
+
+The engine decides this from what it recorded, never from the judgment's text. The run's log says which, as in `the next attempt writes its acceptance flows again: the developer asked for a flow change`.
+
+The acceptance step then applies the earlier commit on the new attempt's base, after any research, and commits it again as `test(acceptance): flows for #<n>`. The kept flows pass the same file and ID gates as new ones, and the developer gets the writer's notes and added IDs as before.
+
+- **The same base commit:** red is skipped, since the flows already failed on that exact app. The log says `acceptance: kept the flows from attempt 1 (base unchanged, red skipped)`.
+- **The base moved:** red runs on the kept flows during the acceptance step, so its files carry that step's number, such as `02-red.stdout.log`. The log says `acceptance: kept the flows from attempt 1, red again since dev moved`.
+- **They no longer apply:** when applying them conflicts with the base, a gate refuses them, or red fails on them, the worktree goes back and the writer is asked for new flows as before. The log says `acceptance: could not keep the flows from attempt 1:` and why.
+
+The steps table records the acceptance step that kept the flows, and the red step it saved, with the verdict `reused`. An interrupted attempt that kept flows picks up with them, from its `progress.json`.
 
 ## Documents
 

@@ -1,10 +1,11 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["action", "reason", "split"],
+  "required": ["action", "reason", "split", "keep_flows"],
   "properties": {
     "action": { "type": "string" },
     "reason": { "type": "string" },
+    "keep_flows": { "type": "boolean" },
     "split": {
       "type": "array",
       "items": {

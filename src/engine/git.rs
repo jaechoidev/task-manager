@@ -103,6 +103,20 @@ pub fn merge_in(worktree: &Path, other: &str, message: &str) -> Result<std::resu
     Ok(Err(conflicts.lines().map(str::to_string).filter(|l| !l.is_empty()).collect()))
 }
 
+/// Applies the change commit `sha` made to the work tree and the index,
+/// without committing it. When that conflicts or fails, the work tree is put
+/// back to HEAD and the conflicting files are returned, which may be none.
+pub fn pick(worktree: &Path, sha: &str) -> Result<std::result::Result<(), Vec<String>>> {
+    if git(worktree, &["cherry-pick", "--no-commit", sha]).is_ok() {
+        return Ok(Ok(()));
+    }
+    let conflicts = git(worktree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+    let _ = git(worktree, &["cherry-pick", "--abort"]);
+    git(worktree, &["reset", "--quiet", "--hard", "HEAD"])?;
+    git(worktree, &["clean", "--quiet", "-fd"])?;
+    Ok(Err(conflicts.lines().map(str::to_string).filter(|l| !l.is_empty()).collect()))
+}
+
 pub fn remote_branch_exists(repo: &Path, branch: &str) -> Result<bool> {
     let found = git(repo, &["ls-remote", "--heads", "origin", branch])?;
     Ok(!found.trim().is_empty())
@@ -144,6 +158,48 @@ mod tests {
         assert_eq!(patch_id(&dir, &at(40, "let a = 1")).unwrap(), one);
         assert_ne!(patch_id(&dir, &at(3, "let a = 2")).unwrap(), one);
         assert_eq!(patch_id(&dir, "").unwrap(), "");
+    }
+
+    #[test]
+    fn a_picked_commit_is_applied_uncommitted_and_a_conflict_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("factory-git-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| git(&dir, &["-c", "user.name=T", "-c", "user.email=t@example.invalid"].iter().chain(args).copied().collect::<Vec<_>>()).unwrap();
+        run(&["init", "--quiet", "-b", "dev"]);
+        std::fs::write(dir.join("README"), "start\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "start"]);
+        let start = head(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(".maestro")).unwrap();
+        std::fs::write(dir.join(".maestro/a.yaml"), "- launchApp\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "test(acceptance): flows for #7"]);
+        let flows = head(&dir).unwrap();
+
+        // On a base that moved elsewhere, the flows come over and nothing is committed.
+        run(&["checkout", "--quiet", "-b", "moved", &start]);
+        std::fs::write(dir.join("Other.txt"), "another issue\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "another issue"]);
+        let moved = head(&dir).unwrap();
+        assert_eq!(pick(&dir, &flows).unwrap(), Ok(()));
+        assert_eq!(head(&dir).unwrap(), moved);
+        assert_eq!(std::fs::read_to_string(dir.join(".maestro/a.yaml")).unwrap(), "- launchApp\n");
+        run(&["reset", "--quiet", "--hard", "HEAD"]);
+
+        // On a base that has its own file there, it conflicts and the tree is clean again.
+        run(&["checkout", "--quiet", "-b", "taken", &start]);
+        std::fs::create_dir_all(dir.join(".maestro")).unwrap();
+        std::fs::write(dir.join(".maestro/a.yaml"), "- tapOn: other\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "another a.yaml"]);
+        assert_eq!(pick(&dir, &flows).unwrap(), Err(vec![".maestro/a.yaml".to_string()]));
+        assert_eq!(dirty(&dir).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(dir.join(".maestro/a.yaml")).unwrap(), "- tapOn: other\n");
+        // A commit that isn't there fails the same way, with no file to name.
+        assert_eq!(pick(&dir, &"0".repeat(40)).unwrap(), Err(Vec::new()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -222,6 +222,15 @@ if grep -q "^You are the reviewer" "$STUB_DIR/codex.prompt.$n"; then
   echo "{\"verdict\":\"approve\",\"head_sha\":\"$sha\",\"summary\":\"looked at it\",\"items\":[]}" > "$out"
   exit 0
 fi
+if grep -q "You are the acceptance writer" "$STUB_DIR/codex.prompt.$n"; then
+  # The vendors were swapped: Codex writes the flows.
+  echo acceptance >> "$STUB_DIR/codex.roles"
+  mkdir -p .maestro
+  printf '%s\n' 'appId: com.example.trial' '---' '- launchApp' '- tapOn:' '    id: "a.b"' > .maestro/a.yaml
+  echo '{"thread_id":"stub-acceptance-session"}'
+  echo '{"summary":"taps the element","flows":[".maestro/a.yaml"],"added_ids":[],"notes":"the element must be tappable"}' > "$out"
+  exit 0
+fi
 echo develop >> "$STUB_DIR/codex.roles"
 mkdir -p Sources
 if [ "$STUB_DEV" = "by-issue" ]; then
@@ -304,6 +313,16 @@ case "$STUB_DEV" in
     git add -A && git commit --quiet -m "by the developer" ;;
   adds-its-id)
     printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift ;;
+  id-base-moves|id-base-takes-the-flow)
+    # As adds-its-id. On the first call someone else merges into dev:
+    # another file, or a flow at the path this issue adds.
+    printf 'let id = "a.b"\n// FIXED\n' > Sources/A.swift
+    if [ "$n" = 1 ]; then
+      git clone --quiet "$STUB_DIR/../origin.git" "$STUB_DIR/elsewhere"
+      file=Other.txt
+      if [ "$STUB_DEV" = id-base-takes-the-flow ]; then mkdir -p "$STUB_DIR/elsewhere/.maestro"; file=.maestro/a.yaml; fi
+      ( cd "$STUB_DIR/elsewhere" && printf 'appId: com.example.trial\n---\n- launchApp\n' > "$file" && git add -A && git commit --quiet -m "feat: another issue" && git push --quiet origin dev )
+    fi ;;
   id-then-fixed)
     # The first attempt adds the ID and fails verify. Each later one adds the marker again.
     if [ "$n" = 1 ]; then printf 'let id = "a.b"\n' > Sources/A.swift; else echo "// FIXED $n" >> Sources/A.swift; fi ;;
@@ -416,8 +435,14 @@ if grep -q "^You decide what happens next" "$STUB_DIR/claude.prompt.$n"; then
   good="[$(part part-one Sources/P1/),$(part part-two Sources/P2/)]"
   # Two unordered issues on the same path: the plan validator refuses this.
   bad="[$(part part-one Sources/P1/),$(part part-two Sources/P1/)]"
+  # With STUB_JUDGE_ARMS_CRASH, the judgment arms the crash mark, so the
+  # run is cut off in its next attempt.
+  if [ -n "$STUB_JUDGE_ARMS_CRASH" ]; then rm -f "$FACTORY_TEST_CRASH_MARK"; fi
   case "$STUB_JUDGE" in
     retry) reply '{"action":"retry","reason":"The developer went down a wrong path.","split":[]}' ;;
+    retry-keep) reply '{"action":"retry","reason":"The developer went down a wrong path.","split":[],"keep_flows":true}' ;;
+    switch-keep) reply '{"action":"switch-vendor","reason":"The same developer failed the same way.","split":[],"keep_flows":true}' ;;
+    retry-flows) reply '{"action":"retry","reason":"The flow taps an element the criteria never name.","split":[],"keep_flows":false}' ;;
     research) reply '{"action":"research","reason":"Find out which marker verify wants.","split":[]}' ;;
     switch) reply '{"action":"switch-vendor","reason":"The same developer failed the same way.","split":[]}' ;;
     dance) reply '{"action":"merge-anyway","reason":"It is close enough.","split":[]}' ;;
@@ -457,7 +482,7 @@ if grep -q "^You are the developer\|^Your work on issue" "$STUB_DIR/claude.promp
   # round's prompt opens differently, and it may reach a new developer.
   echo develop >> "$STUB_DIR/claude.roles"
   mkdir -p Sources
-  printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+  printf 'let id = "a.b"\nlet a = 1\n// FIXED\n' > Sources/A.swift
   reply '{"summary":"claude did it","commit_subject":"feat(a): by the other vendor","files_changed":["Sources/A.swift"],"verify_ran":"not_run","notes":"","flow_change_request":null}'
   exit 0
 fi
@@ -483,6 +508,10 @@ sha=$(sed -n 's/.*Commit under review: `\([0-9a-f]*\)`.*/\1/p' "$STUB_DIR/claude
 verdict=approve; items='[]'
 if [ "$STUB_REVIEW" = "changes-once" ] && [ "$n" = 1 ]; then
   verdict=changes; items='["Sources/A.swift: rename the constant"]'
+fi
+# changes-first-review asks for changes in the first review, whichever call that is.
+if [ "$STUB_REVIEW" = "changes-first-review" ] && [ "$(grep -c '^review$' "$STUB_DIR/claude.roles")" = 1 ]; then
+  verdict=changes; items='["Sources/A.swift: the approach is wrong"]'
 fi
 echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"structured_output\":{\"verdict\":\"$verdict\",\"head_sha\":\"$sha\",\"criteria\":[\"Adds the file: met at Sources/A.swift:1\"],\"summary\":\"looked at it\",\"items\":$items}}"
 "#;
@@ -514,6 +543,12 @@ fi
 # With STUB_RED_REPORT set, red mode leaves the report a real `--red` run
 # leaves: flow a failed, as a new flow must before development.
 if [ "$1" = "--red" ]; then
+  # With STUB_RED_FAILS_ONCE_WITH, red fails once where that file is, as when
+  # the base branch already does what the flows look for.
+  if [ -n "$STUB_RED_FAILS_ONCE_WITH" ] && [ -f "$STUB_RED_FAILS_ONCE_WITH" ] && [ ! -f "$STUB_DIR/red.failed" ]; then
+    touch "$STUB_DIR/red.failed"
+    echo "flow a passed on the app as it is"; exit 1
+  fi
   if [ -n "$STUB_RED_REPORT" ]; then
     mkdir -p build/verify
     cat > build/verify/report.xml <<'XML'
@@ -2322,6 +2357,176 @@ fn a_judgment_of_switch_vendor_swaps_who_develops_and_who_reviews() {
     assert!(trial.stub("codex.args.2").contains("--sandbox read-only"), "{}", trial.stub("codex.args.2"));
     let developer = trial.stub("claude.args.2");
     assert!(developer.contains("--permission-mode acceptEdits") && developer.contains("blockWritesOutsideWorkingDirectories"), "{developer}");
+}
+
+/// Acceptance, red, develop, verify and review with no fix round, and a
+/// judgment that may start one new attempt. With `github`, the run goes on
+/// to GitHub with no GitHub fix round.
+fn kept_flows_workflow(github: bool) -> String {
+    let github = if github { "github:\n  review_check: review\n" } else { "" };
+    format!("{WORKFLOW_WITH_ACCEPTANCE}{github}judgment: {{ module: judgment/stuck, vendor: claude }}\nlimits:\n  fix_rounds: 0\n  github_fix_rounds: 0\n  judgments: 1\n")
+}
+
+/// How often the red check ran, in every attempt.
+fn red_runs(trial: &Trial) -> usize {
+    trial.stub("verify.args").lines().filter(|line| line.starts_with("--red")).count()
+}
+
+/// How often an agent of this vendor was the acceptance writer.
+fn acceptance_calls(trial: &Trial, vendor: &str) -> usize {
+    trial.stub(&format!("{vendor}.roles")).lines().filter(|role| *role == "acceptance").count()
+}
+
+#[test]
+fn a_retry_after_a_review_keeps_the_flows_and_skips_red_on_the_same_base() {
+    let trial = Trial::build("keep-flows", &kept_flows_workflow(false), ISSUE_WITH_FLOW);
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "changes-first-review"), ("STUB_JUDGE", "retry-keep")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("judgment: retry. The developer went down a wrong path."), "{text}");
+    assert!(text.contains("the next attempt keeps the acceptance flows of this one"), "{text}");
+    assert!(text.contains("acceptance: kept the flows from attempt 1 (base unchanged, red skipped)"), "{text}");
+    assert!(text.contains("red: skipped, the kept flows failed on this same base in attempt 1"), "{text}");
+    // One acceptance call and one red check, across both attempts.
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview\njudgment\nreview");
+    assert_eq!(red_runs(&trial), 1);
+    // The engine committed the flows again, and the new developer built on them.
+    assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 2"]);
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert!(trial.git(&worktree, &["log", "-1", "--format=%b", "HEAD~1"]).contains("Kept from attempt 1"));
+    assert!(trial.stub("codex.prompt.2").contains("the element must be tappable"), "the writer's notes still reach the developer");
+    // The steps table says what was reused.
+    let log = trial.log();
+    let reused: Vec<&str> = log.lines().filter(|line| line.contains("\"verdict\":\"reused\"")).collect();
+    assert_eq!(reused.len(), 2, "{log}");
+    assert!(reused[0].contains("\"step\":\"acceptance\"") && reused[1].contains("\"step\":\"red\""), "{reused:?}");
+}
+
+#[test]
+fn kept_flows_are_checked_red_again_when_the_base_moved() {
+    // dev moves in the first attempt, GitHub's check fails, and the judgment
+    // asks for a new attempt. Deleting the old branch fetches the moved dev.
+    let trial = Trial::build("keep-flows-moved", &kept_flows_workflow(true), ISSUE_WITH_FLOW);
+    let env = [("STUB_DEV", "id-base-moves"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "red-once"), ("STUB_JUDGE", "retry-keep"), ("STUB_REAL_DELETE", "1")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    let dev = trial.git(&trial.dir.join("origin.git"), &["rev-parse", "dev"]);
+    let second = text.split("attempt 2, from nothing").nth(1).unwrap_or_default();
+    assert!(second.contains(&format!("from dev at {}", &dev[..10])), "{text}");
+    assert!(second.contains("acceptance: kept the flows from attempt 1, red again since dev moved"), "{text}");
+    assert!(second.contains("red: skipped, it already ran on the kept flows, at the acceptance step"), "{text}");
+    assert!(second.contains("MERGED into dev"), "{text}");
+    // Written once, checked on each base.
+    assert_eq!(acceptance_calls(&trial, "claude"), 1);
+    assert_eq!(red_runs(&trial), 2);
+    // In the second attempt, the red check on the kept flows ran under the
+    // acceptance step's number, and the red step itself ran nothing.
+    let mut runs: Vec<PathBuf> = fs::read_dir(trial.dir.join("home/runs/o__r/issue-7")).unwrap().flatten().map(|run| run.path()).collect();
+    runs.sort();
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].join("02-red.stdout.log").exists());
+    assert!(runs[1].join("01-red.stdout.log").exists() && !runs[1].join("02-red.stdout.log").exists());
+}
+
+#[test]
+fn kept_flows_that_no_longer_fail_on_the_moved_base_are_written_again() {
+    // As above, and the moved dev already does what the kept flows look for.
+    let trial = Trial::build("keep-flows-green", &kept_flows_workflow(true), ISSUE_WITH_FLOW);
+    let env = [
+        ("STUB_DEV", "id-base-moves"),
+        ("STUB_REVIEW", "approve"),
+        ("STUB_GITHUB", "red-once"),
+        ("STUB_JUDGE", "retry-keep"),
+        ("STUB_REAL_DELETE", "1"),
+        ("STUB_RED_FAILS_ONCE_WITH", "Other.txt"),
+    ];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("acceptance: kept the flows from attempt 1, red again since dev moved"), "{text}");
+    assert!(text.contains("acceptance: could not keep the flows from attempt 1: `red` did not pass on them: `./verify.sh --red"), "{text}");
+    assert!(text.contains("Writing them again"), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // Written again, and the red step checked the new ones.
+    assert_eq!(acceptance_calls(&trial, "claude"), 2);
+    assert_eq!(red_runs(&trial), 3);
+    assert!(!trial.log().contains("\"verdict\":\"reused\""));
+}
+
+#[test]
+fn a_judgment_that_suspects_the_flows_has_them_written_again() {
+    let trial = Trial::build("keep-flows-suspect", &kept_flows_workflow(false), ISSUE_WITH_FLOW);
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "changes-first-review"), ("STUB_JUDGE", "retry-flows")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("the next attempt writes its acceptance flows again: the judgment did not say they are not part of the problem"), "{text}");
+    assert!(!text.contains("kept the flows"), "{text}");
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview\njudgment\nacceptance\nreview");
+    assert_eq!(red_runs(&trial), 2);
+    assert!(!trial.log().contains("\"verdict\":\"reused\""));
+}
+
+#[test]
+fn kept_flows_that_conflict_with_the_base_are_written_again() {
+    // While the first attempt works, another issue adds a flow at the path
+    // this one adds. The sync conflicts there, and the judgment keeps the flows.
+    let trial = Trial::build("keep-flows-conflict", &kept_flows_workflow(true), ISSUE_WITH_FLOW);
+    let env = [("STUB_DEV", "id-base-takes-the-flow"), ("STUB_REVIEW", "approve"), ("STUB_JUDGE", "retry-keep")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    let judged = trial.stub("judge.prompt.1");
+    assert!(judged.contains("stopped at the `sync` step") && judged.contains("merging it in conflicts in: .maestro/a.yaml"), "{judged}");
+    assert!(text.contains("the next attempt keeps the acceptance flows of this one"), "{text}");
+    assert!(
+        text.contains("acceptance: could not keep the flows from attempt 1: applying them conflicts with dev in .maestro/a.yaml. Writing them again"),
+        "{text}"
+    );
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // Written and checked again, as before kept flows existed.
+    assert_eq!(acceptance_calls(&trial, "claude"), 2);
+    assert_eq!(red_runs(&trial), 2);
+    assert!(!trial.log().contains("\"verdict\":\"reused\""));
+}
+
+#[test]
+fn an_interrupted_attempt_still_reuses_the_kept_flows_when_it_picks_up() {
+    // The mark is there, so the first attempt's red goes by. The judgment
+    // removes it, and the second attempt is cut off as its red step begins.
+    let trial = Trial::build("keep-flows-resume", &kept_flows_workflow(false), ISSUE_WITH_FLOW);
+    let mark = trial.dir.join("stub/crash");
+    fs::write(&mark, "not yet").unwrap();
+    let cut = [
+        ("STUB_DEV", "adds-its-id"),
+        ("STUB_REVIEW", "changes-first-review"),
+        ("STUB_JUDGE", "retry-keep"),
+        ("STUB_JUDGE_ARMS_CRASH", "1"),
+        ("FACTORY_TEST_CRASH_AT", "red"),
+        ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap()),
+    ];
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    assert!(text.contains("kept the flows from attempt 1 (base unchanged, red skipped)"), "{text}");
+
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'red'"), "{text}");
+    assert!(text.contains("red: skipped, the kept flows failed on this same base in attempt 1"), "{text}");
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview\njudgment\nreview");
+    assert_eq!(red_runs(&trial), 1);
+    assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 2"]);
+}
+
+#[test]
+fn kept_flows_never_leave_the_next_developer_in_the_writers_family() {
+    // Without a providers file, switch-vendor swaps the vendors: Claude, who
+    // wrote the flows, would develop next. So they are written again, by Codex.
+    let trial = Trial::build("keep-flows-switch", &kept_flows_workflow(false), ISSUE_WITH_FLOW);
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "changes-first-review"), ("STUB_JUDGE", "switch-keep")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("the next attempt writes its acceptance flows again: anthropic wrote them, and nobody from another family may develop next"), "{text}");
+    assert_eq!(acceptance_calls(&trial, "codex"), 1);
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview\njudgment\ndevelop");
+    assert_eq!(red_runs(&trial), 2);
 }
 
 #[test]
