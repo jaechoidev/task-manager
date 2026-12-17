@@ -34,6 +34,7 @@ factory schedule [--parallel <n>] [--in-order] [--watch]
 factory capacity [--write] [--prepare]
 factory providers
 factory providers check <name> [--tier <tier>]
+factory providers refresh [<name>]
 factory serve --repo-dir <checkout>
 factory status
 factory remote key
@@ -64,7 +65,7 @@ factory remote check [<host>]
 | `module list` | Lists the built-in modules and the repository's own | |
 | `module new` | Opens a pull request that adds a new module's files. `--dry-run` prints them | |
 | `capacity` | Reads what this machine has, checks the tools a run needs, and proposes how much to run at once. Changes nothing unless told: `--write` saves the proposal as this machine's pools, `--prepare` creates the simulators for them | 1 when something needs attention |
-| `providers` | Lists this machine's agent subscriptions, what each one's check found, quota where it can be read, and who fills each role. `providers check <name>` tries one for real | 1 when the file has a problem, or a check failed |
+| `providers` | Lists this machine's agent subscriptions, what each one's check found, quota where it can be read, who is set aside and why, and who fills each role. `providers check <name>` tries one for real. `providers refresh` reads every plan now, as in [Usage limits](#usage-limits) | 1 when the file has a problem, or a check failed |
 | `serve` | Serves the local API that the app and other clients use | |
 | `status` | Shows where each issue stands, from the state database. `--refresh` first corrects it from GitHub, for pull requests a person merged or closed by hand, and for an issue a person closed after it failed before its pull request, which is then dropped. With `vault:` set, it then syncs the vault | |
 | `remote` | Lends one Mac's simulators to the other's full runs: see [Lending a Mac's simulators](#lending-a-macs-simulators). `key`, `add` and `check <host>` run on the Mac that borrows, `check` with no host on the Mac that lends. `serve` is the lent Mac's forced command. `pause --here` and `resume --here` pause this Mac's own simulators for full runs | `add`: 1 when the host key isn't trusted. `check`: 1 when the probe or a check fails. `serve`: 2 when it refuses |
@@ -750,7 +751,7 @@ When nobody passes, the issue stops and says why for each one. A list like `revi
 - **A login of its own starts clean.** A provider with an `env_file` or `config_dir` is started without the inherited variables that could select another login (`ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*`, `CODEX_*`). The shell sources the env file, so the key in it never passes through the engine.
 - **A session belongs to who made it.** A fix round continues the developer's session only when the same provider and model answer again.
 - **`switch-vendor`** from a judgment, on a machine that lists who may develop, rules out the family that failed for the next attempt.
-- **`factory providers`** lists all of this: where each program is, how each login is selected, what each tier's check found, what Z.ai reports, and who is set aside. It exits 1 when the file has a problem. A run refuses to start on a file with a problem.
+- **`factory providers`** lists all of this: where each program is, how each login is selected, what each tier's check found, what Z.ai reports, and who is set aside and why. A provider with no credit gets a line of its own, such as `glm: no credit, set aside until a refresh shows it works`, and its tiers say `NO CREDIT` instead of `OUT OF QUOTA until`. It exits 1 when the file has a problem. A run refuses to start on a file with a problem.
 
 What was found when the four subscriptions on the build machine were checked is in [docs/findings/2026-11-24-providers.md](docs/findings/2026-11-24-providers.md). In short: Claude, GLM and ChatGPT pass. Antigravity fails, because its sandbox let it write into the home directory.
 
@@ -764,7 +765,12 @@ A call that fails with signs of a usage or rate limit is not a failed attempt. T
 | Nobody may, and the first comes back within 90 seconds | The call waits in place |
 | Nobody may, and it takes longer | The issue is parked |
 
-- **Set aside for how long.** 1 minute after the first limit, then 5, 15, 30 and 60 minutes for each further one in a row. A good reply ends the row. The engine does not read a reset time from an error message.
+- **Set aside for how long.** The first of these that is known:
+  1. **The time the message names**, and a minute more. Codex says `try again at 9:36 AM`, in this Mac's local time, or names the date as well when it is not today. Claude Code says `resets 3pm (America/Denver)`, or `resets Dec 20, 2pm` for a weekly window. A time of day is its next occurrence, which is within a day, and summer time is taken into account. A named time holds for a day at most.
+  2. **The reset of the used-up window** in a reading taken with the failed call, for an hour at most, as for any reading from a call.
+  3. **A wait that grows**: 1 minute after the first limit, then 5, 15, 30 and 60 minutes for each further one in a row. A good reply ends the row.
+- **Room lets a provider back.** A reading with room in every window, from a call or from `factory providers refresh`, ends the holds that usage limits set on that provider before it was taken. So does a good reply, in a run or in a refresh. Until a good reply the limits in a row are still counted, so a provider that hits a limit again waits longer.
+- **No credit is not a usage limit.** A call refused for want of credit (Z.ai's `Insufficient balance or no resource package. Please recharge.`, Anthropic's `credit balance is too low`, OpenAI's `exceeded your current quota` or `billing`) sets every model of the provider aside for 6 hours, because waiting for a window changes nothing. A reading with room does not end it, as a plan's windows say nothing about its balance. A good reply does, so after paying, run `factory providers refresh <name>`. The run log says `has no credit` where it would say `hit a usage limit`.
 - **Z.ai is read directly.** For a provider with `quota: zai` the engine asks Z.ai how much of the 5-hour and weekly windows is used, at most once a minute. A full window sets every model of that provider aside until the reset time Z.ai names. The address is not in Z.ai's documentation, so a reading that fails changes nothing.
 - **Claude and Codex say it with every call.** Neither has a report to ask for, but each tells how much of the plan is used as part of a reply, and the engine keeps the latest reading per provider.
   - Claude prints an event with its 5-hour and weekly windows in its streaming output, which is why the engine calls it with `--output-format stream-json`. When Claude says a window is used up, that is the limit, whatever the error text says.
@@ -787,7 +793,9 @@ The app's Providers screen changes which model a tier names, adds a tier, and re
 - **A changed model is not usable until it passes its check.** The check that was on record was for the old model. Saving from the app starts the check at once (three short calls), and until it passes the engine skips that tier wherever it is listed.
 - **What is not a setting stays out.** The reviewer and the acceptance writer never come from the developer's family, whatever the lists say.
 
-`factory providers refresh` reads every plan now, or one provider's when it is named. Z.ai is asked directly, which costs nothing. Claude and Codex only say it in a reply, so each gets one small call on its cheapest checked tier, in an empty folder. The refresh button beside Quota on the app's Usage screen does the same.
+`factory providers refresh` reads every plan now, or one provider's when it is named. Z.ai is asked directly, which costs nothing. Claude and Codex only say it in a reply, so each gets one small call on its cheapest checked tier, in an empty folder. A provider set aside for no credit gets that call too, even when Z.ai is read. The call counts as any run's would: a good reply brings that provider and model back, and a limit or a refusal sets them aside again. The output starts with what came back, such as `chatgpt: back, hold lifted for gpt-6.3-astra`. The refresh button beside Quota on the app's Usage screen does the same.
+
+`availability.json` holds, by `provider/model`, who is set aside, until when, how many limits in a row, what the provider said, and `why` when it is for want of credit. By provider it holds the latest reading. A file written by an older build still reads: an entry without `why` is a usage limit, and a reading from it lets nobody back.
 
 ## Modules
 
@@ -1128,7 +1136,7 @@ cargo install --path .
 | `src/engine/remote.rs` | Lending a Mac's simulators: the probe and the lending check, both ends of the `ssh`, and the setup commands |
 | `src/engine/providers.rs` | This machine's subscriptions, and who may fill which role |
 | `src/engine/qualify.rs` | The check a provider must pass before the engine uses it |
-| `src/engine/ledger.rs` | Who is out of quota, and until when |
+| `src/engine/ledger.rs` | Who is out of quota or credit, until when, and the reset times messages name |
 | `src/engine/github.rs` | Checks, the review verdict and the merge, each tied to one commit |
 | `src/engine/network.rs` | Which failures are the network's, and waiting them out in the steps that talk to GitHub |
 | `tests/fix_loop.rs` | The real engine run against stand-ins for `gh`, `codex` and `claude` |

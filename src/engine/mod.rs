@@ -1047,8 +1047,8 @@ impl Run<'_> {
                 if limits_met > MAX_LIMITS_PER_CALL {
                     return Ok(Err(format!("{} is still rate limited after {MAX_LIMITS_PER_CALL} tries. Last sign: {sign}", by.label())));
                 }
-                let until = ledger::hit(&self.home, &by.limit_key(), &sign)?;
-                println!("  {name}: {} hit a usage limit ({sign}). Set aside for {}", by.label(), seconds(Duration::from_secs(until.saturating_sub(util::now_secs()))));
+                let held = ledger::hit(&self.home, &by.limit_key(), &sign)?;
+                println!("  {name}: {} {} ({sign}). {}", by.label(), held.what(), held.told(util::now_secs()));
                 attempt -= 1;
                 continue;
             }
