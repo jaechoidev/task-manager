@@ -2,6 +2,7 @@
 //! Pure: no file system, no clock, no network.
 
 use crate::engine::first_line;
+use crate::engine::providers::with_plugins;
 use crate::engine::state::{IssueRow, Ran};
 use crate::engine::Summary;
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,7 +273,7 @@ fn note(repo: &str, issue: &Issue) -> String {
             out.push_str(&format!(
                 "| {} | {} | {} | {} | {:.0} | {} |\n",
                 cell(&ran.step),
-                cell(ran.vendor.as_deref().unwrap_or("engine")),
+                cell(&format!("{}{}", ran.vendor.as_deref().unwrap_or("engine"), with_plugins(&ran.plugins))),
                 cell(model),
                 cell(&ran.verdict),
                 ran.duration_ms as f64 / 1000.0,
@@ -351,6 +352,7 @@ mod tests {
             round: 0,
             tokens: None,
             finished_at: finished_at.into(),
+            plugins: Vec::new(),
         }
     }
 

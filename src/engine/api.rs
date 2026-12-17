@@ -119,7 +119,7 @@ fn detail_json(home: &Path, store: &Store, row: &IssueRow) -> Result<Value> {
         .steps(&row.repo, row.number, &row.run_id)?
         .into_iter()
         .map(|ran| {
-            json!({ "step": ran.step, "vendor": ran.vendor, "model": ran.model, "attempt": ran.attempt, "verdict": ran.verdict, "exit_code": ran.exit_code, "seconds": ran.duration_ms as f64 / 1000.0, "pass": ran.round + 1 })
+            json!({ "step": ran.step, "vendor": ran.vendor, "model": ran.model, "attempt": ran.attempt, "verdict": ran.verdict, "exit_code": ran.exit_code, "seconds": ran.duration_ms as f64 / 1000.0, "pass": ran.round + 1, "plugins": ran.plugins })
         })
         .collect();
     let dir = run_dir(home, row);
@@ -690,6 +690,7 @@ mod tests {
             tokens_in: vendor.map(|_| 1_000),
             tokens_cached: vendor.map(|_| 600),
             tokens_out: vendor.map(|_| 50),
+            plugins: Vec::new(),
         }
     }
 
@@ -839,6 +840,8 @@ mod tests {
         assert_eq!(detail["steps"].as_array().unwrap().len(), 2);
         assert_eq!(detail["steps"][1]["pass"], 2);
         assert_eq!((detail["steps"][0]["vendor"].as_str(), detail["steps"][0]["model"].as_str()), (Some("codex"), Some("gpt-x")));
+        // Each step says which plugins it loaded, none here.
+        assert_eq!(detail["steps"][0]["plugins"], json!([]));
         assert_eq!(detail["summary"]["what_changed"], "x");
         assert_eq!(detail["failure"], "3 fix rounds were used.\nlog");
         assert!(detail["files"].as_array().unwrap().iter().any(|f| f == "summary.json"));

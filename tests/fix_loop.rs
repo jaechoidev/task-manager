@@ -4034,6 +4034,78 @@ fn a_providers_file_with_a_mistake_stops_the_run_before_any_call() {
     assert!(trial.who().is_empty());
 }
 
+/// A Claude Code plugin folder for the trial, named `name`.
+fn plugin_folder(trial: &Trial, name: &str) -> PathBuf {
+    let dir = trial.dir.join("plugins").join(name);
+    fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+    fs::write(dir.join(".claude-plugin/plugin.json"), format!("{{\"name\":\"{name}\"}}")).unwrap();
+    dir
+}
+
+#[test]
+fn a_claude_developer_s_plugins_load_in_every_call_of_its_session() {
+    let roles = "  develop: [{ use: claude, tier: high, plugins: [sp] }]\n  review: [{ use: glm, tier: high }]\n";
+    let trial = Trial::new("p-plugins", 1).with_providers(roles, ALL_PASSED);
+    let (sp, other) = (plugin_folder(&trial, "sp"), plugin_folder(&trial, "other"));
+    let file = trial.dir.join("home/providers.yaml");
+    let listed = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("plugins:\n  sp: {}\n  other: {}\n{listed}", sp.display(), other.display())).unwrap();
+    // A skill people keep in the project, for their own sessions.
+    let repo = trial.dir.join("repo");
+    fs::create_dir_all(repo.join(".claude/skills/factory-x")).unwrap();
+    fs::write(repo.join(".claude/skills/factory-x/SKILL.md"), "---\nname: factory-x\ndescription: for people\n---\n").unwrap();
+    trial.git(&repo, &["add", "-A"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "a skill for people"]);
+    trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
+
+    // The run is cut off before the first review, with the developer's session open.
+    let mark = trial.dir.join("stub/crash");
+    let cut = [("STUB_REVIEW", "changes-first-review"), ("FACTORY_TEST_CRASH_AT", "review"), ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap())];
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    assert!(text.contains("develop: claude high (opus, anthropic) call, with plugins sp, attempt 1\n"), "{text}");
+    let first = trial.stub("claude.args.1");
+    assert!(first.contains(&format!("--plugin-dir {}", sp.display())) && !first.contains("--disable-slash-commands"), "{first}");
+    assert!(first.contains("\"deny\":[\"Skill(factory-x)\"]") && first.contains("\"skillOverrides\":{\"factory-x\":\"off\"}"), "{first}");
+
+    // Meanwhile the entry is changed to another plugin. The session the
+    // developer started goes on with the plugin it started with.
+    // The stand-in developer writes the same file again, so the run then
+    // stops at the changes gate. Only the calls matter here.
+    fs::write(&file, fs::read_to_string(&file).unwrap().replace("plugins: [sp]", "plugins: [other]")).unwrap();
+    let (_, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(trial.who(), ["claude default opus", "claude glm glm-big", "claude default opus"], "{text}");
+    assert!(text.contains("develop: claude high (opus, anthropic) call, with plugins sp, attempt 1, continuing its session"), "{text}");
+    let fix = trial.stub("claude.args.3");
+    assert!(fix.contains("--resume stub-claude-1") && fix.contains(&format!("--plugin-dir {}", sp.display())), "{fix}");
+    assert!(!fix.contains(&other.display().to_string()) && fix.contains("Skill(factory-x)"), "{fix}");
+    // The reviewer's entry names no plugins: skills stay off, as before.
+    let review = trial.stub("claude.args.2");
+    assert!(review.contains("--disable-slash-commands") && !review.contains("--plugin-dir") && !review.contains("skillOverrides"), "{review}");
+
+    // The log says which plugins each call loaded.
+    let log = trial.log();
+    let calls: Vec<serde_json::Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).filter(|step: &serde_json::Value| step["kind"] == "agent").collect();
+    let loaded: Vec<(&str, serde_json::Value)> = calls.iter().map(|step| (step["step"].as_str().unwrap(), step["plugins"].clone())).collect();
+    let sp_only = serde_json::json!(["sp"]);
+    assert_eq!(loaded, [("develop", sp_only.clone()), ("review", serde_json::Value::Null), ("develop", sp_only)], "{log}");
+    let (_, status) = trial.cli(&["status"], &[]);
+    assert!(status.contains("develop [claude, with plugins sp] attempt 1") && status.contains("review [glm] attempt 1"), "{status}");
+}
+
+#[test]
+fn a_providers_file_naming_a_plugin_that_is_not_there_stops_the_run() {
+    let roles = "  develop: [{ use: claude, tier: high, plugins: [sp] }]\n";
+    let trial = Trial::new("p-no-plugin", 1).with_providers(roles, ALL_PASSED);
+    let file = trial.dir.join("home/providers.yaml");
+    let listed = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("plugins:\n  sp: {}\n{listed}", trial.dir.join("plugins/missing").display())).unwrap();
+    let (output, text) = trial.factory(&["--no-pr"], &[("STUB_REVIEW", "approve")]);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("providers.yaml has problems") && text.contains("plugin sp: ") && text.contains("plugins/missing does not exist"), "{text}");
+    assert!(trial.who().is_empty());
+}
+
 #[test]
 fn an_issue_parks_when_nobody_has_quota_and_continues_where_it_stopped() {
     let trial = Trial::new("park", 1);

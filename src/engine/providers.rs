@@ -8,8 +8,12 @@
 //! exists, by an env file or a config folder the person set up themselves.
 //! This module only reads and reports. Nothing here calls an agent. The
 //! report does ask Z.ai how much of a plan is used, which spends nothing.
+//!
+//! A role's entry run by the Claude program may also name plugins, folders
+//! listed under `plugins:` that each call of that entry loads. Codex takes
+//! its plugins from its own account, so its entries can't name any.
 
-use super::agent::Runner;
+use super::agent::{Plugin, Runner};
 use super::ledger::{self, Ledger};
 use super::qualify::{self, Checked};
 use super::workflow::Vendor;
@@ -50,6 +54,11 @@ providers:
     tiers:
       high: { model: gemini-4-hydrogen-high, family: google }
       fast: { model: gemini-3.8-flash-medium, family: google }
+
+# Claude Code plugins a Claude role may load, by name. A role's entry
+# names them, as { use: claude, tier: high, plugins: [superpowers] }.
+# plugins:
+#   superpowers: ~/.factory/plugins/superpowers
 
 # For each role, who to try, in order. A role with no list uses the
 # workflow's vendor with that program's default model on this machine.
@@ -152,7 +161,7 @@ impl Provider {
     /// How a call to one of its tiers is started.
     pub fn runner(&self, tier: &str) -> Option<Runner> {
         let model = self.tiers.get(tier)?.model().to_string();
-        Some(Runner { cli: self.cli, model: Some(model), env_file: self.env_file.as_deref().map(expand), config_dir: self.config_dir.as_deref().map(expand) })
+        Some(Runner { cli: self.cli, model: Some(model), env_file: self.env_file.as_deref().map(expand), config_dir: self.config_dir.as_deref().map(expand), plugins: Vec::new() })
     }
 }
 
@@ -263,16 +272,35 @@ pub struct Choice {
     #[serde(rename = "use")]
     pub provider: String,
     pub tier: String,
+    /// Plugins each call of this entry loads, by their names under
+    /// `plugins:`. Only an entry run by the Claude program may have any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+impl Choice {
+    /// Whether two entries name the same provider and tier, whatever
+    /// plugins they load.
+    fn same_as(&self, other: &Choice) -> bool {
+        self.provider == other.provider && self.tier == other.tier
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Providers {
+    /// Claude Code plugins, by name: the folder each loads from. `~` is
+    /// the home directory.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, String>,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
     #[serde(default)]
     pub roles: BTreeMap<String, Vec<Choice>>,
 }
+
+/// The file in a folder that makes it a Claude Code plugin.
+pub const PLUGIN_MANIFEST: &str = ".claude-plugin/plugin.json";
 
 impl Providers {
     pub fn file(home: &Path) -> PathBuf {
@@ -288,11 +316,12 @@ impl Providers {
                 .iter()
                 .filter_map(|choice| {
                     let provider = self.providers.get(&choice.provider)?;
+                    let plugins = choice.plugins.iter().map(|name| self.plugins.get(name).map(|dir| Plugin { name: name.clone(), dir: expand(dir) })).collect::<Option<Vec<_>>>()?;
                     Some(Candidate {
                         provider: choice.provider.clone(),
                         tier: choice.tier.clone(),
                         family: provider.family_of(&choice.tier)?.to_string(),
-                        runner: provider.runner(&choice.tier)?,
+                        runner: Runner { plugins, ..provider.runner(&choice.tier)? },
                         listed: true,
                         quota: provider.quota,
                     })
@@ -316,7 +345,20 @@ impl Providers {
     /// agent. An empty list means the file is consistent, not that any
     /// provider works.
     pub fn problems(&self) -> Vec<String> {
+        self.problems_seeing(&|path| path.exists())
+    }
+
+    /// As `problems`, with `exists` saying whether a path is on disk.
+    fn problems_seeing(&self, exists: &dyn Fn(&Path) -> bool) -> Vec<String> {
         let mut problems = Vec::new();
+        for (name, folder) in &self.plugins {
+            let dir = expand(folder);
+            if !exists(&dir) {
+                problems.push(format!("plugin {name}: {folder} does not exist"));
+            } else if !exists(&dir.join(PLUGIN_MANIFEST)) {
+                problems.push(format!("plugin {name}: {folder} has no {PLUGIN_MANIFEST}, so it is not a Claude Code plugin"));
+            }
+        }
         for (name, provider) in &self.providers {
             if provider.tiers.is_empty() {
                 problems.push(format!("provider {name}: no tiers"));
@@ -346,9 +388,20 @@ impl Providers {
                     Some(provider) if !provider.tiers.contains_key(&choice.tier) => {
                         problems.push(format!("role {role}: provider {} has no tier {}", choice.provider, choice.tier))
                     }
+                    Some(provider) if !choice.plugins.is_empty() && provider.cli != Cli::Claude => {
+                        let why = if provider.cli == Cli::Codex { ", which takes its plugins from its own account" } else { "" };
+                        problems.push(format!("role {role}: {} {} names plugins, but {} runs it{why}. Only an entry run by claude can name plugins", choice.provider, choice.tier, provider.cli.program()))
+                    }
                     Some(_) => {}
                 }
-                if order[..at].contains(choice) {
+                for (index, plugin) in choice.plugins.iter().enumerate() {
+                    if !self.plugins.contains_key(plugin) {
+                        problems.push(format!("role {role}: {} {} names the plugin {plugin}, which is not under plugins:", choice.provider, choice.tier));
+                    } else if choice.plugins[..index].contains(plugin) {
+                        problems.push(format!("role {role}: {} {} names the plugin {plugin} twice", choice.provider, choice.tier));
+                    }
+                }
+                if order[..at].iter().any(|earlier| earlier.same_as(choice)) {
                     problems.push(format!("role {role}: {} {} is listed twice", choice.provider, choice.tier));
                 }
             }
@@ -372,6 +425,17 @@ pub struct Report {
     pub providers: Vec<ProviderRow>,
     pub roles: BTreeMap<String, Vec<RoleRow>>,
     pub problems: Vec<String>,
+    /// The plugins a role's entry may name, and whether each folder is one.
+    pub plugins: Vec<PluginRow>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct PluginRow {
+    pub name: String,
+    /// The folder, as the file writes it.
+    pub path: String,
+    /// Whether the folder holds a Claude Code plugin.
+    pub found: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -424,6 +488,8 @@ pub struct RoleRow {
     pub family: Option<String>,
     /// Whether the engine may use it: it passed its check with this model.
     pub usable: bool,
+    /// The plugins each of its calls loads, by name.
+    pub plugins: Vec<String>,
 }
 
 pub fn report(home: &Path) -> Result<Report> {
@@ -448,7 +514,7 @@ pub fn report_as_known(home: &Path) -> Result<Report> {
 fn build(file: &Path, loaded: Option<&Providers>, checks: &qualify::Store, known: &Ledger, now: u64, find: &dyn Fn(&str) -> Option<PathBuf>, exists: &dyn Fn(&Path) -> bool) -> Report {
     let empty = Providers::default();
     let set = loaded.unwrap_or(&empty);
-    let mut problems = set.problems();
+    let mut problems = set.problems_seeing(exists);
     let mut providers = Vec::new();
     for (name, provider) in &set.providers {
         let program = find(provider.cli.program());
@@ -505,13 +571,15 @@ fn build(file: &Path, loaded: Option<&Providers>, checks: &qualify::Store, known
                         model,
                         family: provider.and_then(|p| p.family_of(&choice.tier)).map(str::to_string),
                         usable,
+                        plugins: choice.plugins.clone(),
                     }
                 })
                 .collect();
             (role.clone(), rows)
         })
         .collect();
-    Report { file: file.display().to_string(), found: loaded.is_some(), providers, roles, problems }
+    let plugins = set.plugins.iter().map(|(name, path)| PluginRow { name: name.clone(), path: path.clone(), found: exists(&expand(path).join(PLUGIN_MANIFEST)) }).collect();
+    Report { file: file.display().to_string(), found: loaded.is_some(), providers, roles, problems, plugins }
 }
 
 pub fn print(report: &Report) {
@@ -554,17 +622,24 @@ pub fn print(report: &Report) {
             println!("    {:<10} {:<28} {:<10} {check}{out}", tier.tier, tier.model, tier.family.as_deref().unwrap_or("NO FAMILY"));
         }
     }
+    if !report.plugins.is_empty() {
+        println!("\nplugins, for Claude roles");
+        for row in &report.plugins {
+            println!("  {}  {}{}", row.name, row.path, if row.found { "" } else { " (NOT A PLUGIN)" });
+        }
+    }
     println!("\nroles, in the order tried");
     for (role, order) in &report.roles {
         println!("  {role}");
         for (at, row) in order.iter().enumerate() {
             println!(
-                "    {}. {} {}  {} ({}){}",
+                "    {}. {} {}  {} ({}){}{}",
                 at + 1,
                 row.provider,
                 row.tier,
                 row.model.as_deref().unwrap_or("?"),
                 row.family.as_deref().unwrap_or("?"),
+                with_plugins(&row.plugins),
                 if row.usable { "" } else { "  SKIPPED: it has not passed its check" }
             );
         }
@@ -581,6 +656,16 @@ pub fn print(report: &Report) {
         for problem in &report.problems {
             println!("  {problem}");
         }
+    }
+}
+
+/// How a line names the plugins a call loads: `, with plugins a, b`, or
+/// nothing when it loads none.
+pub fn with_plugins(names: &[String]) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(", with plugins {}", names.join(", "))
     }
 }
 
@@ -627,7 +712,9 @@ mod tests {
         // A tier's own family wins, and a provider needs none of its own then.
         assert_eq!(set.providers["antigravity"].family_of("high"), Some("google"));
         assert_eq!(set.providers["antigravity"].family_of("missing"), None);
-        assert_eq!(set.roles["develop"][0], Choice { provider: "chatgpt".into(), tier: "standard".into() });
+        assert_eq!(set.roles["develop"][0], Choice { provider: "chatgpt".into(), tier: "standard".into(), plugins: Vec::new() });
+        // Plugins are optional, and the example names none.
+        assert!(set.plugins.is_empty() && set.order("review").unwrap().iter().all(|candidate| candidate.runner.plugins.is_empty()));
         // It survives a round trip.
         assert_eq!(parse(&crate::yaml::to_string(&set).unwrap()).unwrap(), set);
     }
@@ -697,6 +784,83 @@ mod tests {
         ] {
             assert!(problems.contains(expected), "missing {expected:?} in:\n{problems}");
         }
+    }
+
+    /// A providers file whose develop role loads a plugin from `folder`.
+    fn with_plugin(folder: &str) -> String {
+        format!(
+            "plugins:\n  superpowers: {folder}\nproviders:\n  claude:\n    cli: claude\n    family: anthropic\n    tiers:\n      high: opus\nroles:\n  develop:\n    - {{ use: claude, tier: high, plugins: [superpowers] }}\n  review:\n    - {{ use: claude, tier: high }}\n"
+        )
+    }
+
+    #[test]
+    fn a_claude_role_s_entry_can_load_plugins_from_their_folders() {
+        let home = std::env::temp_dir().join(format!("factory-plugins-{}", std::process::id()));
+        let folder = home.join("plugins/superpowers");
+        std::fs::create_dir_all(folder.join(".claude-plugin")).unwrap();
+        std::fs::write(folder.join(PLUGIN_MANIFEST), "{\"name\":\"superpowers\"}").unwrap();
+        let set = parse(&with_plugin(&folder.display().to_string())).unwrap();
+        assert_eq!(set.problems(), Vec::<String>::new());
+        assert_eq!(set.roles["develop"][0].plugins, ["superpowers"]);
+        // Each call of that entry loads it. Another entry of the same tier does not.
+        let develop = set.order("develop").unwrap();
+        assert_eq!(develop[0].runner.plugins, [Plugin { name: "superpowers".into(), dir: folder.clone() }]);
+        assert!(set.order("review").unwrap()[0].runner.plugins.is_empty());
+        // It survives a round trip.
+        assert_eq!(parse(&crate::yaml::to_string(&set).unwrap()).unwrap(), set);
+        // `~` is the home directory.
+        let tilde = parse(&with_plugin("~/.factory/plugins/superpowers")).unwrap();
+        let home_dir = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(tilde.order("develop").unwrap()[0].runner.plugins[0].dir, home_dir.join(".factory/plugins/superpowers"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_plugin_that_can_t_be_loaded_is_a_problem() {
+        let on_disk = |paths: &'static [&'static str]| move |path: &Path| paths.iter().any(|known| path == Path::new(known));
+        // A folder that is not there, or is not a plugin.
+        let set = parse(&with_plugin("/nowhere/superpowers")).unwrap();
+        assert_eq!(set.problems_seeing(&on_disk(&[])), ["plugin superpowers: /nowhere/superpowers does not exist"]);
+        let set = parse(&with_plugin("/p/empty")).unwrap();
+        assert_eq!(set.problems_seeing(&on_disk(&["/p/empty"])), ["plugin superpowers: /p/empty has no .claude-plugin/plugin.json, so it is not a Claude Code plugin"]);
+        let fine = on_disk(&["/p/sp", "/p/sp/.claude-plugin/plugin.json"]);
+        assert!(parse(&with_plugin("/p/sp")).unwrap().problems_seeing(&fine).is_empty());
+
+        // A name that is not under plugins:, a name twice, and Codex, which
+        // takes its plugins from its own account.
+        let set = parse(
+            "plugins:\n  sp: /p/sp\nproviders:\n  chatgpt:\n    cli: codex\n    family: openai\n    tiers:\n      high: gpt\n  claude:\n    cli: claude\n    family: anthropic\n    tiers:\n      high: opus\nroles:\n  develop:\n    - { use: claude, tier: high, plugins: [sp, ghost, sp] }\n    - { use: chatgpt, tier: high, plugins: [sp] }\n    - { use: claude, tier: high }\n",
+        )
+        .unwrap();
+        let problems = set.problems_seeing(&fine).join("\n");
+        for expected in [
+            "role develop: claude high names the plugin ghost, which is not under plugins:",
+            "role develop: claude high names the plugin sp twice",
+            "role develop: chatgpt high names plugins, but codex runs it, which takes its plugins from its own account. Only an entry run by claude can name plugins",
+            // The same tier with other plugins is still the same entry.
+            "role develop: claude high is listed twice",
+        ] {
+            assert!(problems.contains(expected), "missing {expected:?} in:\n{problems}");
+        }
+        // An entry with a name that is not there is not offered at all.
+        assert_eq!(set.order("develop").unwrap().iter().map(|c| (c.provider.as_str(), c.runner.plugins.len())).collect::<Vec<_>>(), [("chatgpt", 1), ("claude", 0)]);
+        // A misspelled key is an error, as anywhere in the file.
+        assert!(parse("roles:\n  develop:\n    - { use: claude, tier: high, plugin: [sp] }\n").unwrap_err().contains("unknown field"));
+    }
+
+    #[test]
+    fn the_report_names_each_plugin_and_who_loads_it() {
+        let set = parse(&with_plugin("/p/sp")).unwrap();
+        let report = build(&PathBuf::from("/home/providers.yaml"), Some(&set), &qualify::Store::new(), &Ledger::default(), 100, &|_| None, &|path| path.starts_with("/p/sp"));
+        assert_eq!(report.plugins, [PluginRow { name: "superpowers".into(), path: "/p/sp".into(), found: true }]);
+        assert_eq!((report.roles["develop"][0].plugins.as_slice(), report.roles["review"][0].plugins.as_slice()), (["superpowers".to_string()].as_slice(), [].as_slice()));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!((&json["plugins"][0]["name"], &json["roles"]["develop"][0]["plugins"][0]), (&serde_json::Value::from("superpowers"), &serde_json::Value::from("superpowers")));
+        assert_eq!(with_plugins(&report.roles["develop"][0].plugins), ", with plugins superpowers");
+        assert_eq!(with_plugins(&[]), "");
+        // A folder that is not a plugin is reported as such.
+        let missing = build(&PathBuf::from("/home/providers.yaml"), Some(&set), &qualify::Store::new(), &Ledger::default(), 100, &|_| None, &|_| false);
+        assert!(!missing.plugins[0].found && missing.problems.contains(&"plugin superpowers: /p/sp does not exist".to_string()), "{:?}", missing.problems);
     }
 
     #[test]

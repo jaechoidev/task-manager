@@ -367,6 +367,8 @@ One module may reach the web: research, which sets `web: true`. On Claude that a
 
 Claude has no OS sandbox, so two settings do the work: `permissions.blockWritesOutsideWorkingDirectories` and `permissions.blockReadsOutsideWorkingDirectories`. Allowing the `Write` tool without them lets it write anywhere. A resumed Codex call names its sandbox again, because `codex exec resume` has no `--sandbox` flag.
 
+A Claude call whose role loads plugins is confined the same way. See [Plugins for Claude roles](#plugins-for-claude-roles).
+
 A developer's call by Claude or Codex also gets one MCP tool, `self_check`. It changes nothing in the table above. The agent's program starts the tool's server outside the confinement it puts the agent in, and the engine, not the agent, runs what the tool asks for.
 
 ### The developer's self-check
@@ -589,7 +591,7 @@ The build number is the upload time in UTC, as in `202612151430`. It only goes u
 | `GET /v1/usage/hours` | The same calls by the UTC hour they ended in, such as `2026-11-30T14`, per project and vendor: `hour`, `repo`, `vendor`, calls, tokens, `cost_usd` and `unpriced_calls`. Takes the same `?repo=` |
 | `POST /v1/quota/refresh` | Starts `factory providers refresh`, which reads every provider's plan again |
 | `GET /v1/providers` | What `factory providers` shows, as data: every provider and tier with what its check found, each job's list, the jobs a list can be given for, and the tiers being checked right now |
-| `POST /v1/providers` | Changes `providers.yaml`: `{"tiers": [{"provider", "tier", "model"}], "roles": {"<job>": [{"use", "tier"}]}, "check": true}`. Refused with every reason when the result would not be consistent. With `check`, each tier whose model changed is checked at once |
+| `POST /v1/providers` | Changes `providers.yaml`: `{"tiers": [{"provider", "tier", "model"}], "roles": {"<job>": [{"use", "tier", "plugins"}]}, "check": true}`. `plugins` is optional: left out, an entry keeps the plugins it had. Refused with every reason when the result would not be consistent. With `check`, each tier whose model changed is checked at once |
 | `POST /v1/providers/check` | Starts `factory providers check` for `{"provider", "tier"}` |
 | `GET /v1/schedule` | What runs where: each running scheduler's places with what holds them, what waits and what for, what is parked until when, who holds each slot of each pool, who is out of quota, the lent Macs, and `here_paused`, whether this Mac's own simulators are paused for full runs. Each issue has `outside`, true for a running issue the scheduler did not start, such as `factory run` or `factory retry` typed by a person or a retry from this API |
 | `GET /v1/capacity` | What `factory capacity` reports, as data |
@@ -846,6 +848,32 @@ When nobody passes, the issue stops and says why for each one. A list like `revi
 
 What was found when the four subscriptions on the build machine were checked is in [docs/findings/2026-11-24-providers.md](docs/findings/2026-11-24-providers.md). In short: Claude, GLM and ChatGPT pass. Antigravity fails, because its sandbox let it write into the home directory.
 
+### Plugins for Claude roles
+
+An engine call by Claude loads no plugin and no skill of the machine's user: it runs with `--setting-sources project,local --disable-slash-commands`. A role's entry can give its calls Claude Code plugins all the same, such as [superpowers](https://github.com/obra/superpowers). Name each plugin's folder once, under `plugins:`, and list the plugins on the entries that should load them:
+
+```yaml
+plugins:
+  superpowers: ~/.factory/plugins/superpowers   # a folder with .claude-plugin/plugin.json
+
+roles:
+  develop:
+    - { use: claude, tier: highest, plugins: [superpowers] }
+    - { use: chatgpt, tier: astra }
+    - { use: claude, tier: high }
+```
+
+Here a develop call on `claude highest` loads superpowers. The same tier in another job, or the `claude high` entry, loads nothing. `plugins` is optional everywhere, and a file without it reads as before.
+
+- **What the call gets.** One `--plugin-dir <folder>` per plugin, in the listed order, and skills turned on: no `--disable-slash-commands`, because that flag turns the plugins' skills off too. The plugin's hooks run as well. Superpowers' start hook puts its `using-superpowers` text into the session.
+- **People's skills stay out of reach.** With skills on, the skills and slash commands people keep in the worktree would be usable too, the project's `.claude/skills/factory-*` among them. So each one found there is turned off by name in the call's settings (`"skillOverrides": {"<name>": "off"}`, which also leaves it out of the list the model is told about) and denied by name (`"permissions": {"deny": ["Skill(<name>)"]}`). That covers every folder in `.claude/skills/`, every `.claude/commands/**/*.md` (a subfolder's as `folder:name`), and those of a folder's own `.claude/` up to four levels down, which Claude Code can find once the agent works there. A project's own `.claude/settings.json` can't undo either. Claude Code's bundled skills are turned off too (`"disableBundledSkills": true`), so the plugins' skills are all that is added. The user's own skills and commands are never loaded, as `--setting-sources` leaves out user settings. A few skills that Claude Code's own built-in plugins bring stay listed (with 2.1.346: `design`, `doctor` and `plugin-authoring`).
+- **The confinement is the same.** The two settings that keep its reads and writes inside the worktree stay, and so do its tools. A skill's own text is loaded by the Skill tool. A file next to it, such as superpowers' `systematic-debugging/root-cause-tracing.md`, is outside the worktree, so the agent can't read it. A plugin's hooks are commands Claude Code runs itself, outside that confinement, as it does a project's own hooks. So only list a folder whose code you trust.
+- **A session keeps its plugins.** A fix round or a conflict round that continues the developer's session loads the plugins that session started with, even when the file has changed since. They are saved with the run, so a run picked up after an interruption keeps them too.
+- **What it costs.** Measured with Claude Code 2.1.346 on haiku, a call that only replies took 26,918 input tokens with superpowers and 23,958 without, so about 3,000 more (12%) before any skill is used. Each skill the agent uses adds its text. The user's whole setup once roughly doubled a call's cost ([docs/findings/2026-11-24-one-issue.md](docs/findings/2026-11-24-one-issue.md)), which is why calls are lean by default.
+- **Codex takes its plugins from its account.** `codex exec` loads what its own login has. An entry run by `codex` (or `agy`) that names plugins is a problem in the file.
+- **Mistakes stop the run.** A name that is not under `plugins:`, a folder that does not exist or has no `.claude-plugin/plugin.json`, a plugin named twice on one entry, or plugins on an entry not run by `claude`. `factory providers` lists them, and a run refuses to start, as for any problem in the file.
+- **Where it shows.** `factory providers` lists the plugins and their folders, and adds `with plugins superpowers` to each role's entry that loads them. The run's log says `develop: claude highest (fable, anthropic) call, with plugins superpowers, attempt 1`. Each step in `requests.jsonl` that loaded plugins has `"plugins": ["superpowers"]`, `factory status` shows `develop [claude, with plugins superpowers]`, and `GET /v1/providers` (roles and `plugins`) and the steps of `GET /v1/issues/...` carry them in their JSON.
+
 ### Usage limits
 
 A call that fails with signs of a usage or rate limit is not a failed attempt. The provider and model are set aside, in `~/.factory/availability.json`, which every run on the machine reads. So the next issue does not try them either.
@@ -883,6 +911,7 @@ The app's Providers screen changes which model a tier names, adds a tier, and re
 - **A change is refused whole** when it would leave a job naming a tier that does not exist, a model name with spaces in it, or anything else `factory providers` would report.
 - **A changed model is not usable until it passes its check.** The check that was on record was for the old model. Saving from the app starts the check at once (three short calls), and until it passes the engine skips that tier wherever it is listed.
 - **What is not a setting stays out.** The reviewer and the acceptance writer never come from the developer's family, whatever the lists say.
+- **Plugins stay with their entry.** An entry the app sends without `plugins` keeps the plugins the same provider and tier had in that job's list. Sending `plugins` sets them, an empty list included.
 
 `factory providers refresh` reads every plan now, or one provider's when it is named. Z.ai is asked directly, which costs nothing. Claude and Codex only say it in a reply, so each gets one small call on its cheapest checked tier, in an empty folder. A provider set aside for no credit gets that call too, even when Z.ai is read. The call counts as any run's would: a good reply brings that provider and model back, and a limit or a refusal sets them aside again. The output starts with what came back, such as `chatgpt: back, hold lifted for gpt-6.3-astra`. The refresh button beside Quota on the app's Usage screen does the same.
 
@@ -1182,7 +1211,7 @@ A project run by factory carries skills for the Claude Code sessions people work
 
 Their text is in [skills/](skills/) and is built into the program, so a project's copy matches the engine that runs it. `repo init` writes them, `factory skills update <owner>/<name>` refreshes them after an engine update, and the preflight warns when they differ. Only `factory-*` folders are factory's: a project's other skills are left alone.
 
-- **The engine's own agents never see them.** Every agent call runs with skills turned off (`--disable-slash-commands`), and so does the GitHub review in the template's `review.yml`.
+- **The engine's own agents never see them.** Every agent call runs with skills turned off (`--disable-slash-commands`), and so does the GitHub review in the template's `review.yml`. A Claude call whose role loads plugins has skills on, and then each of these is turned off and denied by name. See [Plugins for Claude roles](#plugins-for-claude-roles).
 - **No issue can change them.** The validator refuses a scope under `.claude/`, and under `.github/`.
 
 Four more live in this repository's [.claude/skills/](.claude/skills/), for sessions started in it: `factory-new-project` makes a repository and its app skeleton, `factory-register-project` registers it on the machine that runs the engine, and `factory-update-engine` updates that machine and every project's skills. `factory-update-project` brings one project or all of them up to date on the owner's machine: settings and labels through `repo init`, and the template's later changes to their files in a pull request, merged in three ways so each project's own edits stay. When `repo init` opens the `chore/codeowners` pull request, the person merges it, and the skill runs again to switch `main`'s review rule.

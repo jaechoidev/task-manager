@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS steps (
     tokens_in    INTEGER,
     tokens_cached INTEGER,
     tokens_out   INTEGER,
+    plugins      TEXT,
     round        INTEGER NOT NULL DEFAULT 0,
     attempt      INTEGER NOT NULL,
     sha          TEXT,
@@ -94,6 +95,10 @@ pub struct StepRecord {
     pub tokens_in: Option<u64>,
     pub tokens_cached: Option<u64>,
     pub tokens_out: Option<u64>,
+    /// The plugins an agent call loaded, by name. Left out of the log when
+    /// it loaded none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +147,9 @@ pub struct Ran {
     pub tokens: Option<(u64, u64, u64)>,
     /// When it ended, as `2026-11-24T09:15:02Z`.
     pub finished_at: String,
+    /// The plugins the call loaded, by name. Empty for a call that loaded
+    /// none, and for any step from before plugins were kept.
+    pub plugins: Vec<String>,
 }
 
 /// One agent call of any run, as usage counts it.
@@ -167,6 +175,16 @@ fn tokens_of(input: Option<u64>, cached: Option<u64>, output: Option<u64>) -> Op
         (Some(input), cached, Some(output)) => Some((input, cached.unwrap_or(0), output)),
         _ => None,
     }
+}
+
+/// How the `plugins` column keeps a call's plugins: a JSON list of names,
+/// or nothing when it loaded none.
+fn plugins_column(plugins: &[String]) -> Option<String> {
+    (!plugins.is_empty()).then(|| serde_json::to_string(plugins).unwrap_or_default())
+}
+
+fn plugins_of(column: Option<String>) -> Vec<String> {
+    column.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 /// What each agent call in the database printed, read from its own output
@@ -205,9 +223,14 @@ fn backfill_answered_model(db: &Connection) -> Result<()> {
 
 /// Adds a column to `issues` when the database is from before it.
 fn add_issue_column(db: &Connection, column: &str, kind: &str) -> Result<()> {
-    let has = db.prepare("SELECT 1 FROM pragma_table_info('issues') WHERE name = ?1")?.exists([column])?;
+    add_column(db, "issues", column, kind)
+}
+
+/// Adds a column to `table` when the database is from before it.
+fn add_column(db: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
+    let has = db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([column])?;
     if !has {
-        alter_issues(db, column, kind)?;
+        alter(db, table, column, kind)?;
     }
     Ok(())
 }
@@ -216,8 +239,8 @@ fn add_issue_column(db: &Connection, column: &str, kind: &str) -> Result<()> {
 /// `schedule` and `serve` agents after an upgrade, can both find a column
 /// missing. The second one's ALTER then finds it there, which is what both
 /// wanted.
-fn alter_issues(db: &Connection, column: &str, kind: &str) -> Result<()> {
-    match db.execute_batch(&format!("ALTER TABLE issues ADD COLUMN {column} {kind}")) {
+fn alter(db: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
+    match db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}")) {
         Err(e) if e.to_string().starts_with("duplicate column name") => Ok(()),
         other => Ok(other?),
     }
@@ -265,6 +288,9 @@ impl Store {
         // from before devices no `device` column.
         add_issue_column(&db, "wake_at", "INTEGER")?;
         add_issue_column(&db, "device", "TEXT")?;
+        // Databases from before plugins have no `plugins` column. Every call
+        // until then loaded none.
+        add_column(&db, "steps", "plugins", "TEXT")?;
         Ok(Store { db, log: home.join("requests.jsonl") })
     }
 
@@ -339,8 +365,8 @@ impl Store {
         self.db.execute(
             "INSERT INTO steps (repo, number, run_id, step, kind, module, vendor, attempt, sha, exit_code, timed_out,
                                 verdict, duration_ms, input_path, output_path, session_id, finished_at, round, model,
-                                tokens_in, tokens_cached, tokens_out, answered_model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                                tokens_in, tokens_cached, tokens_out, answered_model, plugins)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 step.repo,
                 step.issue,
@@ -364,7 +390,8 @@ impl Store {
                 step.tokens_in,
                 step.tokens_cached,
                 step.tokens_out,
-                step.answered_model
+                step.answered_model,
+                plugins_column(&step.plugins)
             ],
         )?;
         let mut file = OpenOptions::new().create(true).append(true).open(&self.log)?;
@@ -406,7 +433,7 @@ impl Store {
     /// Steps of one run, oldest first.
     pub fn steps(&self, repo: &str, number: u64, run_id: &str) -> Result<Vec<Ran>> {
         let mut statement = self.db.prepare(
-            "SELECT step, vendor, model, attempt, verdict, exit_code, duration_ms, round, tokens_in, tokens_cached, tokens_out, answered_model, finished_at FROM steps
+            "SELECT step, vendor, model, attempt, verdict, exit_code, duration_ms, round, tokens_in, tokens_cached, tokens_out, answered_model, finished_at, plugins FROM steps
              WHERE repo = ?1 AND number = ?2 AND run_id = ?3 ORDER BY id",
         )?;
         let rows = statement.query_map(params![repo, number, run_id], |row| {
@@ -422,6 +449,7 @@ impl Store {
                 tokens: tokens_of(row.get(8)?, row.get(9)?, row.get(10)?),
                 answered_model: row.get(11)?,
                 finished_at: row.get(12)?,
+                plugins: plugins_of(row.get(13)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -490,11 +518,15 @@ mod tests {
                 tokens_in: None,
                 tokens_cached: None,
                 tokens_out: None,
+                plugins: Vec::new(),
             };
             store.record(&check).unwrap();
             // An agent call started with a tier alias, which another model answered.
-            let review = StepRecord { step: "review".into(), kind: "agent".into(), vendor: Some("glm".into()), model: Some("haiku".into()), answered_model: Some("glm-5.3-flash".into()), ..check };
+            let review = StepRecord { step: "review".into(), kind: "agent".into(), vendor: Some("glm".into()), model: Some("haiku".into()), answered_model: Some("glm-5.3-flash".into()), ..check.clone() };
             store.record(&review).unwrap();
+            // A call that loaded plugins says which.
+            let develop = StepRecord { step: "develop".into(), kind: "agent".into(), vendor: Some("claude".into()), plugins: vec!["superpowers".into(), "other".into()], ..check };
+            store.record(&develop).unwrap();
         }
         let store = Store::open(&home).unwrap();
         let issues = store.issues().unwrap();
@@ -505,8 +537,12 @@ mod tests {
         let steps = store.steps("o/r", 4, "run1").unwrap();
         assert_eq!((steps[0].verdict.as_str(), steps[0].round, steps[0].model.as_deref(), steps[0].answered_model.as_deref()), ("fail", 2, None, None));
         assert_eq!((steps[1].model.as_deref(), steps[1].answered_model.as_deref()), (Some("haiku"), Some("glm-5.3-flash")));
+        assert_eq!((steps[1].plugins.as_slice(), steps[2].plugins.as_slice()), ([].as_slice(), ["superpowers".to_string(), "other".to_string()].as_slice()));
         let log = std::fs::read_to_string(home.join("requests.jsonl")).unwrap();
         assert!(log.contains("\"module\":\"check/verify\"") && log.contains("\"answered_model\":\"glm-5.3-flash\""));
+        // The log names them only for a call that loaded some.
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(!lines[1].contains("plugins") && lines[2].contains("\"plugins\":[\"superpowers\",\"other\"]"), "{log}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -518,10 +554,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let store = Store::open(&home).unwrap();
         for (column, kind) in [("device", "TEXT"), ("wake_at", "INTEGER")] {
-            alter_issues(&store.db, column, kind).unwrap();
+            alter(&store.db, "issues", column, kind).unwrap();
         }
         // Any other failure still counts.
-        let error = alter_issues(&store.db, "extra", "TEXT CHECK (").unwrap_err().to_string();
+        let error = alter(&store.db, "issues", "extra", "TEXT CHECK (").unwrap_err().to_string();
         assert!(error.contains("incomplete input"), "{error}");
         drop(store);
         Store::open(&home).unwrap();
@@ -597,6 +633,32 @@ mod tests {
         let answered: Vec<(&str, Option<&str>, Option<&str>)> = steps.iter().map(|ran| (ran.step.as_str(), ran.model.as_deref(), ran.answered_model.as_deref())).collect();
         assert_eq!(answered, [("review", Some("haiku"), Some("glm-5.3-flash")), ("develop", Some("haiku"), None), ("plan", Some("haiku"), None)]);
         // Opening again must not try to add the column twice.
+        drop(store);
+        Store::open(&home).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_older_database_gains_the_plugins_column_and_its_calls_loaded_none() {
+        let home = std::env::temp_dir().join(format!("factory-state-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        {
+            let db = Connection::open(home.join("state.db")).unwrap();
+            let older = SCHEMA.replace("    plugins      TEXT,\n", "");
+            assert!(!older.contains("plugins"));
+            db.execute_batch(&older).unwrap();
+            db.execute(
+                "INSERT INTO steps (repo, number, run_id, step, kind, module, vendor, attempt, timed_out, verdict, duration_ms, finished_at)
+                 VALUES ('o/r', 4, 'run0', 'develop', 'agent', 'agent/dev', 'claude', 1, 0, 'replied', 5, 't')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&home).unwrap();
+        assert!(store.steps("o/r", 4, "run0").unwrap()[0].plugins.is_empty());
+        // Another process that found it missing too adds nothing, and fails nothing.
+        alter(&store.db, "steps", "plugins", "TEXT").unwrap();
         drop(store);
         Store::open(&home).unwrap();
         let _ = std::fs::remove_dir_all(&home);
