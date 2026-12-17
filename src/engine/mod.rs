@@ -799,7 +799,12 @@ pub(crate) fn repo_name(repo_dir: &Path) -> Result<String> {
 
 /// The name of the lock a process holds while it works on an issue.
 pub fn issue_lock(repo: &str, number: u64) -> String {
-    format!("issue-{}-{number}", util::repo_dir_name(repo))
+    format!("{}{number}", issue_lock_prefix(repo))
+}
+
+/// What the names of a repository's issue locks start with.
+pub fn issue_lock_prefix(repo: &str) -> String {
+    format!("issue-{}-", util::repo_dir_name(repo))
 }
 
 /// Labels mirror the state for people. A failure here never fails the run.

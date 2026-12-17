@@ -1213,6 +1213,21 @@ impl Trial {
         panic!("no {file} after a minute. The run said:\n{}", self.stub("run.log"));
     }
 
+    /// Holds an issue's lock from this test's process, as a run a person
+    /// started holds it, with the note a run leaves naming its process.
+    fn hold_issue(&self, number: u64) -> HeldByHand {
+        let locks = self.dir.join("home/locks");
+        fs::create_dir_all(&locks).unwrap();
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(locks.join(format!("issue-o__r-{number}.lock"))).unwrap();
+        file.lock().unwrap();
+        let pid = std::process::id();
+        let started = Command::new("/bin/ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().unwrap();
+        let started = String::from_utf8_lossy(&started.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+        let note = locks.join(format!("issue-o__r-{number}.pid"));
+        fs::write(&note, format!("{pid} {started}")).unwrap();
+        HeldByHand { note, _file: file }
+    }
+
     /// Whether the lock a run holds on issue 7 is free.
     fn issue_lock_is_free(&self) -> bool {
         let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("home/locks/issue-o__r-7.lock")).unwrap();
@@ -1262,6 +1277,19 @@ impl Drop for Trial {
         if !std::thread::panicking() {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+}
+
+/// An issue's lock as `Trial::hold_issue` holds it. Dropped, its note goes
+/// first and then the lock, as when a run ends.
+struct HeldByHand {
+    note: PathBuf,
+    _file: fs::File,
+}
+
+impl Drop for HeldByHand {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.note);
     }
 }
 
@@ -4263,21 +4291,229 @@ fn a_watching_scheduler_takes_in_a_project_registered_while_it_runs() {
 }
 
 #[test]
-fn an_issue_another_process_is_running_is_left_alone_not_counted_as_blocked() {
-    let trial = Trial::build("q-held", &github_workflow(2), ISSUE_BODY)
-        .with_issues(&[(7, "a", "Sources/I7/", &["today"], &[]), (8, "b", "Sources/I8/", &["today"], &[])]);
-    // Somebody is running issue 7 by hand: they hold its lock.
+fn a_run_started_by_hand_holds_a_place_and_its_files_and_the_queue_never_starts_it() {
+    // A person runs #7, which changes the folder #8 changes. #9 and #10 are elsewhere.
+    let trial = Trial::build("q-held", &github_workflow(2), ISSUE_BODY).with_issues(&[
+        (7, "a", "Sources/I8/", &["today"], &[]),
+        (8, "b", "Sources/I8/", &["today"], &[]),
+        (9, "c", "Sources/I9/", &["today"], &[]),
+        (10, "d", "Sources/I10/", &["today"], &[]),
+    ]);
+    let held = trial.hold_issue(7);
+    // Their run ends once #10 has merged.
+    let merged = trial.dir.join("stub/closed-10");
+    let ends = std::thread::spawn(move || {
+        for _ in 0..1200 {
+            if merged.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        drop(held);
+    });
+    let (output, text) = trial.queue_with(&["--parallel", "2"], &[("FACTORY_QUEUE_LOOK_SECONDS", "1")]);
+    ends.join().unwrap();
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("#7 a running (started outside the scheduler, process {})", std::process::id())), "{text}");
+    // The queue never started it, nor tried to.
+    assert!(!text.contains("#7 a started") && !text.contains("left alone"), "{text}");
+    let logs: Vec<String> = fs::read_dir(trial.dir.join("home/queue/o__r")).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect();
+    assert!(!logs.iter().any(|name| name.starts_with("issue-7-")), "{logs:?}");
+    // It held one of the two places: #10 started only once #9 had ended.
+    assert!(text.find("#9 c ended").expect(&text) < text.find("#10 d started").expect(&text), "{text}");
+    // And its files: #8 started only once it had ended. It never ran here,
+    // so the database has no row for it, and nothing is made of it.
+    let ended = text.find("#7 a ended outside the scheduler: it has no row in the database").expect(&text);
+    assert!(ended < text.find("#8 b started").expect(&text), "{text}");
+    assert!(text.contains("queue done. Merged: #9, #10, #8. Pull request open: none. Blocked: none"), "{text}");
+    // While #9 was verified, the board said all of that.
+    let first = &trial.boards()[0];
+    let project = &first["projects"][0];
+    let running: Vec<(u64, bool)> = project["running"].as_array().unwrap().iter().map(|entry| (entry["number"].as_u64().unwrap(), entry["outside"].as_bool().unwrap())).collect();
+    assert_eq!(running, [(9, false), (7, true)], "{first}");
+    let waiting: Vec<(u64, &str)> = project["waiting"].as_array().unwrap().iter().map(|entry| (entry["number"].as_u64().unwrap(), entry["waits_on"].as_str().unwrap())).collect();
+    assert_eq!(waiting, [(8, "#7, which changes the same files"), (10, "a free place")], "{first}");
+    let (_, blocked) = trial.cli(&["blocked"], &[]);
+    assert!(blocked.contains("no issue is waiting for a person"), "{blocked}");
+}
+
+#[test]
+fn a_run_by_hand_of_an_unlabelled_issue_holds_the_files_its_issue_names() {
+    // #9 has no label, so the queue would never run it, and it changes #7's folder.
+    let trial = Trial::build("q-held-unlabelled", &github_workflow(2), ISSUE_BODY)
+        .with_issues(&[(7, "a", "Sources/I7/", &["today"], &[]), (9, "c", "Sources/I7/Deep/", &[], &[])]);
+    let held = trial.hold_issue(9);
+    // Their run ends a moment after the queue's board shows it.
+    let boards = trial.dir.join("home/schedulers");
+    let ends = std::thread::spawn(move || {
+        for _ in 0..600 {
+            let shown = fs::read_dir(&boards).into_iter().flatten().flatten().any(|entry| fs::read_to_string(entry.path()).unwrap_or_default().contains("\"outside\": true"));
+            if shown {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        drop(held);
+    });
+    let (output, text) = trial.queue_with(&["--parallel", "2"], &[("FACTORY_QUEUE_LOOK_SECONDS", "1")]);
+    ends.join().unwrap();
+    assert!(output.status.success(), "{text}");
+    // Its key and scope came from the issue on GitHub.
+    assert!(text.contains(&format!("#9 c running (started outside the scheduler, process {})", std::process::id())), "{text}");
+    assert!(trial.stub("gh.calls").lines().any(|line| line == "GET repos/o/r/issues/9"), "{}", trial.stub("gh.calls"));
+    let ended = text.find("#9 c ended outside the scheduler: it has no row in the database").expect(&text);
+    assert!(ended < text.find("#7 a started").expect(&text), "{text}");
+    assert!(text.contains("queue done. Merged: #7. Pull request open: none. Blocked: none"), "{text}");
+}
+
+#[test]
+fn a_lock_left_by_a_run_that_was_killed_does_not_hold_its_issue() {
+    let trial = Trial::build("q-stale", &github_workflow(2), ISSUE_BODY).with_issues(&[(7, "a", "Sources/I7/", &["today"], &[])]);
+    // A run of 7 was killed: its lock file and its note are left, and the
+    // note names a process that has ended.
+    let locks = trial.dir.join("home/locks");
+    fs::create_dir_all(&locks).unwrap();
+    fs::write(locks.join("issue-o__r-7.lock"), "").unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    fs::write(locks.join("issue-o__r-7.pid"), format!("{pid} Mon Jan  1 00:00:00 2001")).unwrap();
+    let (output, text) = trial.queue(&[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("#7 a started") && !text.contains("outside the scheduler"), "{text}");
+    assert!(text.contains("queue done. Merged: #7. Pull request open: none. Blocked: none"), "{text}");
+}
+
+#[test]
+fn a_lock_held_without_a_note_keeps_its_issue_waiting_and_is_no_run() {
+    // A process holds #7 without saying who it is, as `factory drop` does,
+    // or `factory stop` while it marks an issue stopped. #7's scope holds #8's.
+    let trial = Trial::build("q-held-no-note", &github_workflow(2), ISSUE_BODY)
+        .with_issues(&[(7, "a", "Sources/", &["today"], &[]), (8, "b", "Sources/I8/", &["today"], &[])]);
     let locks = trial.dir.join("home/locks");
     fs::create_dir_all(&locks).unwrap();
     let held = fs::OpenOptions::new().create(true).truncate(false).write(true).open(locks.join("issue-o__r-7.lock")).unwrap();
     held.lock().unwrap();
-    let (output, text) = trial.queue(&["--parallel", "2"]);
-    drop(held);
+    // It lets go once #8 has merged.
+    let merged = trial.dir.join("stub/closed-8");
+    let lets_go = std::thread::spawn(move || {
+        for _ in 0..1200 {
+            if merged.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        drop(held);
+    });
+    let (output, text) = trial.queue_with(&["--parallel", "2"], &[("FACTORY_QUEUE_LOOK_SECONDS", "1")]);
+    lets_go.join().unwrap();
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("#7 a left alone: another process is running it"), "{text}");
+    // No run: it held no files, so #8 went first though it overlaps #7.
+    assert!(!text.contains("outside the scheduler"), "{text}");
+    // Nor was #7 started while it was held: no attempt that was refused.
+    assert!(!text.contains("left alone"), "{text}");
+    assert!(text.find("#8 b ended").expect(&text) < text.find("#7 a started").expect(&text), "{text}");
+    assert!(text.contains("queue done. Merged: #8, #7. Pull request open: none. Blocked: none"), "{text}");
+    // While #8 was verified, the board said what #7 waited on.
+    let first = &trial.boards()[0];
+    assert_eq!(first["projects"][0]["waiting"][0]["waits_on"], "the process that holds it to let go", "{first}");
+}
+
+#[test]
+fn a_watching_scheduler_leaves_an_issue_run_by_hand_to_that_run() {
+    let trial = Trial::build("s-held", &github_workflow(2), ISSUE_BODY).with_issues(&[(7, "a", "Sources/I7/", &["today"], &[])]);
+    fs::write(trial.dir.join("home/config.yaml"), format!("projects:\n  - dir: {}\n", trial.dir.join("repo").display())).unwrap();
+    let held = trial.hold_issue(7);
+    let log = trial.dir.join("schedule.log");
+    let out = fs::File::create(&log).unwrap();
+    let mut child = trial
+        .schedule_command(&["--watch"], &[("FACTORY_QUEUE_LOOK_SECONDS", "1")])
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+    let board = || {
+        let file = fs::read_dir(trial.dir.join("home/schedulers")).unwrap().map(|entry| entry.unwrap().path()).find(|path| path.extension().is_some_and(|e| e == "json")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(file).unwrap()).unwrap()
+    };
+    // Several looks while a person's run holds the issue.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let busy = board();
+    drop(held);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let idle = board();
+    let still_running = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(still_running, "{text}");
+    // Seen once, and never started: no run that another process refused.
+    assert_eq!(text.matches("r#7 a running (started outside the scheduler, process ").count(), 1, "{text}");
+    assert!(!text.contains("r#7 a started") && !text.contains("left alone"), "{text}");
+    assert!(!trial.dir.join("home/queue/o__r").read_dir().unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("issue-7-")), "{text}");
+    let running = &busy["projects"][0]["running"];
+    assert_eq!((running[0]["number"].as_u64(), running[0]["outside"].as_bool(), running.as_array().unwrap().len()), (Some(7), Some(true), 1), "{busy}");
+    // Once it has ended, it is the scheduler's no more than before.
+    assert!(text.contains("r#7 a ended outside the scheduler: it has no row in the database"), "{text}");
+    assert_eq!((idle["projects"][0]["running"].as_array().unwrap().len(), idle["projects"][0]["waiting"].as_array().unwrap().len()), (0, 0), "{idle}");
+}
+
+#[test]
+fn a_run_started_by_hand_and_then_stopped_is_said_stopped_and_lets_go_of_its_files() {
+    // #7 changes Sources/, which holds #8's folder.
+    let trial = Trial::build("q-hand-stop", &github_workflow(2), ISSUE_BODY)
+        .with_issues(&[(7, "a", "Sources/", &["today"], &[]), (8, "b", "Sources/I8/", &["today"], &[])]);
+    // A person runs #7, and its developer works until it is stopped.
+    let mut by_hand = trial.spawn_run(&[("STUB_DEV", "hang"), ("STUB_REVIEW", "approve")]);
+    trial.wait_for("hang.ready");
+    let mut queue = trial.spawn_queue(&[("STUB_DEV", "by-issue"), ("FACTORY_QUEUE_LOOK_SECONDS", "1")]);
+    let seen = (0..300).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        trial.stub("queue.log").contains("#7 a running (started outside the scheduler, process ")
+    });
+    assert!(seen, "{}", trial.stub("queue.log"));
+    let (output, text) = trial.cli(&["stop", "7"], &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(!ended(&mut by_hand).success());
+    assert!(ended(&mut queue).success(), "{}", trial.stub("queue.log"));
+    let log = trial.stub("queue.log");
+    // The queue waited for the stop to finish, so it says how it ended.
+    let stopped = log.find("#7 a ended outside the scheduler: it is already stopped at develop").expect(&log);
+    assert!(stopped < log.find("#8 b started").expect(&log), "{log}");
+    assert!(!log.contains("#7 a started") && !log.contains("cut off"), "{log}");
+    assert!(log.contains("queue done. Merged: #8. Pull request open: none. Blocked: none"), "{log}");
+}
+
+#[test]
+fn a_run_started_by_hand_that_fails_is_not_the_queues_to_count_or_start_again() {
+    // #7 changes Sources/, which holds #8's folder.
+    let trial = Trial::build("q-hand-fails", &github_workflow(2), ISSUE_BODY)
+        .with_issues(&[(7, "a", "Sources/", &["today"], &[]), (8, "b", "Sources/I8/", &["today"], &[])]);
+    // A person runs #7. Its developer never gets it right, so it ends blocked.
+    let mut by_hand = trial.spawn_run(&[("STUB_DEV", "never"), ("STUB_REVIEW", "approve")]);
+    let note = trial.dir.join("home/locks/issue-o__r-7.pid");
+    for _ in 0..300 {
+        if note.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(note.exists(), "the run never took its issue: {}", trial.stub("run.log"));
+    let (output, text) = trial.queue_with(&["--parallel", "2"], &[("FACTORY_QUEUE_LOOK_SECONDS", "1")]);
+    assert!(!ended(&mut by_hand).success(), "{}", trial.stub("run.log"));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("#7 a running (started outside the scheduler, process "), "{text}");
+    // #8 waited for its files, and went on once the queue saw the run end.
+    let ended_at = text.find("#7 a ended outside the scheduler: it is blocked at ").expect(&text);
+    assert!(ended_at < text.find("#8 b started").expect(&text), "{text}");
+    // GitHub's list still shows #7 without the `blocked` label. The queue
+    // neither takes it up again nor counts it as its own failure.
+    assert!(!text.contains("#7 a started"), "{text}");
     assert!(text.contains("queue done. Merged: #8. Pull request open: none. Blocked: none"), "{text}");
+    // It waits for a person, as its run left it.
     let (_, blocked) = trial.cli(&["blocked"], &[]);
-    assert!(blocked.contains("no issue is waiting for a person"), "{blocked}");
+    assert!(blocked.contains("o/r#7 a"), "{blocked}");
 }
 
 #[test]

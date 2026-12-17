@@ -1149,6 +1149,51 @@ mod tests {
     }
 
     #[test]
+    fn the_schedule_marks_a_run_the_scheduler_did_not_start() {
+        let home = home("schedule-outside");
+        let store = Store::open(&home).unwrap();
+        let context = Context_ { home: home.clone(), repos: BTreeMap::new(), program: PathBuf::from("factory") };
+        // A board an older scheduler wrote has no such mark: each running
+        // issue reads as its own, and every field it had is still there.
+        let me = std::process::id();
+        let old = format!(r#"{{"pid":{me},"started_at":900,"updated_at":1000,"places":2,"in_order":false,"watch":true,"held_back":null,"projects":[{{"repo":"o/r","label":"today","max_parallel":null,"running":[{{"number":7,"key":"a","title":"Issue 7","since":1000,"until":null,"waits_on":null}}],"waiting":[],"parked":[],"merged":[],"opened":[],"failed":[]}}]}}"#);
+        std::fs::create_dir_all(home.join("schedulers")).unwrap();
+        std::fs::write(home.join(format!("schedulers/{me}.json")), old).unwrap();
+        let (status, before) = get(&context, "/v1/schedule");
+        assert_eq!(status, 200, "{before}");
+        assert_eq!(before["schedulers"][0]["projects"][0]["running"][0]["outside"], json!(false), "{before}");
+        assert_eq!(before["schedulers"][0]["projects"][0]["running"][0]["since"], json!(1_000), "{before}");
+
+        // The scheduler runs 7. A person resumed 11 by hand, and 12 waits for its files.
+        store.start_issue("o/r", 11, "trial", "home", "Home screen", "run1", "b", "/w", "abc").unwrap();
+        store.set_stage("o/r", 11, "full", "running", None).unwrap();
+        let entry = |number: u64, key: &str| board::Entry { number, key: key.into(), title: format!("Issue {number}"), ..board::Entry::default() };
+        let project = board::ProjectBoard {
+            repo: "o/r".into(),
+            label: "today".into(),
+            max_parallel: None,
+            running: vec![board::Entry { since: Some(1_000), ..entry(7, "a") }, board::Entry { since: Some(950), outside: true, ..entry(11, "home") }],
+            waiting: vec![board::Entry { waits_on: Some("#11, which changes the same files".into()), ..entry(12, "jar") }],
+            parked: Vec::new(),
+            merged: Vec::new(),
+            opened: Vec::new(),
+            failed: Vec::new(),
+        };
+        let scheduler = board::Board { pid: me, started_at: 900, updated_at: 1_000, places: 2, in_order: false, watch: true, held_back: None, projects: vec![project] };
+        board::write(&home, &scheduler).unwrap();
+        let (_, now) = get(&context, "/v1/schedule");
+        let project = &now["schedulers"][0]["projects"][0];
+        let running: Vec<(u64, bool)> = project["running"].as_array().unwrap().iter().map(|entry| (entry["number"].as_u64().unwrap(), entry["outside"].as_bool().unwrap())).collect();
+        assert_eq!(running, [(7, false), (11, true)], "{now}");
+        // It is joined with what the database knows, as the scheduler's own are.
+        let theirs = &project["running"][1];
+        assert_eq!((theirs["since"].as_u64(), theirs["stage"].as_str(), theirs["key"].as_str()), (Some(950), Some("full"), Some("home")), "{now}");
+        assert_eq!(project["waiting"][0]["waits_on"], "#11, which changes the same files");
+        assert_eq!(project["waiting"][0]["outside"], json!(false));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn providers_are_read_and_changed_through_the_api() {
         let home = home("providers");
         std::fs::create_dir_all(&home).unwrap();
