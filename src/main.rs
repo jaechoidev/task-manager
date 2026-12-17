@@ -234,6 +234,18 @@ enum Top {
         #[command(subcommand)]
         command: VaultCommand,
     },
+    /// The MCP server through which a developer asks the engine for a
+    /// self-check. The agent's program starts it, as the engine tells it to,
+    /// and talks to it on stdin and stdout
+    #[command(hide = true)]
+    SelfCheckMcp {
+        /// The folder of the call that requests and answers go through
+        #[arg(long)]
+        dir: PathBuf,
+        /// How long to wait for the engine's answer to one request
+        #[arg(long)]
+        wait_seconds: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1079,6 +1091,10 @@ fn run() -> Result<bool> {
             Ok(repo::passed(&checks))
         }
 
+        Top::SelfCheckMcp { dir, wait_seconds } => {
+            engine::self_check::serve(&dir, std::time::Duration::from_secs(wait_seconds))?;
+            Ok(true)
+        }
         Top::Remote { command } => {
             let home = engine::util::home()?;
             match command {

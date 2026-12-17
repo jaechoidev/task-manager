@@ -153,6 +153,8 @@ The last two run only when `factory.yaml` has a `github` block. Without it, a ru
 
 The acceptance and red steps are skipped for an issue that adds no flow, and a repo without UI flows can leave them out of `factory.yaml`.
 
+During the develop step the developer can ask the engine to build and test its work, and gets the result in the same call: see [The developer's self-check](#the-developers-self-check).
+
 The template's workflow, with the module each step runs:
 
 ```yaml
@@ -302,6 +304,22 @@ One module may reach the web: research, which sets `web: true`. On Claude that a
 
 
 Claude has no OS sandbox, so two settings do the work: `permissions.blockWritesOutsideWorkingDirectories` and `permissions.blockReadsOutsideWorkingDirectories`. Allowing the `Write` tool without them lets it write anywhere. A resumed Codex call names its sandbox again, because `codex exec resume` has no `--sandbox` flag.
+
+A developer's call by Claude or Codex also gets one MCP tool, `self_check`. It changes nothing in the table above. The agent's program starts the tool's server outside the confinement it puts the agent in, and the engine, not the agent, runs what the tool asks for.
+
+### The developer's self-check
+
+The developer's sandbox blocks the build, the unit tests and the simulator. Even `xcrun` fails there, because it can't write its cache file in `/tmp`. So without help the developer hands over code nobody compiled, and each mistake a build or a test would have caught costs a whole verify and review round. The self-check lets it ask the engine to check its work during its call and read the result in the same call. Its sandbox stays as it is.
+
+- **How it asks.** The call gets one MCP tool, `self_check`, from a server named `factory`. Claude gets it through `--mcp-config` and `--allowedTools mcp__factory__self_check`. Codex gets it through `-c mcp_servers.factory.*`, with the tool's approval set to `approve`, because `codex exec` asks nobody and would refuse a tool that needs approval. Each program starts the server, `factory self-check-mcp`, as its own child. The server runs nothing. It writes the request into the folder `<call>.self-check/` in the run's folder and waits there for the answer. The engine watches that folder for as long as the call runs, runs the check, and writes the answer back. Both programs were tried for real: Claude Code 2.1.346 under its two settings in `acceptEdits` mode, and Codex 0.172.0 under `--sandbox workspace-write`, each in a new and in a resumed session, with an answer that took 150 seconds.
+- **What it runs.** The workflow's check of the issue's flows, as `check/verify-flows` defines it: `./verify.sh --only <flows>` on the worktree as it is, which builds the app, runs the unit tests, then runs the flows. With no `flows`, it runs the flows verify would run: the issue's own, and those a failed full run carried. The developer may name some of them, by path or file name, or an empty list to only build and run the unit tests. A name that is none of the issue's flows is refused, so nothing but the engine's own paths reaches the command. A check has the same timeout as that step.
+- **The simulator.** A check takes one slot of this Mac's `simulator` pool, the pool verify uses, and lets it go as soon as the check ends. When no slot is free within 2 minutes, the answer says so, to try again later or hand over, and the request does not count. A check never uses a lent Mac: it gets no flows runner.
+- **The cap.** At most 3 checks per call, `MAX_SELF_CHECKS_PER_CALL` in `src/engine/self_check.rs`. A fourth request is answered that the cap is reached. Each call of the step has its own three, a fix round's call too.
+- **Only a change the engine would accept.** A check runs only when git history is untouched, nothing in `.maestro/` changed and every changed file is inside the issue's scope. So it never runs a `verify.sh` the developer edited, unless the scope allows that edit, and then verify runs it too. The checks run code the developer wrote, such as its unit tests, outside the sandbox, as verify does after the call.
+- **What is kept.** One line per check in the run's log, such as `develop: self-check 1 of 3 failed in 101 s, exit code 1` or `develop: self-check 2 of 3 passed in 94 s`. Its output next to the call's own files, as `<call>.self-check-<n>.stdout.log` and `.stderr.log`. A row in the steps table named `self-check`, of kind `check`, with the check's module, the check's number as its attempt, and `pass`, `fail` or `stopped`. A check still running when the call ends is stopped.
+- **The prompt.** The `agent/dev` prompt and fix prompt have a section, "Checking your work", filled in from `{{self_check}}`: how to ask, what it runs, the cap, and to ask before handing over a change to code or tests. A repository with its own copy of `agent/dev` still gets the tool, with its description, but gets the section only once it adds `{{self_check}}`. A workflow without a check of the issue's flows offers no self-check, and the section says, as before, that the developer may try `./verify.sh` itself.
+
+Verify, review and the full run still run after the developer hands over, and they decide. Nothing outside develop gets a self-check.
 
 ### Accessibility IDs
 
@@ -592,7 +610,7 @@ pools:
 
 | Pool | Who takes a slot | With no entry |
 | --- | --- | --- |
-| A name a module lists in `locks`, such as `simulator` | A check step, for as long as its command runs | 1 slot |
+| A name a module lists in `locks`, such as `simulator` | A check step, or a developer's [self-check](#the-developers-self-check), for as long as its command runs | 1 slot |
 | A provider's name: `codex` or `claude`, or the names in `providers.yaml` when this machine has one | An agent call, for that call only | No cap |
 
 With no config file the engine behaves as before: one simulator step at a time and no cap on agent calls.
@@ -1078,6 +1096,7 @@ cargo install --path .
 | `src/engine/flows.rs` | What the engine checks in a flow file without running it |
 | `src/engine/workflow.rs` | `factory.yaml` and `module.yaml` loading and checks, and the device profiles |
 | `src/engine/agent.rs` | Headless calls to `codex exec` and `claude -p` |
+| `src/engine/self_check.rs` | The developer's self-check: its MCP server, the folder requests go through, and the checks the engine runs for it |
 | `src/engine/state.rs` | The SQLite state and the request log |
 | `src/engine/proc.rs` | Child processes with a time limit and group kill |
 | `src/engine/git.rs` | Worktrees, commits, diffs |

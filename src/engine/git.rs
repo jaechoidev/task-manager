@@ -49,6 +49,18 @@ pub fn changed_files(worktree: &Path, base: &str) -> Result<Vec<String>> {
     Ok(names.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
 }
 
+/// The files that differ from `base`, tracked or new, found without staging
+/// anything or taking the index's lock, so an agent still at work finds the
+/// index as it left it. A rename counts as both of its paths.
+pub fn changed_now(worktree: &Path, base: &str) -> Result<Vec<String>> {
+    let tracked = git(worktree, &["--no-optional-locks", "diff", "--name-only", "--no-renames", base])?;
+    let new = git(worktree, &["--no-optional-locks", "ls-files", "--others", "--exclude-standard"])?;
+    let mut names: Vec<String> = tracked.lines().chain(new.lines()).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 pub fn commit_all(worktree: &Path, subject: &str, body: &str) -> Result<String> {
     git(worktree, &["add", "-A"])?;
     git(worktree, &["commit", "-m", subject, "-m", body])?;
@@ -171,6 +183,31 @@ mod tests {
         let scope = vec!["./Sources/UI/Add/".to_string()];
         assert!(in_code(&dir, "\"todo.add.save\"", &scope).unwrap());
         assert!(!in_code(&dir, "\"todo.list\"", &scope).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_are_found_without_touching_the_index() {
+        let dir = std::env::temp_dir().join(format!("factory-git-now-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sources")).unwrap();
+        std::fs::write(dir.join("Sources/A.swift"), "let a = 1\n").unwrap();
+        std::fs::write(dir.join("verify.sh"), "exit 0\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        git(&dir, &["init", "--quiet"]).unwrap();
+        git(&dir, &["add", "-A"]).unwrap();
+        git(&dir, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "start"]).unwrap();
+        let base = head(&dir).unwrap();
+        assert!(changed_now(&dir, &base).unwrap().is_empty());
+        // A changed file, a new one, a renamed one, and output that is ignored.
+        std::fs::write(dir.join("Sources/A.swift"), "let a = 2\n").unwrap();
+        std::fs::write(dir.join("Sources/B.swift"), "let b = 1\n").unwrap();
+        git(&dir, &["mv", "verify.sh", "Sources/verify.sh"]).unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/log"), "x").unwrap();
+        assert_eq!(changed_now(&dir, &base).unwrap(), ["Sources/A.swift", "Sources/B.swift", "Sources/verify.sh", "verify.sh"]);
+        // Only the rename was staged, by the agent's own `git mv`. Nothing else was.
+        assert_eq!(git(&dir, &["diff", "--cached", "--name-only", "--no-renames"]).unwrap(), "Sources/verify.sh\nverify.sh");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

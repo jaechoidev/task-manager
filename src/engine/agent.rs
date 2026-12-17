@@ -17,10 +17,16 @@
 //!   it wrote into an ordinary folder of the home directory when tried. The
 //!   engine only uses a provider that passed `factory providers check`, and
 //!   Antigravity does not. Its flags are here for that check.
+//!
+//! A developer's call by Claude or Codex may also get one MCP tool, the
+//! self-check, that asks the engine to build and test its work. The tool
+//! changes nothing of the confinement above: the engine runs the check, not
+//! the agent. See `self_check`.
 
 use super::ledger;
 use super::proc::{self, Outcome};
 use super::providers::Cli;
+use super::self_check;
 use super::util;
 use super::workflow::{Access, Vendor};
 use anyhow::{bail, Context, Result};
@@ -70,6 +76,8 @@ pub struct Call<'a> {
     /// Whether the agent may search and read the web. Only Claude gets web
     /// tools this way. Codex runs without network either way.
     pub web: bool,
+    /// The self-check server the agent may ask, for a developer's call.
+    pub self_check: Option<&'a self_check::Server>,
 }
 
 /// Settings every Claude call runs with, whatever its tools.
@@ -343,6 +351,10 @@ fn codex_args(call: &Call, schema: &Path, output: &Path) -> Vec<String> {
         // from a config override and the directory from the process.
         Some(session) => vec!["exec".into(), "resume".into(), session.into(), "-c".into(), format!("sandbox_mode=\"{sandbox}\"")],
     };
+    // The self-check server, as config, which `exec resume` takes too.
+    if let Some(server) = call.self_check {
+        args.extend(server.codex_overrides());
+    }
     args.extend(["--output-schema".into(), text(schema), "-o".into(), text(output), "--json".into()]);
     if let Some(model) = &call.runner.model {
         args.extend(["-m".into(), model.clone()]);
@@ -364,6 +376,9 @@ fn claude_args(call: &Call) -> Vec<String> {
     if call.web {
         tools.extend(["WebSearch", "WebFetch"]);
     }
+    if call.self_check.is_some() {
+        tools.push(self_check::CLAUDE_TOOL);
+    }
     // The stream, not the single result: it carries the same result as its
     // last line, and before it an event that says how much of the plan is
     // used. The stream needs --verbose in print mode.
@@ -375,7 +390,10 @@ fn claude_args(call: &Call) -> Vec<String> {
         args.extend(["--resume".into(), session.into()]);
     }
     // Skip the user's MCP servers, plugins and skills. They add cost and are
-    // not part of the task.
+    // not part of the task. The only server is the engine's own self-check.
+    if let Some(server) = call.self_check {
+        args.extend(["--mcp-config".into(), server.claude_config()]);
+    }
     args.extend(["--strict-mcp-config", "--setting-sources", "project,local", "--disable-slash-commands"].map(String::from));
     args.extend(["--permission-mode".into(), mode.into()]);
     if let Some(model) = &call.runner.model {
@@ -725,6 +743,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             resume: None,
             web: false,
+            self_check: None,
         };
         let codex = codex_args(&call, Path::new("schema.json"), Path::new("out.json")).join(" ");
         assert!(codex.contains("--sandbox workspace-write"), "{codex}");
@@ -760,7 +779,34 @@ mod tests {
     }
 
     fn call_by<'a>(runner: &'a Runner, dir: &'a Path) -> Call<'a> {
-        Call { runner, access: Access::WorkspaceWrite, cwd: dir, prompt: "do it", schema: "{}", dir, stem: "t", timeout: Duration::from_secs(300), resume: None, web: false }
+        Call { runner, access: Access::WorkspaceWrite, cwd: dir, prompt: "do it", schema: "{}", dir, stem: "t", timeout: Duration::from_secs(300), resume: None, web: false, self_check: None }
+    }
+
+    #[test]
+    fn a_developer_s_call_gets_the_self_check_and_keeps_its_confinement() {
+        let dir = PathBuf::from("/work");
+        let server = self_check::Server { program: "/bin/factory".into(), dir: "/runs/7/04-develop-1.self-check".into(), wait: Duration::from_secs(1800) };
+        let (codex, claude) = (Runner::of(Vendor::Codex, None), Runner::of(Vendor::Claude, None));
+        let line = |runner: &Runner, resume: Option<&str>, given: Option<&self_check::Server>| {
+            launch(&Call { resume, self_check: given, ..call_by(runner, &dir) }, Path::new("s.json"), Path::new("o.json")).unwrap().args.join(" ")
+        };
+        // Codex: the server as config, on a new session and on a resumed one,
+        // with the sandbox named as before.
+        for resume in [None, Some("t-1")] {
+            let with = line(&codex, resume, Some(&server));
+            assert!(with.contains("-c mcp_servers.factory.command=\"/bin/factory\"") && with.contains("mcp_servers.factory.default_tools_approval_mode=\"approve\""), "{with}");
+            assert!(with.contains("workspace-write") && !with.contains("danger") && with.ends_with("--json -"), "{with}");
+            assert!(!line(&codex, resume, None).contains("mcp_servers"));
+        }
+        // Claude: the server and its one tool, with both settings that keep
+        // its files inside, and no shell beyond the syntax check.
+        let with = line(&claude, None, Some(&server));
+        assert!(with.contains("--mcp-config {\"mcpServers\":{\"factory\"") && with.contains("--strict-mcp-config"), "{with}");
+        assert!(with.contains("blockWritesOutsideWorkingDirectories\":true") && with.contains("blockReadsOutsideWorkingDirectories\":true"), "{with}");
+        let tools: Vec<&str> = with.split(" --allowedTools ").nth(1).unwrap().split(' ').collect();
+        assert_eq!(tools, ["Read", "Glob", "Grep", "Edit", "Write", "Bash(maestro", "check-syntax:*)", self_check::CLAUDE_TOOL]);
+        let without = line(&claude, None, None);
+        assert!(!without.contains("--mcp-config") && !without.contains("mcp__"), "{without}");
     }
 
     #[test]

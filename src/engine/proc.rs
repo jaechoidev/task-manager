@@ -45,6 +45,12 @@ fn signal_group(pgid: u32, signal: &str) {
 }
 
 pub fn run(spec: &Spec) -> Result<Outcome> {
+    run_until(spec, &|| false)
+}
+
+/// As `run`, and the child is also ended, with all it started, once `stop`
+/// says so. Such a child ends without an exit code, and not timed out.
+pub fn run_until(spec: &Spec, stop: &dyn Fn() -> bool) -> Result<Outcome> {
     let stdout = File::create(spec.stdout).with_context(|| format!("creating {}", spec.stdout.display()))?;
     let stderr = File::create(spec.stderr).with_context(|| format!("creating {}", spec.stderr.display()))?;
 
@@ -81,8 +87,9 @@ pub fn run(spec: &Spec) -> Result<Outcome> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() >= spec.timeout {
-            timed_out = true;
+        let late = started.elapsed() >= spec.timeout;
+        if late || stop() {
+            timed_out = late;
             signal_group(pgid, "-TERM");
             let grace = Instant::now();
             while child.try_wait()?.is_none() && grace.elapsed() < Duration::from_secs(5) {
@@ -154,5 +161,24 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let alive = Command::new("/bin/kill").args(["-0", &grandchild]).stderr(Stdio::null()).status().unwrap();
         assert!(!alive.success(), "process {grandchild} outlived its group");
+    }
+
+    #[test]
+    fn a_child_is_ended_when_told_to_stop() {
+        let dir = std::env::temp_dir();
+        let out = dir.join(format!("factory-proc-{}-c.out", std::process::id()));
+        let err = dir.join(format!("factory-proc-{}-c.err", std::process::id()));
+        let started = std::time::Instant::now();
+        let stop = || started.elapsed() >= Duration::from_millis(500);
+        let result = run_until(&spec(&dir, &["-c", "sleep 60 & echo $!; wait"], None, &out, &err, 60), &stop).unwrap();
+        // Stopped, not timed out, and not an exit of its own.
+        assert!(!result.timed_out && result.exit_code.is_none(), "{result:?}");
+        assert!(result.duration < Duration::from_secs(10));
+        let grandchild = std::fs::read_to_string(&out).unwrap().trim().to_string();
+        std::thread::sleep(Duration::from_millis(300));
+        let alive = Command::new("/bin/kill").args(["-0", &grandchild]).stderr(Stdio::null()).status().unwrap();
+        assert!(!alive.success(), "process {grandchild} outlived its group");
+        // A child that is never told to stop runs to its end.
+        assert!(run_until(&spec(&dir, &["-c", "exit 0"], None, &out, &err, 5), &|| false).unwrap().ok());
     }
 }

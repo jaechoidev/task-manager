@@ -153,6 +153,7 @@ fn ask(ask: &Ask) -> Result<Answer> {
         timeout: TIMEOUT,
         resume: None,
         web: false,
+        self_check: None,
     })?;
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
     let stdout = read(&reply.stdout_path);
@@ -386,6 +387,7 @@ pub fn refresh(home: &Path, only: Option<&str>) -> Result<Vec<String>> {
             timeout: Duration::from_secs(180),
             resume: None,
             web: false,
+            self_check: None,
         })?;
         lines.push(match reply.quota {
             Some(reading) => {
