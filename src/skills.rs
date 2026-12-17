@@ -9,7 +9,8 @@
 //! update` refreshes them, and the preflight compares them. Only folders
 //! named `factory-*` belong to factory. Any other skill a project has is
 //! left alone. The engine's own agents never see them: they run with
-//! skills turned off.
+//! skills turned off, or, in a Claude call that loads plugins, with each
+//! skill of the worktree turned off and denied by name.
 
 use crate::gh;
 use anyhow::{anyhow, bail, Context, Result};

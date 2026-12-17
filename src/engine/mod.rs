@@ -506,6 +506,8 @@ struct Progress {
     #[serde(default)]
     dev_by: Option<String>,
     #[serde(default)]
+    dev_plugins: Vec<agent::Plugin>,
+    #[serde(default)]
     acceptance_family: Option<String>,
     dev_subject: Option<String>,
     first_subject: Option<String>,
@@ -653,6 +655,9 @@ struct Run<'a> {
     /// The provider and model the developer's session belongs to. Only the
     /// same one can continue it.
     dev_by: Option<String>,
+    /// The plugins the developer's session started with. Every call that
+    /// continues it loads the same ones.
+    dev_plugins: Vec<agent::Plugin>,
     /// Who made the acceptance writer's model. The developer must differ.
     acceptance_family: Option<String>,
     dev_subject: Option<String>,
@@ -943,6 +948,7 @@ impl Run<'_> {
             tokens_in: used.map(|tokens| tokens.input),
             tokens_cached: used.map(|tokens| tokens.cached),
             tokens_out: used.map(|tokens| tokens.output),
+            plugins: by.map(|c| c.runner.plugin_names()).unwrap_or_default(),
         })
     }
 
@@ -976,6 +982,7 @@ impl Run<'_> {
             tokens_in: None,
             tokens_cached: None,
             tokens_out: None,
+            plugins: Vec::new(),
         })?;
         Ok(match failure {
             Some(reason) => Outcome::Stop(format!("{name} gate: {reason}")),
@@ -1020,6 +1027,7 @@ impl Run<'_> {
             tokens_in: None,
             tokens_cached: None,
             tokens_out: None,
+            plugins: Vec::new(),
         })
     }
 
@@ -1071,6 +1079,7 @@ impl Run<'_> {
             dev_vendor: self.dev_vendor.clone(),
             dev_family: self.dev_family.clone(),
             dev_by: self.dev_by.clone(),
+            dev_plugins: self.dev_plugins.clone(),
             acceptance_family: self.acceptance_family.clone(),
             dev_subject: self.dev_subject.clone(),
             first_subject: self.first_subject.clone(),
@@ -1135,6 +1144,7 @@ impl Run<'_> {
         self.dev_vendor = progress.dev_vendor;
         self.dev_family = progress.dev_family;
         self.dev_by = progress.dev_by;
+        self.dev_plugins = progress.dev_plugins;
         self.acceptance_family = progress.acceptance_family;
         self.dev_subject = progress.dev_subject;
         self.first_subject = progress.first_subject;
@@ -1273,10 +1283,15 @@ impl Run<'_> {
             };
             attempt += 1;
             call_number += 1;
-            // Only who made a session can continue it.
+            // Only who made a session can continue it, and with the plugins
+            // it started with, whatever the role's entry names now.
             let continued = resume.filter(|_| self.dev_by.as_deref() == Some(by.limit_key().as_str()));
+            let by = match continued {
+                Some(_) => Candidate { runner: agent::Runner { plugins: self.dev_plugins.clone(), ..by.runner }, ..by },
+                None => by,
+            };
             let how = if continued.is_some() { ", continuing its session" } else { "" };
-            println!("  {name}: {} call, attempt {attempt}{how}", by.label());
+            println!("  {name}: {} call{}, attempt {attempt}{how}", by.label(), providers::with_plugins(&by.runner.plugin_names()));
             let stem = format!("{:02}-{name}{}-{call_number}", index + 1, self.round_tag());
             // A provider with a cap on this machine is a pool too. The slot is
             // held only for the call, so a wait on a usage limit frees it.
@@ -1879,6 +1894,7 @@ impl Run<'_> {
         if session.is_some() {
             self.dev_session = session;
             self.dev_by = Some(by.limit_key());
+            self.dev_plugins = by.runner.plugins.clone();
         }
         // Known from here on, whatever the gates below say: the reviewer
         // must be independent of whoever wrote this.
@@ -2800,6 +2816,7 @@ impl Run<'_> {
         if session.is_some() {
             self.dev_session = session;
             self.dev_by = Some(by.limit_key());
+            self.dev_plugins = by.runner.plugins.clone();
         }
         #[cfg(debug_assertions)]
         test_crash("conflict");
@@ -3558,6 +3575,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         dev_vendor: None,
         dev_family: None,
         dev_by: None,
+        dev_plugins: Vec::new(),
         acceptance_family: None,
         dev_subject: None,
         first_subject: None,
@@ -3976,12 +3994,12 @@ pub fn status() -> Result<()> {
             println!("  pull request {url}");
         }
         let mut shown_round = 0;
-        for state::Ran { step, vendor, attempt, verdict, exit_code, duration_ms, round, .. } in store.steps(&row.repo, row.number, &row.run_id)? {
+        for state::Ran { step, vendor, attempt, verdict, exit_code, duration_ms, round, plugins, .. } in store.steps(&row.repo, row.number, &row.run_id)? {
             if round != shown_round {
                 println!("    back for pass {}", round + 1);
                 shown_round = round;
             }
-            let who = vendor.map(|v| format!(" [{v}]")).unwrap_or_default();
+            let who = vendor.map(|v| format!(" [{v}{}]", providers::with_plugins(&plugins))).unwrap_or_default();
             let code = exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
             println!("    {step}{who} attempt {attempt}: {verdict}, exit {code}, {:.1} s", duration_ms as f64 / 1000.0);
         }

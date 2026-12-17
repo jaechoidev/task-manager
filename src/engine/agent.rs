@@ -22,6 +22,13 @@
 //! self-check, that asks the engine to build and test its work. The tool
 //! changes nothing of the confinement above: the engine runs the check, not
 //! the agent. See `self_check`.
+//!
+//! A Claude call runs with skills and slash commands turned off, unless its
+//! role's entry in the providers file names plugins. Such a call loads each
+//! plugin from its folder and has skills on. The skills and commands people
+//! keep in the worktree stay unusable: each is turned off and denied by
+//! name, and Claude Code's own bundled skills are turned off. The
+//! confinement above is the same either way.
 
 use super::ledger;
 use super::proc::{self, Outcome};
@@ -30,6 +37,7 @@ use super::self_check;
 use super::util;
 use super::workflow::{Access, Vendor};
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -44,6 +52,8 @@ pub struct Runner {
     pub env_file: Option<PathBuf>,
     /// A config folder that selects the login.
     pub config_dir: Option<PathBuf>,
+    /// Plugins the program loads for this call. Only Claude takes them.
+    pub plugins: Vec<Plugin>,
 }
 
 impl Runner {
@@ -53,8 +63,21 @@ impl Runner {
             Vendor::Codex => Cli::Codex,
             Vendor::Claude => Cli::Claude,
         };
-        Runner { cli, model: model.map(str::to_string), env_file: None, config_dir: None }
+        Runner { cli, model: model.map(str::to_string), env_file: None, config_dir: None, plugins: Vec::new() }
     }
+
+    /// The names of its plugins, in the order they load.
+    pub fn plugin_names(&self) -> Vec<String> {
+        self.plugins.iter().map(|plugin| plugin.name.clone()).collect()
+    }
+}
+
+/// A Claude Code plugin, loaded from a folder with `--plugin-dir`, by the
+/// name the providers file gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plugin {
+    pub name: String,
+    pub dir: PathBuf,
 }
 
 pub struct Call<'a> {
@@ -92,6 +115,88 @@ const CLAUDE_SETTINGS: &str = r#"{"permissions":{"blockWritesOutsideWorkingDirec
 /// The variable that switches Claude Code's auto memory off. Set for the
 /// process as well, in case a version stops reading it from `--settings`.
 const NO_AUTO_MEMORY: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+
+/// `CLAUDE_SETTINGS` for a call that loads plugins, and so runs with skills
+/// on. Each skill or command named in `people` is turned off and denied by
+/// name. Turned off, it is also left out of what the model is told. Claude
+/// Code's bundled skills are turned off too, so the plugins' skills are the
+/// only ones added to a lean call. Tried with Claude Code 2.1.346: a skill
+/// turned off is refused ("disabled for model invocation in skillOverrides
+/// settings"), a denied one is refused ("Skill execution blocked by
+/// permission rules"), and a project's `.claude/settings.json` that turns
+/// them back on changes nothing, as `--settings` outranks it.
+fn plugin_settings(people: &[String]) -> String {
+    let mut settings: Value = serde_json::from_str(CLAUDE_SETTINGS).unwrap_or_default();
+    settings["disableBundledSkills"] = Value::Bool(true);
+    if !people.is_empty() {
+        settings["permissions"]["deny"] = people.iter().map(|name| Value::from(format!("Skill({name})"))).collect();
+        settings["skillOverrides"] = people.iter().map(|name| (name.clone(), Value::from("off"))).collect::<serde_json::Map<String, Value>>().into();
+    }
+    settings.to_string()
+}
+
+/// How deep below the worktree a folder's own `.claude/` is looked for.
+const PEOPLE_SKILLS_DEPTH: usize = 4;
+
+/// The skills and slash commands people keep in a worktree, by the names
+/// Claude Code gives them: the folder of `.claude/skills/<name>/`, and
+/// `.claude/commands/<name>.md`, with a subfolder as `folder:name`. A skill
+/// whose `SKILL.md` names itself otherwise is listed by that name too.
+/// Claude Code also finds the `.claude/` of a folder deeper down once the
+/// agent works there, so those count as well. Hidden folders, `.git` and
+/// `node_modules` are not looked in, and links are not followed.
+pub fn people_skills(worktree: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut folders = vec![(worktree.to_path_buf(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        let own = folder.join(".claude");
+        for entry in std::fs::read_dir(own.join("skills")).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                names.push(entry.file_name().to_string_lossy().to_string());
+                if let Some(named) = std::fs::read_to_string(entry.path().join("SKILL.md")).ok().as_deref().and_then(skill_name) {
+                    names.push(named);
+                }
+            }
+        }
+        commands(&own.join("commands"), "", 0, &mut names);
+        if depth >= PEOPLE_SKILLS_DEPTH {
+            continue;
+        }
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let plain_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if plain_folder && !name.starts_with('.') && name != "node_modules" {
+                folders.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The commands in a `.claude/commands` folder: `name` for `name.md`, and
+/// `sub:name` for one in a subfolder.
+fn commands(dir: &Path, prefix: &str, depth: usize, names: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() && depth < PEOPLE_SKILLS_DEPTH {
+            commands(&path, &format!("{prefix}{name}:"), depth + 1, names);
+        } else if let Some(stem) = name.strip_suffix(".md") {
+            names.push(format!("{prefix}{stem}"));
+        }
+    }
+}
+
+/// The `name:` in a `SKILL.md`'s front matter, if it has one.
+fn skill_name(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    lines.take_while(|line| line.trim() != "---").find_map(|line| line.strip_prefix("name:")).map(|value| value.trim().trim_matches(['"', '\'']).to_string()).filter(|name| !name.is_empty())
+}
 
 pub struct Reply {
     pub outcome: Outcome,
@@ -396,10 +501,14 @@ fn claude_args(call: &Call) -> Vec<String> {
     if call.self_check.is_some() {
         tools.push(self_check::CLAUDE_TOOL);
     }
+    // A call with plugins has skills on, so the worktree's own are turned
+    // off by name. A call without keeps the settings it always had.
+    let plugins = &call.runner.plugins;
+    let settings = if plugins.is_empty() { CLAUDE_SETTINGS.to_string() } else { plugin_settings(&people_skills(call.cwd)) };
     // The stream, not the single result: it carries the same result as its
     // last line, and before it an event that says how much of the plan is
     // used. The stream needs --verbose in print mode.
-    let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose", "--json-schema", call.schema, "--settings", CLAUDE_SETTINGS]
+    let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose", "--json-schema", call.schema, "--settings", &settings]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -411,7 +520,15 @@ fn claude_args(call: &Call) -> Vec<String> {
     if let Some(server) = call.self_check {
         args.extend(["--mcp-config".into(), server.claude_config()]);
     }
-    args.extend(["--strict-mcp-config", "--setting-sources", "project,local", "--disable-slash-commands"].map(String::from));
+    args.extend(["--strict-mcp-config", "--setting-sources", "project,local"].map(String::from));
+    // Skills stay off unless the role names plugins. `--disable-slash-commands`
+    // would turn the plugins' skills off too.
+    if plugins.is_empty() {
+        args.push("--disable-slash-commands".into());
+    }
+    for plugin in plugins {
+        args.extend(["--plugin-dir".into(), text(&plugin.dir)]);
+    }
     args.extend(["--permission-mode".into(), mode.into()]);
     if let Some(model) = &call.runner.model {
         args.extend(["--model".into(), model.clone()]);
@@ -893,7 +1010,7 @@ mod tests {
     fn each_program_is_started_confined_with_its_model() {
         let dir = PathBuf::from("/work");
         let (schema, out) = (Path::new("s.json"), Path::new("o.json"));
-        let runner = |cli, model: &str| Runner { cli, model: Some(model.into()), env_file: None, config_dir: None };
+        let runner = |cli, model: &str| Runner { cli, model: Some(model.into()), env_file: None, config_dir: None, plugins: Vec::new() };
 
         let codex = launch(&call_by(&runner(Cli::Codex, "m-1"), &dir), schema, out).unwrap();
         assert_eq!((codex.program.as_str(), codex.stdin.as_deref()), ("codex", Some("do it")));
@@ -916,7 +1033,7 @@ mod tests {
     #[test]
     fn an_env_file_is_read_by_the_shell_not_the_engine() {
         let dir = PathBuf::from("/work");
-        let glm = Runner { cli: Cli::Claude, model: Some("opus".into()), env_file: Some("/keys/env.sh".into()), config_dir: None };
+        let glm = Runner { cli: Cli::Claude, model: Some("opus".into()), env_file: Some("/keys/env.sh".into()), config_dir: None, plugins: Vec::new() };
         let launched = launch(&call_by(&glm, &dir), Path::new("s.json"), Path::new("o.json")).unwrap();
         assert_eq!(launched.program, "sh");
         assert_eq!(&launched.args[..4], ["-c", WITH_ENV_FILE, "/keys/env.sh", "claude"]);
@@ -945,6 +1062,133 @@ mod tests {
         // The default login keeps the environment as it is.
         let dir = PathBuf::from("/work");
         assert!(launch(&call_by(&Runner::of(Vendor::Claude, None), &dir), Path::new("s"), Path::new("o")).unwrap().unset.is_empty());
+    }
+
+    /// A worktree with what people keep in `.claude/`, in a folder of its own.
+    fn worktree_with_people_skills(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("factory-people-skills-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        file(".claude/skills/factory-x/SKILL.md", "---\nname: factory-x\ndescription: d\n---\nbody\n");
+        file(".claude/skills/folder-name/SKILL.md", "---\nname: \"own-name\"\ndescription: d\n---\n");
+        file(".claude/commands/people-cmd.md", "say hi\n");
+        file(".claude/commands/sub/deep.md", "say hi\n");
+        file(".claude/commands/notes.txt", "not a command\n");
+        file("packages/web/.claude/skills/nested-z/SKILL.md", "---\nname: nested-z\n---\n");
+        // Not people's: a dependency's, and a hidden folder's.
+        file("node_modules/pkg/.claude/skills/from-a-package/SKILL.md", "x");
+        file(".build/checkouts/dep/.claude/skills/from-a-checkout/SKILL.md", "x");
+        dir
+    }
+
+    #[test]
+    fn people_s_skills_and_commands_are_found_by_the_names_claude_code_gives_them() {
+        let dir = worktree_with_people_skills("names");
+        assert_eq!(people_skills(&dir), ["factory-x", "folder-name", "nested-z", "own-name", "people-cmd", "sub:deep"]);
+        assert!(people_skills(&dir.join("missing")).is_empty());
+        assert_eq!(skill_name("---\nname: a\n---\n"), Some("a".to_string()));
+        assert_eq!((skill_name("name: a\n"), skill_name("---\ndescription: d\n---\nname: late\n")), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claude_call_without_plugins_runs_with_skills_off_as_before() {
+        let dir = worktree_with_people_skills("without");
+        let runner = Runner::of(Vendor::Claude, Some("m"));
+        let call = Call { access: Access::ReadOnly, ..call_by(&runner, &dir) };
+        let expected = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--json-schema",
+            "{}",
+            "--settings",
+            CLAUDE_SETTINGS,
+            "--strict-mcp-config",
+            "--setting-sources",
+            "project,local",
+            "--disable-slash-commands",
+            "--permission-mode",
+            "dontAsk",
+            "--model",
+            "m",
+            "--allowedTools",
+            "Read",
+            "Glob",
+            "Grep",
+        ];
+        assert_eq!(claude_args(&call), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claude_call_with_plugins_loads_them_and_blocks_people_s_skills_by_name() {
+        let dir = worktree_with_people_skills("with");
+        let plugins = vec![Plugin { name: "superpowers".into(), dir: "/plugins/superpowers".into() }, Plugin { name: "other".into(), dir: "/plugins/other".into() }];
+        let runner = Runner { plugins, ..Runner::of(Vendor::Claude, Some("m")) };
+        assert_eq!(runner.plugin_names(), ["superpowers", "other"]);
+        let call = Call { access: Access::ReadOnly, ..call_by(&runner, &dir) };
+        let args = claude_args(&call);
+        let settings = plugin_settings(&people_skills(&dir));
+        let expected = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--json-schema",
+            "{}",
+            "--settings",
+            settings.as_str(),
+            "--strict-mcp-config",
+            "--setting-sources",
+            "project,local",
+            "--plugin-dir",
+            "/plugins/superpowers",
+            "--plugin-dir",
+            "/plugins/other",
+            "--permission-mode",
+            "dontAsk",
+            "--model",
+            "m",
+            "--allowedTools",
+            "Read",
+            "Glob",
+            "Grep",
+        ];
+        assert_eq!(args, expected);
+
+        // The confinement is the same, and every skill and command people
+        // keep there is turned off and denied by name.
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        let base: Value = serde_json::from_str(CLAUDE_SETTINGS).unwrap();
+        for key in ["blockWritesOutsideWorkingDirectories", "blockReadsOutsideWorkingDirectories"] {
+            assert_eq!(settings["permissions"][key], Value::Bool(true), "{settings}");
+        }
+        assert_eq!((&settings["autoMemoryEnabled"], &settings["env"]), (&base["autoMemoryEnabled"], &base["env"]));
+        assert_eq!(settings["disableBundledSkills"], Value::Bool(true));
+        let names = ["factory-x", "folder-name", "nested-z", "own-name", "people-cmd", "sub:deep"];
+        assert_eq!(settings["permissions"]["deny"], Value::from(names.map(|name| format!("Skill({name})")).to_vec()));
+        assert_eq!(settings["skillOverrides"], serde_json::json!({"factory-x": "off", "folder-name": "off", "nested-z": "off", "own-name": "off", "people-cmd": "off", "sub:deep": "off"}));
+
+        // A resumed call loads the same plugins, and a writer keeps its tools.
+        let resumed = Call { resume: Some("s-1"), ..call_by(&runner, &dir) };
+        let line = claude_args(&resumed).join(" ");
+        assert!(line.contains("--resume s-1") && line.contains("--plugin-dir /plugins/superpowers --plugin-dir /plugins/other"), "{line}");
+        assert!(line.contains("--permission-mode acceptEdits") && !line.contains("--disable-slash-commands"), "{line}");
+
+        // A worktree with nothing of people's still turns the bundled skills off.
+        let empty = std::env::temp_dir().join(format!("factory-people-skills-none-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let settings: Value = serde_json::from_str(&plugin_settings(&people_skills(&empty))).unwrap();
+        assert_eq!(settings["disableBundledSkills"], Value::Bool(true));
+        assert!(settings["permissions"].get("deny").is_none() && settings.get("skillOverrides").is_none(), "{settings}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]

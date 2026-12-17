@@ -35,7 +35,28 @@ pub struct Change {
     #[serde(default)]
     pub tiers: Vec<TierChange>,
     #[serde(default)]
-    pub roles: Option<BTreeMap<String, Vec<Choice>>>,
+    pub roles: Option<BTreeMap<String, Vec<Entry>>>,
+}
+
+/// One entry of a job's list, as a client sends it. An entry that leaves
+/// `plugins` out keeps the plugins the same provider and tier had in that
+/// job's list, so a client that knows nothing of plugins drops none.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    #[serde(rename = "use")]
+    pub provider: String,
+    pub tier: String,
+    #[serde(default)]
+    pub plugins: Option<Vec<String>>,
+}
+
+impl Entry {
+    /// The entry as the file has it, given the list it replaces.
+    fn choice(&self, before: &[Choice]) -> Choice {
+        let kept = || before.iter().find(|earlier| earlier.provider == self.provider && earlier.tier == self.tier).map(|earlier| earlier.plugins.clone()).unwrap_or_default();
+        Choice { provider: self.provider.clone(), tier: self.tier.clone(), plugins: self.plugins.clone().unwrap_or_else(kept) }
+    }
 }
 
 fn plain(text: &str, first: impl Fn(char) -> bool, rest: impl Fn(char) -> bool) -> bool {
@@ -83,7 +104,14 @@ pub fn apply(set: &Providers, change: &Change) -> Result<Providers, Vec<String>>
             problems.push(format!("'{role}' is not a job. The jobs are {}", ROLES.join(", ")));
         }
         // A job with nobody listed is a job with no list.
-        after.roles = roles.iter().filter(|(_, order)| !order.is_empty()).map(|(role, order)| (role.clone(), order.clone())).collect();
+        after.roles = roles
+            .iter()
+            .filter(|(_, order)| !order.is_empty())
+            .map(|(role, order)| {
+                let before = set.roles.get(role).map(Vec::as_slice).unwrap_or_default();
+                (role.clone(), order.iter().map(|entry| entry.choice(before)).collect())
+            })
+            .collect();
     }
     problems.extend(after.problems());
     if problems.is_empty() {
@@ -186,7 +214,8 @@ fn roles_block(roles: &BTreeMap<String, Vec<Choice>>) -> Vec<String> {
     for role in ROLES.iter().filter(|role| roles.contains_key(**role)) {
         out.push(format!("  {role}:"));
         for choice in &roles[*role] {
-            out.push(format!("    - {{ use: {}, tier: {} }}", choice.provider, choice.tier));
+            let plugins = if choice.plugins.is_empty() { String::new() } else { format!(", plugins: [{}]", choice.plugins.join(", ")) };
+            out.push(format!("    - {{ use: {}, tier: {}{plugins} }}", choice.provider, choice.tier));
         }
     }
     out
@@ -281,8 +310,8 @@ mod tests {
 
     const FILE: &str = "# Agent subscriptions on this machine.\nproviders:\n  chatgpt:\n    cli: codex\n    family: openai\n    tiers:\n      sol: gpt-6.2-sol\n      astra: gpt-6.2-astra\n  glm:\n    cli: claude\n    family: zhipu\n    # Sets the endpoint and key for this login.\n    env_file: ~/.zai/env.sh\n    quota: zai\n    tiers:\n      high: opus        # mapped to glm-5.3\n      own: { model: sonnet, family: other }\n\n# For each job, who to try, in order.\nroles:\n  develop:\n    - { use: chatgpt, tier: sol }\n    - { use: glm, tier: high }\n\n# The end.\n";
 
-    fn choice(provider: &str, tier: &str) -> Choice {
-        Choice { provider: provider.into(), tier: tier.into() }
+    fn choice(provider: &str, tier: &str) -> Entry {
+        Entry { provider: provider.into(), tier: tier.into(), plugins: None }
     }
 
     fn tier(provider: &str, tier: &str, model: &str) -> TierChange {
@@ -344,6 +373,31 @@ mod tests {
         for expected in ["there is no provider nobody", "'Big Tier' can't be a tier's name", "'two words' can't be a model's name", "'' can't be a model's name", "'cooking' is not a job", "role review: provider glm has no tier none", "role review: unknown provider ghost"] {
             assert!(problems.contains(expected), "missing '{expected}' in:\n{problems}");
         }
+    }
+
+    #[test]
+    fn plugins_stay_with_their_entry_when_a_client_does_not_name_them() {
+        // The plugin folder is checked as the run would, so it must be one.
+        let folder = std::env::temp_dir().join(format!("factory-edit-plugin-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join(".claude-plugin")).unwrap();
+        std::fs::write(folder.join(providers::PLUGIN_MANIFEST), "{}").unwrap();
+        let file = FILE.replace("# Agent subscriptions on this machine.\n", &format!("# Agent subscriptions on this machine.\nplugins:\n  sp: {}\n", folder.display())).replace("    - { use: glm, tier: high }\n", "    - { use: glm, tier: high, plugins: [sp] }\n");
+        let before = providers::parse(&file).unwrap();
+        assert!(before.problems().is_empty(), "{:?}", before.problems());
+        // An app that knows nothing of plugins reorders the list: they stay.
+        let change = Change { tiers: Vec::new(), roles: Some(BTreeMap::from([("develop".to_string(), vec![choice("glm", "high"), choice("chatgpt", "sol")])])) };
+        let after = apply(&before, &change).unwrap();
+        assert_eq!(after.roles["develop"][0].plugins, ["sp"]);
+        let text = rewrite(&file, &change, &after).unwrap();
+        assert!(text.contains("  develop:\n    - { use: glm, tier: high, plugins: [sp] }\n    - { use: chatgpt, tier: sol }\n"), "{text}");
+        assert!(text.contains(&format!("plugins:\n  sp: {}\n", folder.display())), "{text}");
+        // Named, they are what the client says, none included.
+        let cleared = Change { tiers: Vec::new(), roles: Some(BTreeMap::from([("develop".to_string(), vec![Entry { plugins: Some(Vec::new()), ..choice("glm", "high") }])])) };
+        assert!(apply(&before, &cleared).unwrap().roles["develop"][0].plugins.is_empty());
+        // A plugin on a Codex entry is refused like any other problem.
+        let codex = Change { tiers: Vec::new(), roles: Some(BTreeMap::from([("develop".to_string(), vec![Entry { plugins: Some(vec!["sp".into()]), ..choice("chatgpt", "sol") }])])) };
+        assert!(apply(&before, &codex).unwrap_err().join("\n").contains("takes its plugins from its own account"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
