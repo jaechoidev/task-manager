@@ -117,6 +117,26 @@ pub fn tied(tie: &str) -> bool {
     })
 }
 
+/// Whether a change's tie names a regression and nothing else: it starts
+/// with the word, as `tied` reads it, and names no criterion or anti-goal
+/// anywhere. Only such an item may ship as a follow-up.
+pub fn regression_only(tie: &str) -> bool {
+    let tie = tie.trim().to_lowercase();
+    tie.starts_with("regression") && tied(&tie) && !["criterion", "criteria", "anti-goal", "anti goal", "antigoal"].iter().any(|word| tie.contains(word))
+}
+
+impl Item {
+    /// Whether this item blocks under `verdict` only because of a regression:
+    /// a marked change, tied only to a regression. A plain-text item, or one
+    /// the engine made a change, names no tie.
+    pub fn regression(&self, verdict: &str) -> bool {
+        match self {
+            Item::Marked(marked) => marked.kind == "change" && self.sort(verdict).0 == Kind::Change && regression_only(&marked.tie),
+            Item::Text(_) => false,
+        }
+    }
+}
+
 /// Whether text asks the developer to change code: a sentence that starts
 /// with a code verb, or a phrase such as "add a test" anywhere.
 pub fn asks_for_code(text: &str) -> bool {
@@ -195,6 +215,30 @@ mod tests {
         }
         assert_eq!(marked("suggestion", "Store the flag in the Keychain", "").sort("approve"), (Kind::Suggestion, None));
         assert_eq!(marked("other", "Do it", "").sort("approve").0, Kind::Change);
+    }
+
+    #[test]
+    fn only_a_change_tied_to_nothing_but_a_regression_counts_as_one() {
+        // #101's last review: the date and the Back label overlap at large text.
+        let header = "regression: The previous native inline navigation title in Sources/UI/Days/DaysSheet.swift:144-147 on dev reserved space for Back.";
+        assert!(regression_only(header));
+        assert!(marked("change", "Reserve space for the Back button in Sources/UI/Days/DaysSheet.swift:58-65.", header).regression("changes"));
+        assert!(regression_only("Regressions: the Undo window restarts after Days"));
+        // Tied to a criterion or an anti-goal, alone or as well, or to nothing.
+        for tie in [
+            "criterion 7: When the user taps days.shelf.day, the app shall show days.detail.total.",
+            "anti-goal: no new permission prompt at launch",
+            "regression: breaks criterion 3, the total no longer updates",
+            "regression and anti-goal: a prompt at launch",
+            "regression:",
+            "",
+        ] {
+            assert!(!regression_only(tie), "{tie}");
+        }
+        // A person check that asks for code, or a plain-text item, names no tie.
+        assert!(!marked("person_check", "Preserve the original Undo expiration.", header).regression("changes"));
+        assert!(!Item::Text("Sources/A.swift: rename the constant".into()).regression("changes"));
+        assert!(!marked("suggestion", "Move the alert", header).regression("changes"));
     }
 
     #[test]

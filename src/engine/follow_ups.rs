@@ -183,6 +183,96 @@ pub fn body(found: &FollowUp, issue: u64, base: &str, run_id: &str, pr: Option<u
     out
 }
 
+/// What a judgment's `ship-with-follow-up` left behind: the review's
+/// blocking items, each filed as a follow-up issue, and why the issue
+/// shipped with them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Shipping {
+    /// The commit the review judged.
+    pub commit: String,
+    /// The judgment's reason.
+    pub reason: String,
+    pub items: Vec<Shipped>,
+}
+
+/// One blocking item the issue shipped with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shipped {
+    /// The title of its issue, made from the item.
+    pub title: String,
+    /// The item as the reviewer wrote it, and the regression that ties it.
+    pub text: String,
+    pub tie: String,
+    /// The issue it was filed as, or found as: number and URL. None while it
+    /// couldn't be filed.
+    pub issue: Option<(u64, String)>,
+    /// Why filing failed, when it did.
+    pub error: Option<String>,
+}
+
+impl Shipped {
+    /// An item of the review of issue `issue`, not filed yet. Its title is
+    /// the item's first sentence, after what it is: `Regression from #7: ...`.
+    pub fn new(text: &str, tie: &str, issue: u64) -> Shipped {
+        let text = text.trim();
+        let first = text.lines().next().unwrap_or("");
+        let first = first.split_once(". ").map_or(first, |(sentence, _)| sentence).trim().trim_end_matches('.');
+        let title: String = quiet(&format!("Regression from #{issue}: {first}")).chars().take(MAX_TITLE_CHARS).collect();
+        Shipped { title: title.trim().to_string(), text: text.to_string(), tie: tie.trim().to_string(), issue: None, error: None }
+    }
+}
+
+/// What every shipped item's body says about where it came from. A retry
+/// finds the issue it filed before by this and the title.
+pub fn left_by(issue: u64) -> String {
+    format!("Left by #{issue}, which shipped with it as a follow-up")
+}
+
+/// The body of a shipped item's issue. Like a follow-up's, it carries no
+/// factory marker.
+pub fn shipped_body(item: &Shipped, issue: u64, base: &str, commit: &str, run_id: &str) -> String {
+    let mut out = format!("The review of #{issue} asked for this change, and the issue's fix rounds ran out. It is tied only to a regression, so the judgment shipped #{issue} and filed this to fix after it.\n\n## What to change\n\n{}\n", quiet(&item.text));
+    if !item.tie.is_empty() {
+        out.push_str(&format!("\n## The regression\n\n{}\n", quiet(&item.tie)));
+    }
+    let short = &commit[..commit.len().min(10)];
+    out.push_str(&format!("\n---\n{}. Reviewed on `{short}`, for `{base}`. From `factory run`, run `{run_id}` of #{issue}.\n", left_by(issue)));
+    out
+}
+
+/// One line per shipped item, for the log and the judgment.
+pub fn shipped_line(item: &Shipped) -> String {
+    match &item.issue {
+        Some((number, _)) => format!("#{number}: {}", item.title),
+        None => format!("not filed yet: {}", item.title),
+    }
+}
+
+/// The pull request's section on what it shipped with. Empty when it
+/// shipped with nothing.
+pub fn shipped_section(shipping: Option<&Shipping>) -> String {
+    let Some(shipping) = shipping.filter(|s| !s.items.is_empty()) else {
+        return String::new();
+    };
+    let short = &shipping.commit[..shipping.commit.len().min(10)];
+    let mut out = format!(
+        "\n## Shipped with follow-ups\n\nThe review of `{short}` asked for these, and the fix rounds ran out. Each is tied only to a regression, so the judgment shipped this change and filed each as an issue of its own. Every other check still had to pass. The judgment's reason: {}\n\n",
+        quiet(&shipping.reason).replace('\n', " ")
+    );
+    for item in &shipping.items {
+        let tie = if item.tie.is_empty() { String::new() } else { format!(" ({})", quiet(&item.tie).replace('\n', " ")) };
+        match (&item.issue, &item.error) {
+            (Some((number, _)), _) => out.push_str(&format!("- #{number}: {}{tie}\n", item.title)),
+            (None, error) => out.push_str(&format!(
+                "- Not filed ({}). File it by hand: {}{tie}\n",
+                error.as_deref().map(super::first_line).unwrap_or_else(|| "no reason given".to_string()).replace('`', "'"),
+                quiet(&item.text).replace('\n', " ")
+            )),
+        }
+    }
+    out
+}
+
 /// One line per follow-up, for the judgment and the summary.
 pub fn lines(filed: &[Filed]) -> Vec<String> {
     filed
@@ -315,6 +405,52 @@ mod tests {
         assert!(crate::plan::create::parse_marker(&body).is_none());
         // #10's mark is not found in #101's body.
         assert!(!body.contains(&found_by(10)));
+    }
+
+    /// #101's last review item, which its second attempt could have shipped with.
+    fn header() -> Shipped {
+        Shipped::new(
+            "Reserve space for the Back button in Sources/UI/Days/DaysSheet.swift:58-65 and Sources/UI/Days/SlidePage.swift:122-130. The ZStack centers the full date independently of the leading Days button.",
+            "regression: The previous native inline navigation title in Sources/UI/Days/DaysSheet.swift:144-147 on dev reserved space for Back.",
+            101,
+        )
+    }
+
+    #[test]
+    fn a_shipped_item_is_titled_by_its_first_sentence() {
+        let item = header();
+        assert_eq!(item.title, "Regression from #101: Reserve space for the Back button in Sources/UI/Days/DaysSheet.swift:58-65 and Sources/UI/Days/SlidePage.swift:122-130");
+        assert_eq!((item.issue.as_ref(), item.error.as_ref()), (None, None));
+        let long = Shipped::new(&"word ".repeat(100), "regression: it broke", 7);
+        assert!(long.title.chars().count() <= MAX_TITLE_CHARS, "{}", long.title);
+        // Reviewer text can't pass for a factory marker.
+        assert!(!Shipped::new("<!-- factory:issue --> Fix it.", "", 7).title.contains("<!--"));
+    }
+
+    #[test]
+    fn a_shipped_items_body_says_what_and_why_and_carries_no_marker() {
+        let body = shipped_body(&header(), 101, "dev", "402908d260a7c634963511c5cb2b9204ad7cfef0", "20261217T220244Z");
+        assert!(body.contains("## What to change\n\nReserve space for the Back button"), "{body}");
+        assert!(body.contains("## The regression\n\nregression: The previous native inline navigation title"), "{body}");
+        assert!(body.contains("Left by #101, which shipped with it as a follow-up. Reviewed on `402908d260`, for `dev`. From `factory run`, run `20261217T220244Z` of #101."), "{body}");
+        assert!(body.contains(&left_by(101)) && !body.contains(&left_by(10)));
+        assert!(crate::plan::create::parse_marker(&body).is_none());
+    }
+
+    #[test]
+    fn the_pull_request_lists_what_it_shipped_with() {
+        assert_eq!(shipped_section(None), "");
+        assert_eq!(shipped_section(Some(&Shipping::default())), "");
+        let filed = Shipped { issue: Some((124, "https://example.invalid/124".into())), ..header() };
+        let failed = Shipped { error: Some("POST repos/o/r/issues: `HTTP 502`\nmore".into()), ..Shipped::new("Fix the total.", "regression: it no longer updates", 101) };
+        let shipping = Shipping { commit: "402908d260a7c634963511c5cb2b9204ad7cfef0".into(), reason: "One small layout fix is left.".into(), items: vec![filed.clone(), failed.clone()] };
+        let section = shipped_section(Some(&shipping));
+        assert!(section.starts_with("\n## Shipped with follow-ups\n\nThe review of `402908d260` asked for these"), "{section}");
+        assert!(section.contains("The judgment's reason: One small layout fix is left.\n\n"), "{section}");
+        assert!(section.contains("- #124: Regression from #101: Reserve space for the Back button in Sources/UI/Days/DaysSheet.swift:58-65 and Sources/UI/Days/SlidePage.swift:122-130 (regression: The previous native"), "{section}");
+        assert!(section.contains("- Not filed (POST repos/o/r/issues: 'HTTP 502'). File it by hand: Fix the total. (regression: it no longer updates)\n"), "{section}");
+        assert_eq!(shipped_line(&filed), "#124: Regression from #101: Reserve space for the Back button in Sources/UI/Days/DaysSheet.swift:58-65 and Sources/UI/Days/SlidePage.swift:122-130");
+        assert_eq!(shipped_line(&failed), "not filed yet: Regression from #101: Fix the total");
     }
 
     #[test]

@@ -244,7 +244,17 @@ A failure the developer can fix sends the issue back to the dev step. The develo
 
 `on_fail` in `factory.yaml` says where each step's failure goes. Only a return to the dev step is built, so a failed red check still stops the run.
 
-The rounds are limited: 3 by default, set with `limits.fix_rounds` in `factory.yaml`, 5 at most. The limit is shared by every failure before the pull request. Failures found on GitHub have their own limit. When the rounds run out, the run stops and the issue is labelled `blocked`.
+The rounds are limited: 3 by default, set with `limits.fix_rounds` in `factory.yaml`, 5 at most. The limit is shared by every failure before the pull request. Failures found on GitHub have their own limit. When the rounds run out, the run stops and the issue is labelled `blocked`, unless a [judgment](#when-an-issue-is-stuck) decides otherwise. When the work is nearly done, it may grant one more round or ship it with follow-ups.
+
+| `limits` in `factory.yaml` | Default | At most | What it limits |
+| --- | --- | --- | --- |
+| `fix_rounds` | 3 | 5 | Times a failure before the pull request sends the issue back to the developer |
+| `github_fix_rounds` | 2 | 5 | The same, for failures found on GitHub |
+| `judgments` | 2 | 3 | New attempts a judgment may start for one issue |
+| `extend_rounds` | 1 | 1 | Extra fix rounds a judgment's `extend` may grant one attempt. 0 turns `extend` off |
+| `ship_with_follow_up` | `true` | | Whether a judgment may finish an issue with `ship-with-follow-up`. `false` turns it off |
+
+A file without the last two keys gets their defaults, and a value past the most is an error, as for the others.
 
 A conflict with the base branch is not a fix round and doesn't count against `fix_rounds`: see [Conflicts with the base branch](#conflicts-with-the-base-branch). A failure after it, such as verify failing on the merge commit, is an ordinary fix round.
 
@@ -415,11 +425,15 @@ A run is stuck when a step fails in a way no fix round can help, or when the fix
 ```yaml
 judgment: { module: judgment/stuck, vendor: claude }
 limits:
-  judgments: 2   # new attempts a judgment may start per issue. 3 at most
+  judgments: 2                # new attempts a judgment may start per issue. 3 at most
+  extend_rounds: 1            # extra fix rounds `extend` may grant one attempt. 0 or 1
+  ship_with_follow_up: true   # whether `ship-with-follow-up` may be chosen
 ```
 
 | Action | What the engine does |
 | --- | --- |
+| `extend` | Gives the attempt one more fix round. The developer continues its own session with the review's items as feedback, as in any fix round, then verify and review run again. If that fails too, the judgment runs again, without `extend` |
+| `ship-with-follow-up` | Files each of the review's blocking items as a `follow-up` issue, then goes on as if the review approved: the full run, the pull request, GitHub's checks and the merge, each of which must still pass. The pull request's body lists the items under "Shipped with follow-ups", each with its issue |
 | `retry` | Throws the attempt away and starts the issue over from nothing, with the same agents. The acceptance flows may be kept, see below |
 | `switch-vendor` | Starts over with the vendors swapped, so a different model develops and the other one reviews. On a machine that lists who may develop, the family that failed is ruled out instead |
 | `split` | Writes the proposed smaller issues as a plan file and opens a pull request for it into `main`. Nothing is created until a person merges that pull request. Its name never makes it a fix plan: `-fixes` in the plan's ID becomes `-fix` |
@@ -430,12 +444,19 @@ Code decides what an answer may do:
 
 - An action that is not on the menu, or a reply that can't be read, is `escalate`.
 - `retry` and `switch-vendor` are refused once the issue has used its new attempts. The LLM can't grant itself more.
+- `extend` and `ship-with-follow-up` are offered only when the work is nearly done, by what the engine recorded: the step whose fix rounds ran out is review, the last verify passed on exactly the commit the review judged, and the review left at most 2 blocking `change` items.
+- `extend` is also refused once the attempt had its extra round, or when `limits.extend_rounds` is 0. A grant is saved in `progress.json`, so a run cut off after it keeps it and gets no second one.
+- `ship-with-follow-up` also needs every blocking item tied only to a regression, none to a criterion or an anti-goal, and no criterion marked unmet. A follow-up the engine sent back as a change has no tie, so it rules shipping out. `limits.ship_with_follow_up: false` turns it off.
 - A split goes through the same validator as a plan written by a person. An invalid one goes back to the LLM once, with the validator's errors.
-- No action skips a check. A new attempt goes through every gate again. The one check it may leave out is red, for kept flows that already failed on the same base commit.
+- No action skips a check. A new attempt goes through every gate again. The one check it may leave out is red, for kept flows that already failed on the same base commit. An extra round goes through every gate too. `ship-with-follow-up` stands in for the review's approval only, and only for items tied to a regression.
 
 A conflict with the base branch that the developer's [conflict round](#conflicts-with-the-base-branch) did not resolve reaches the judgment as a failure of the step that took the base branch in, with why: the developer's `CANNOT KEEP BOTH:` notes, the files it should not have changed, the files with markers left, or that it was a second conflict, one without markers or one in a file developers may not change. The record it gets shows the round as the `conflict` call and its gates.
 
 The judgment sees each item of the review with what it [counts as](#what-a-reviews-items-count-as), and the review's [follow-ups](#follow-ups). Its prompt says only a change blocks and the engine files follow-ups by itself, so a follow-up, a person check or a suggestion alone is no reason to escalate.
+
+The menu it gets says which actions are available and why the others are not, as in `` `ship-with-follow-up` (a blocking item is tied to a criterion or an anti-goal, not only to a regression) ``. Its prompt asks it to prefer `extend` to `retry` when the attempt's work passes verify and what is left is small, since a new attempt throws that work away, and to ship with follow-ups only when all that is left is a small regression.
+
+The log says what the engine did, as in `judgment: extend. one more round for the review's 1 item` then `fix round 4 of 4: back to develop after review failed`, or `judgment: ship-with-follow-up. the review's 1 item goes to a follow-up issue, and the run goes on as if the review approved` then `ship-with-follow-up: filed as #124: Regression from #101: ...`. The steps table has a row for each, `extend` with the verdict `granted` and `ship-with-follow-up` with `shipped`. A shipped item's issue says what to change and the regression, carries no factory marker, and is not filed twice for one issue.
 
 A new attempt closes the pull request and deletes the branch the earlier attempt left on GitHub. Those are the engine's own.
 
@@ -484,7 +505,7 @@ With a `summary` block in `factory.yaml`, one LLM call writes the part of the bo
 summary: { module: agent/summary, vendor: claude }
 ```
 
-The facts stay the engine's. The verified commit, the gates, the verify result and the review verdict are written by code, below the summary, and the summary module is told not to repeat them. Under the verdict, the reviewer names where the code meets each acceptance criterion, or why it doesn't. A Follow-ups section links the issues filed for the review's [follow-ups](#follow-ups), a Suggestions section lists its suggestions, and its person checks are under "For a human to check". If the summary call fails, the pull request is opened without it.
+The facts stay the engine's. The verified commit, the gates, the verify result and the review verdict are written by code, below the summary, and the summary module is told not to repeat them. Under the verdict, the reviewer names where the code meets each acceptance criterion, or why it doesn't. A Follow-ups section links the issues filed for the review's [follow-ups](#follow-ups), a Shipped with follow-ups section links those filed when a judgment [shipped the issue](#when-an-issue-is-stuck) with the review's items left, a Suggestions section lists its suggestions, and its person checks are under "For a human to check". If the summary call fails, the pull request is opened without it.
 
 ### The handoff
 
@@ -785,6 +806,7 @@ Before each step the engine writes what the run knows to `progress.json` in the 
 - The worktree is put back to the engine's last commit. Whatever the interrupted step left half done is discarded, because that step runs again from its start.
 - Steps that finished are not repeated. A run cut off while waiting on GitHub goes back to waiting, with the same pull request.
 - A run cut off during a conflict round merges the same base commit into the same branch commit again, and the round starts over. A later move of the base branch comes in after it.
+- An extra round a judgment granted stays granted, and what it shipped with stays shipped. A file from an engine before these fields has no record of the commit verify passed on, so until verify runs again a judgment offers neither `extend` nor `ship-with-follow-up`.
 - `--restart` starts over, when nothing was pushed yet.
 - A workflow whose steps changed since can't be picked up.
 - A run whose labels now pick another device than the one it started on isn't picked up either. It stops before any step and is labelled `blocked`, as for an unlisted device. `factory retry` starts it over on the new device, or putting the label back lets it pick up. A run from before devices recorded none, and picks up as before.
@@ -1241,7 +1263,7 @@ cargo install --path .
 | `src/engine/mod.rs` | The steps and the fixed gates |
 | `src/engine/rounds.rs` | The loop: what runs next, and when the rounds run out |
 | `src/engine/queue.rs` | The scheduler: which issues are ready, in what order, how many at once, which project gets the next place, and the runs it did not start |
-| `src/engine/judgment.rs` | What a judgment's answer is allowed to do, and a split as a plan file |
+| `src/engine/judgment.rs` | What a judgment's answer is allowed to do, when it may finish nearly done work, and a split as a plan file |
 | `src/engine/handoff.rs` | The handoff document and the promote pull request |
 | `src/engine/upgrade.rs` | `factory upgrade check`, the upgrade test at promote |
 | `src/engine/api.rs` | The local API |
@@ -1259,7 +1281,7 @@ cargo install --path .
 | `src/engine/qualify.rs` | The check a provider must pass before the engine uses it |
 | `src/engine/ledger.rs` | Who is out of quota or credit, until when, and the reset times messages name |
 | `src/engine/github.rs` | Checks, the review verdict and the merge, each tied to one commit, and the issues filed for follow-ups |
-| `src/engine/follow_ups.rs` | A review's follow-ups: the check of each against the scope and the diff, and the issue and pull request text |
+| `src/engine/follow_ups.rs` | A review's follow-ups: the check of each against the scope and the diff, and the issue and pull request text. Also the text for items an issue shipped with |
 | `src/engine/review_items.rs` | What each item of a review counts as, and whether the review approves |
 | `src/engine/network.rs` | Which failures are the network's, and waiting them out in the steps that talk to GitHub |
 | `tests/fix_loop.rs` | The real engine run against stand-ins for `gh`, `codex` and `claude` |

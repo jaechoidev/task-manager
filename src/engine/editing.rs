@@ -71,7 +71,13 @@ pub fn graph(base: &str, parsed: &Workflow) -> Value {
         "on_fail": on_fail,
         "judgment": parsed.judgment.as_ref().map(step),
         "summary": parsed.summary.as_ref().map(step),
-        "limits": { "fix_rounds": parsed.fix_rounds, "github_fix_rounds": parsed.github_fix_rounds, "judgments": parsed.judgments },
+        "limits": {
+            "fix_rounds": parsed.fix_rounds,
+            "github_fix_rounds": parsed.github_fix_rounds,
+            "judgments": parsed.judgments,
+            "extend_rounds": parsed.finishing.extend_rounds,
+            "ship_with_follow_up": parsed.finishing.ship_with_follow_up,
+        },
     })
 }
 
@@ -288,6 +294,13 @@ mod tests {
         assert!(overridden[0].1.starts_with("name: dev\n"));
         assert!(overridden.iter().any(|(p, t)| p == "modules/agent/dev/conflict.md" && t.contains("{{conflicts}}")));
         assert_eq!(scaffold("judgment/careful", None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_graph_carries_every_limit() {
+        let workflow = parse_with(&[], &format!("{BASE}limits:\n  extend_rounds: 0\n")).unwrap();
+        let limits = &graph("origin/dev", &workflow)["limits"];
+        assert_eq!(limits, &json!({"fix_rounds": 3, "github_fix_rounds": 2, "judgments": 2, "extend_rounds": 0, "ship_with_follow_up": true}));
     }
 
     #[test]
