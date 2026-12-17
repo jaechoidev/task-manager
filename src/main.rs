@@ -115,7 +115,8 @@ enum Top {
         command: ServiceCommand,
     },
     /// Start a stuck issue over: close the pull request and delete the
-    /// branch its last attempt left, then run it from nothing
+    /// branch its last attempt left, then run it again. The last run's
+    /// acceptance flows are kept when they still apply
     Retry {
         /// The issue number
         issue: u64,
@@ -125,6 +126,10 @@ enum Top {
         /// Leave the merge to a person
         #[arg(long)]
         no_merge: bool,
+        /// Have the acceptance flows written again, even when the last
+        /// run's could be kept
+        #[arg(long)]
+        fresh: bool,
     },
     /// Take a stuck issue off the queue: close its pull request, delete its
     /// branch and worktree, and remove the labels that would pick it again
@@ -755,7 +760,7 @@ fn run() -> Result<bool> {
         }
 
         Top::Run { issue, repo_dir, workflow, no_pr, no_merge, restart } => {
-            engine::run(&engine::RunOptions { repo_dir, issue, workflow_file: workflow, no_pr, no_merge, restart, take_over: false })
+            engine::run(&engine::RunOptions { repo_dir, issue, workflow_file: workflow, no_pr, no_merge, restart, take_over: false, retry: false, fresh: false })
         }
 
         Top::Queue { repo_dir, label, parallel, no_merge } => {
@@ -854,7 +859,7 @@ fn run() -> Result<bool> {
             }
         }
 
-        Top::Retry { issue, repo_dir, no_merge } => engine::run(&engine::RunOptions {
+        Top::Retry { issue, repo_dir, no_merge, fresh } => engine::run(&engine::RunOptions {
             repo_dir,
             issue,
             workflow_file: None,
@@ -862,6 +867,8 @@ fn run() -> Result<bool> {
             no_merge,
             restart: true,
             take_over: true,
+            retry: true,
+            fresh,
         }),
 
         Top::Drop { issue, repo_dir } => engine::drop_issue(&repo_dir, issue),

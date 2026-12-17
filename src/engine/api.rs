@@ -505,8 +505,13 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                 std::fs::create_dir_all(&logs)?;
                 let log = logs.join(format!("issue-{}-{}-{action}.log", row.number, util::run_id()));
                 let out = std::fs::File::create(&log)?;
+                // `{"fresh": true}` has a retry write the acceptance flows again.
+                let fresh = *action == "retry" && serde_json::from_str::<Value>(request.body).ok().and_then(|body| body.get("fresh").and_then(Value::as_bool)).unwrap_or(false);
                 let mut command = Command::new(&context.program);
                 command.args([*action, &row.number.to_string(), "--repo-dir"]).arg(dir);
+                if fresh {
+                    command.arg("--fresh");
+                }
                 command.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
                 if *action == "drop" {
                     let status = command.status().context("running factory drop")?;
@@ -522,8 +527,13 @@ pub fn route(context: &Context_, request: &Request) -> (u16, Value) {
                     };
                     (code, json!({ "ok": status.success(), "log": log.display().to_string() }))
                 } else {
+                    // Whether the new attempt keeps the last run's acceptance
+                    // flows, by the rule the retry follows. Read before it
+                    // starts and replaces that run's row.
+                    let runs = context.home.join("runs").join(util::repo_dir_name(&repo)).join(format!("issue-{}", row.number));
+                    let flows = super::retry_flows(dir, &runs, row.number, Some(&row.run_id), fresh, &|| super::contract_now(&repo, row.number));
                     command.spawn().context("starting factory retry")?;
-                    (202, json!({ "ok": true, "started": true, "log": log.display().to_string() }))
+                    (202, json!({ "ok": true, "started": true, "log": log.display().to_string(), "keep_flows": flows.kept.is_some(), "flows": flows.said }))
                 }
             }
             _ => return not_found(),
@@ -892,6 +902,65 @@ mod tests {
         assert_eq!(post("2").0, 500);
         // An issue the engine never ran is not found.
         assert_eq!(route(&context, &Request { method: "POST", path: "/v1/issues/o/r/8/stop", query: BTreeMap::new(), body: "" }).0, 404);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn retry_says_whether_the_flows_are_kept_and_passes_fresh_on() {
+        let home = home("retry");
+        let store = Store::open(&home).unwrap();
+        store.start_issue("o/r", 7, "trial", "a", "Add the file", "run1", "b", "/w", "abc").unwrap();
+        // Stands in for `factory`: says what it was asked, one call to a file.
+        let program = home.join("factory-stand-in");
+        std::fs::write(&program, format!("#!/bin/sh\necho \"$@\" > '{0}/args.tmp' && mv '{0}/args.tmp' '{0}/args'\n", home.display())).unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let context = Context_ { home: home.clone(), repos: BTreeMap::from([("o/r".to_string(), home.clone())]), program };
+        let retry = |body: &str| {
+            let _ = std::fs::remove_file(home.join("args"));
+            let answer = route(&context, &Request { method: "POST", path: "/v1/issues/o/r/7/retry", query: BTreeMap::new(), body });
+            // It answers before the retry has started.
+            let args = home.join("args");
+            for _ in 0..100 {
+                if args.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            (answer, std::fs::read_to_string(args).unwrap_or_default().trim().to_string())
+        };
+
+        // The last run committed no flows.
+        let ((status, answer), args) = retry("");
+        assert_eq!((status, answer["started"].as_bool(), answer["keep_flows"].as_bool()), (202, Some(true), Some(false)), "{answer}");
+        assert_eq!(answer["flows"], "no acceptance flows to keep: the last run committed none");
+        assert_eq!(args, format!("retry 7 --repo-dir {}", home.display()));
+
+        // It did, and their commit is not saved in this checkout. Said
+        // without asking GitHub about the issue.
+        let run = home.join("runs/o__r/issue-7/run1");
+        std::fs::create_dir_all(&run).unwrap();
+        let progress = json!({
+            "names": ["acceptance", "red", "develop", "verify", "review"], "index": 4,
+            "used": {"local": 0, "github": 0, "syncs": 0}, "feedback": null,
+            "base_sha": "aaa", "expected": "bbb", "head_sha": "bbb",
+            "acceptance": {"vendor": "claude", "sha": "ccc", "contract": "0123456789abcdef", "report": {"summary": "s", "flows": [".maestro/a.yaml"], "added_ids": [], "notes": ""}},
+            "acceptance_step": "acceptance", "red_step": "red",
+            "red": "passed (exit 0, 3 s)", "ids": ["a.b"], "fixes": [], "pr": null, "merged": false,
+            "dev": null, "dev_vendor": "codex", "dev_subject": null, "first_subject": null, "dev_session": null,
+            "earlier_review": null, "ruling": null, "verify": null, "review": null
+        });
+        std::fs::write(run.join("progress.json"), progress.to_string()).unwrap();
+        let ((_, answer), _) = retry("");
+        assert_eq!(answer["keep_flows"].as_bool(), Some(false), "{answer}");
+        assert_eq!(answer["flows"], "writes the acceptance flows again, not those of run run1: their saved commit refs/factory/flows/7 is missing");
+
+        // `fresh` becomes --fresh. Any other body is no request for it.
+        let ((status, answer), args) = retry(r#"{"fresh": true}"#);
+        assert_eq!((status, answer["keep_flows"].as_bool()), (202, Some(false)), "{answer}");
+        assert_eq!(answer["flows"], "writes the acceptance flows again (--fresh)");
+        assert_eq!(args, format!("retry 7 --repo-dir {} --fresh", home.display()));
+        assert_eq!(retry(r#"{"fresh": false}"#).1, format!("retry 7 --repo-dir {}", home.display()));
+        assert_eq!(retry("not json").1, format!("retry 7 --repo-dir {}", home.display()));
         let _ = std::fs::remove_dir_all(&home);
     }
 

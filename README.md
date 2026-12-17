@@ -19,7 +19,7 @@ factory blocked
 factory handoff
 factory promote --repo-dir <checkout>
 factory upgrade check --repo-dir <checkout>
-factory retry <issue> --repo-dir <checkout>
+factory retry <issue> --repo-dir <checkout> [--fresh]
 factory drop <issue> --repo-dir <checkout>
 factory stop <issue> --repo-dir <checkout>
 factory workflow validate --repo-dir <checkout>
@@ -54,8 +54,8 @@ factory remote check [<host>]
 | `project` | `add`, `list` and `remove` the checkouts `schedule` works on. `add` refuses a checkout whose `verify.sh` can't pass anything, and notes when its commits would carry another name than the account `gh` works as. A watching scheduler and the API take a change in at their next look | 1 when a listed folder is not a checkout, 2 when `add` refuses |
 | `skills` | `check` compares the [skills](#skills) on a repository's default branch with this program's. `update` commits this program's there, through GitHub | `check`: 1 when they differ |
 | `blocked` | Lists the issues waiting for a person, with what failed and what the judgment said | |
-| `retry` | Starts a stuck issue over: closes the pull request and deletes the branch its last attempt left, then runs it from nothing | 1 when it ends blocked again |
-| `drop` | Takes a stuck issue off the queue: closes its pull request, deletes its branch and worktree, removes the `today` label. The issue stays open | |
+| `retry` | Starts a stuck issue over: closes the pull request and deletes the branch its last attempt left, then runs it again. It keeps the last run's acceptance flows when they still apply, and says so first, see [Keeping the flows](#keeping-the-flows). `--fresh` has them written again | 1 when it ends blocked again |
+| `drop` | Takes a stuck issue off the queue: closes its pull request, deletes its branch, worktree and saved acceptance flows, removes the `today` label. The issue stays open | |
 | `handoff` | Writes the day's handoff document for each repository, from the state database | |
 | `vault sync` | Keeps the Obsidian vault folder in step with the runs of the projects that have `export: obsidian`: see [The Obsidian vault](#the-obsidian-vault). `--dry-run` prints what it would write and remove, and changes nothing | 1 when the sync couldn't run |
 | `promote` | Opens or refreshes the pull request from the default branch into `main`: see [The promote pull request](#the-promote-pull-request). Never merges it. `--dry-run` prints its title and body, and opens or changes nothing | |
@@ -139,7 +139,7 @@ The rest of the body repeats the same data as markdown for people.
 1. A fresh git worktree on the branch `factory/issue-<n>-<key>`, cut from the default branch.
 2. Each step of `factory.yaml`, read from the default branch, or of the issue's [device](#devices) when it has steps of its own:
    - **research**: only for an issue labelled `needs-research`, or when a judgment asks for it. One agent call that writes `research/issue-<n>.md` with its sources. The engine commits it, and the acceptance writer and the developer are pointed at it.
-   - **acceptance**: one agent call, by a different vendor from the developer, that writes the Maestro flows the issue adds. The engine commits them as their own commit. A new attempt keeps an earlier attempt's flows when they were not the problem, see [Keeping the flows](#keeping-the-flows).
+   - **acceptance**: one agent call, by a different vendor from the developer, that writes the Maestro flows the issue adds. The engine commits them as their own commit. A new attempt, or a person's retry, keeps the earlier flows when they were not the problem, see [Keeping the flows](#keeping-the-flows).
    - **red**: `./verify.sh --red <new flows>`. It passes only when each new flow is valid Maestro and fails on the app as it is, which shows the flow tests something new. Kept flows skip it on the same base commit.
    - **develop**: one headless agent call that may only write inside the worktree.
    - **verify**: the repo's `./verify.sh --only <flows>`, which builds the app, runs the unit tests in `Tests/` if there are any, and runs only the issue's flows and those a failed full run carried. Exit code 0 is the only pass. Flows the base branch has that fail run once more before the failure counts: see [Flaky flows](#flaky-flows).
@@ -413,7 +413,7 @@ Without a `judgment` block, a stuck issue goes straight to a person. `factory bl
 
 ### Keeping the flows
 
-A new attempt from `retry`, `switch-vendor` or `research` keeps the earlier attempt's acceptance flows instead of having them written again, unless one of these holds:
+A new attempt the judgment starts with `retry`, `switch-vendor` or `research` keeps the earlier attempt's acceptance flows instead of having them written again, unless one of these holds:
 
 - The judgment did not set `keep_flows` to true. It does when the failure lay elsewhere, such as in the developer's approach or a broken environment. A reply without the field, as from an older judgment module, counts as false.
 - The developer asked for a flow change in that attempt, whether the acceptance writer accepted it or not.
@@ -429,6 +429,18 @@ The acceptance step then applies the earlier commit on the new attempt's base, a
 - **They no longer apply:** when applying them conflicts with the base, a gate refuses them, or red fails on them, the worktree goes back and the writer is asked for new flows as before. The log says `acceptance: could not keep the flows from attempt 1:` and why.
 
 The steps table records the acceptance step that kept the flows, and the red step it saved, with the verdict `reused`. An interrupted attempt that kept flows picks up with them, from its `progress.json`.
+
+#### After a person's retry
+
+`factory retry`, and the API's retry, keep the acceptance flows of the issue's latest run, its last attempt, in the same way. They do when all of these hold:
+
+- **They were not the problem,** by the rule above: the run did not stop at the acceptance or red step, and the developer asked for no flow change, accepted or not. A person chose to retry, so no judgment has to clear them.
+- **The issue's contract is the one they were written for.** Each acceptance commit records a hash of the marker in the issue's body: its plan, key, scope, criteria, flows and accessibility IDs. The retry compares it with the issue as it is now. A run from before the hash was recorded has its flows written again.
+- **Their commit can still be found.** The acceptance step points `refs/factory/flows/<n>` in the project's checkout at each acceptance commit it makes, so the commit outlives the branch and the worktree the retry deletes. The ref is never pushed. A merge and `factory drop` remove it.
+
+The retry says what it will do before it takes anything down, as in `retry: keeps the acceptance flows of run 20261217T191034Z (contract unchanged), unless they no longer apply on the new base`, or `retry: writes the acceptance flows again, not those of run 20261217T191034Z: the issue changed since they were written`. The acceptance step then logs `acceptance: kept the flows from the run before the retry (contract unchanged, base unchanged, red skipped)`, or `(contract unchanged, red again since dev moved)`. When they can't be kept, it logs `acceptance: could not keep the flows from the run before the retry:` and why, and the writer is asked for new ones. The fallbacks of a new attempt apply too: a conflict with the base, a gate that refuses them, a red check that fails on them, or no developer outside the writer's family.
+
+`factory retry <n> --fresh`, or `{"fresh": true}` to the API, has them written again all the same, for when a person wants new flows.
 
 ## Documents
 
@@ -551,7 +563,7 @@ The build number is the upload time in UTC, as in `202612151430`. It only goes u
 | `POST /v1/providers/check` | Starts `factory providers check` for `{"provider", "tier"}` |
 | `GET /v1/schedule` | What runs where: each running scheduler's places with what holds them, what waits and what for, what is parked until when, who holds each slot of each pool, who is out of quota, the lent Macs, and `here_paused`, whether this Mac's own simulators are paused for full runs |
 | `GET /v1/capacity` | What `factory capacity` reports, as data |
-| `POST /v1/issues/<owner>/<repo>/<n>/retry` | Starts `factory retry` for the issue |
+| `POST /v1/issues/<owner>/<repo>/<n>/retry` | Starts `factory retry` for the issue. A body of `{"fresh": true}` adds `--fresh`. The answer's `keep_flows` says whether the new attempt keeps the last run's acceptance flows, and `flows` says why, as the retry's log does |
 | `POST /v1/issues/<owner>/<repo>/<n>/drop` | Runs `factory drop` for the issue |
 | `POST /v1/issues/<owner>/<repo>/<n>/stop` | Runs `factory stop` for the issue: 200 once stopped, 409 when nothing was running it |
 | `POST /v1/remote/<host>/pause` | Pauses a lent Mac, as `factory remote pause`: full runs leave it alone. 404 for a host not in `remote_simulators` |
