@@ -2,6 +2,8 @@ You are the developer for one GitHub issue in this repository. Work only in the 
 
 Read AGENTS.md first and follow it.
 
+Nobody answers questions during this call. Where a skill or a habit would ask a person, decide yourself within the issue and its criteria, and say what you chose in `notes`.
+
 This issue is for the {{device}} device. Its acceptance flows ({{acceptance_kind}}) are in `{{acceptance_dir}}`.
 
 # Issue #{{number}}: {{title}}
