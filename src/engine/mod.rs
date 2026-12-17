@@ -13,6 +13,7 @@ pub mod checkout;
 pub mod config;
 pub mod editing;
 pub mod flows;
+pub mod follow_ups;
 pub mod git;
 pub mod github;
 pub mod handoff;
@@ -222,6 +223,11 @@ struct Verdict {
     criteria: Vec<String>,
     summary: String,
     items: Vec<String>,
+    /// Problems already on the base branch, in files outside the issue's
+    /// scope that the change doesn't touch. The engine checks each one. Empty
+    /// from a reviewer module that doesn't ask for them.
+    #[serde(default)]
+    follow_ups: Vec<follow_ups::FollowUp>,
 }
 
 /// What a step left on disk, for the request log.
@@ -301,6 +307,9 @@ struct Progress {
     ruling: Option<(Ruling, Option<String>)>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
+    /// The follow-ups the reviews of this attempt found, and their issues.
+    #[serde(default)]
+    follow_ups: Vec<follow_ups::Filed>,
     /// The patch ID of the issue's own change when the reviewer last approved
     /// it. A review of the same change is skipped.
     #[serde(default)]
@@ -459,6 +468,9 @@ struct Run<'a> {
     merges: bool,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
+    /// The follow-ups the reviews of this attempt found that held, with the
+    /// issue each was filed as.
+    follow_ups: Vec<follow_ups::Filed>,
     /// The patch ID of the issue's own change when the reviewer last approved
     /// it. A clean merge of the base branch leaves it as it was.
     approved_patch: Option<String>,
@@ -819,6 +831,7 @@ impl Run<'_> {
             ruling: self.ruling.clone(),
             verify: self.verify.clone(),
             review: self.review.clone(),
+            follow_ups: self.follow_ups.clone(),
             approved_patch: self.approved_patch.clone(),
             carried: self.carried.clone(),
             flaky: self.flaky.clone(),
@@ -864,6 +877,7 @@ impl Run<'_> {
         self.ruling = progress.ruling;
         self.verify = progress.verify;
         self.review = progress.review;
+        self.follow_ups = progress.follow_ups;
         self.approved_patch = progress.approved_patch;
         self.carried = progress.carried;
         self.flaky = progress.flaky;
@@ -1242,7 +1256,7 @@ impl Run<'_> {
             .collect();
         let fixes: Vec<String> = self.fixes.iter().map(|f| format!("`{}` failed: {} Fixed in \"{}\"", f.from, f.why, f.subject)).collect();
         let review = match &self.review {
-            Some((vendor, verdict)) => format!("{} by {vendor}: {}\n{}", verdict.verdict, verdict.summary.trim(), bullets(&verdict.items, false)),
+            Some((vendor, verdict)) => format!("{} by {vendor}: {}\n{}{}", verdict.verdict, verdict.summary.trim(), bullets(&verdict.items, false), self.follow_ups_note()),
             None => "No review ran.".to_string(),
         };
         let mut values = self.issue_values();
@@ -2121,7 +2135,8 @@ impl Run<'_> {
         let mut values = self.issue_values();
         values.extend([
             ("head_sha", head.clone()),
-            ("base_sha", from),
+            ("base_sha", from.clone()),
+            ("base", self.base.clone()),
             ("verify_result", verify),
             ("acceptance", self.acceptance_note()),
             (
@@ -2156,6 +2171,40 @@ impl Run<'_> {
         }
         let vendor = by.provider;
         println!("  {}: {} by {vendor}", step.name, verdict.verdict);
+        let mut verdict = verdict;
+        // A follow-up counts only when the code agrees with the reviewer:
+        // every file it names is outside the scope, untouched by this change
+        // and on the base branch already. Any other is a change request.
+        let changed: Vec<String> = git::git(&self.worktree, &["diff", "--name-only", "--no-renames", &from, &head])?
+            .lines()
+            .map(str::to_string)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let on_base = |path: &str| git::git(&self.worktree, &["cat-file", "-t", &format!("{from}:{path}")]).is_ok_and(|kind| kind == "blob");
+        let mut held: Vec<follow_ups::FollowUp> = Vec::new();
+        let mut sent_back: Vec<String> = Vec::new();
+        for found in &verdict.follow_ups {
+            match follow_ups::problem(found, &self.issue.marker.scope, &changed, &on_base) {
+                None => held.push(found.clone()),
+                Some(why) => {
+                    println!("  {}: follow-up \"{}\" goes back as a change request: {why}", step.name, found.title());
+                    sent_back.push(follow_ups::request(found, &why));
+                }
+            }
+        }
+        for found in &held {
+            self.file_follow_up(&step.name, found);
+        }
+        let known = matches!(verdict.verdict.as_str(), "approve" | "changes");
+        if follow_ups::approves(&verdict.verdict, &verdict.items, &verdict.criteria, held.len(), sent_back.len()) {
+            if verdict.verdict != "approve" {
+                println!("  {}: counts as approved, the only requests left are follow-ups", step.name);
+                verdict.verdict = "approve".to_string();
+            }
+        } else if known && !sent_back.is_empty() {
+            verdict.verdict = "changes".to_string();
+            verdict.items.extend(sent_back);
+        }
         self.approved_patch = if verdict.verdict == "approve" { Some(patch) } else { None };
         let result = match verdict.verdict.as_str() {
             "approve" => Outcome::Pass,
@@ -2163,15 +2212,77 @@ impl Run<'_> {
                 let items: Vec<String> = verdict.items.iter().enumerate().map(|(i, item)| format!("R{}: {}", i + 1, item.trim())).collect();
                 self.earlier_review = Some(verdict.clone());
                 Outcome::Rework(format!(
-                    "The reviewer ({vendor}) asked for changes on commit `{head}`.\n\n{}\n\nFix each of these:\n\n{}",
+                    "The reviewer ({vendor}) asked for changes on commit `{head}`.\n\n{}\n\nFix each of these:\n\n{}{}",
                     verdict.summary.trim(),
-                    bullets(&items, false)
+                    bullets(&items, false),
+                    self.leave_alone(&held)
                 ))
             }
             other => Outcome::Stop(format!("the reviewer returned an unknown verdict '{other}'")),
         };
         self.review = Some((vendor, verdict));
         Ok(result)
+    }
+
+    /// Files a follow-up as an issue of its own, once: a follow-up this run
+    /// filed already, or one GitHub has open from an earlier run, is not
+    /// filed again. A failure never fails the run. It is printed, and the
+    /// pull request's body lists the follow-up for a person to file.
+    fn file_follow_up(&mut self, name: &str, found: &follow_ups::FollowUp) {
+        let at = format!("{}, already on {}", found.paths().join(", "), self.base);
+        if let Some((number, _)) = self.follow_ups.iter().find(|f| f.finding.same(found)).and_then(|f| f.issue.clone()) {
+            println!("  {name}: follow-up already filed as #{number} ({at})");
+            return;
+        }
+        let body = follow_ups::body(found, self.issue.number, &self.base, &self.run_id, self.pr.as_ref().map(|(number, _)| *number));
+        let milestone = self.issue.milestone.as_ref().map(|m| m.number);
+        let filed = match github::file_follow_up(&self.repo, &found.title(), &body, &follow_ups::found_by(self.issue.number), milestone) {
+            Ok((number, url, existed)) => {
+                println!("  {name}: follow-up {} as #{number} ({at})", if existed { "already filed" } else { "filed" });
+                follow_ups::Filed { finding: found.clone(), issue: Some((number, url)), error: None }
+            }
+            Err(e) => {
+                println!("  {name}: follow-up \"{}\" could not be filed, so the pull request's body lists it ({at}): {e:#}", found.title());
+                follow_ups::Filed { finding: found.clone(), issue: None, error: Some(format!("{e:#}")) }
+            }
+        };
+        match self.follow_ups.iter_mut().find(|f| f.finding.same(found)) {
+            Some(slot) => *slot = filed,
+            None => self.follow_ups.push(filed),
+        }
+    }
+
+    /// What the developer is told about follow-ups that held, so it leaves
+    /// them alone. Empty when there are none.
+    fn leave_alone(&self, held: &[follow_ups::FollowUp]) -> String {
+        if held.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<String> = held
+            .iter()
+            .map(|found| match self.follow_ups.iter().find(|f| f.finding.same(found)).and_then(|f| f.issue.as_ref()) {
+                Some((number, _)) => format!("#{number}: {} ({})", found.title(), found.places()),
+                None => format!("{} ({})", found.title(), found.places()),
+            })
+            .collect();
+        format!(
+            "\n\nThe reviewer also found these already on `{}`, in files outside the issue's scope. Each is an issue of its own and not yours to fix, so leave those files alone:\n\n{}",
+            self.base,
+            bullets(&lines, false)
+        )
+    }
+
+    /// The follow-ups, for an agent that reads the run's record. Empty when
+    /// there are none.
+    fn follow_ups_note(&self) -> String {
+        if self.follow_ups.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\nFollow-ups the reviews found already on `{}`, outside this issue's scope. The engine files each as an issue of its own, and none holds this issue back:\n{}",
+            self.base,
+            bullets(&follow_ups::lines(&self.follow_ups), false)
+        )
     }
 
     /// Takes in the base branch when it has moved since the branch last
@@ -2449,7 +2560,14 @@ impl Run<'_> {
         // Flows that failed, then passed on a rerun, after the steps.
         history.extend(self.flaky.iter().cloned());
         let review = match &self.review {
-            Some((vendor, verdict)) => format!("{} by {vendor}, on `{}`: {}\n{}", verdict.verdict, verdict.head_sha.trim(), verdict.summary.trim(), bullets(&verdict.items, false)),
+            Some((vendor, verdict)) => format!(
+                "{} by {vendor}, on `{}`: {}\n{}{}",
+                verdict.verdict,
+                verdict.head_sha.trim(),
+                verdict.summary.trim(),
+                bullets(&verdict.items, false),
+                self.follow_ups_note()
+            ),
             None => "No review ran.".to_string(),
         };
         let mut values = self.issue_values();
@@ -2602,6 +2720,7 @@ impl Run<'_> {
                 ));
             }
         }
+        out.push_str(&follow_ups::pr_section(&self.follow_ups, &self.base));
         out.push_str("\n## For a human to check\n\n");
         let mut notes: Vec<String> = Vec::new();
         if let Some(summary) = &self.summary {
@@ -2892,6 +3011,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         merges: follows && !opts.no_merge,
         verify: None,
         review: None,
+        follow_ups: Vec::new(),
         approved_patch: None,
         carried: Vec::new(),
         flaky: Vec::new(),
@@ -3469,6 +3589,36 @@ mod tests {
         let kept = progress.keep.unwrap();
         assert_eq!((kept.attempt, kept.family.as_deref(), kept.red), (1, Some("anthropic"), Some(("aaa".to_string(), "passed (exit 0, 3 s)".to_string()))));
         assert!(progress.red_stands.unwrap().contains("same base"));
+    }
+
+    #[test]
+    fn a_review_from_before_follow_ups_still_parses() {
+        // As BLNK-Tracker-Water #101's reviewer answered, and as a reviewer
+        // module of a project's own still answers.
+        let old = r#"{"verdict":"changes","head_sha":"350965b7de","criteria":["Tap-only permissions unmet: Shared/Health/HealthSync.swift:112"],"summary":"s","items":["Shared/Health/HealthSync.swift:103-121: require a local opt-in"]}"#;
+        let verdict: Verdict = serde_json::from_str(old).unwrap();
+        assert!(verdict.follow_ups.is_empty());
+        assert_eq!(verdict.items.len(), 1);
+        let older: Verdict = serde_json::from_str(r#"{"verdict":"approve","head_sha":"abc1234","summary":"s","items":[]}"#).unwrap();
+        assert!(older.criteria.is_empty() && older.follow_ups.is_empty());
+
+        let new = r#"{"verdict":"approve","head_sha":"abc1234","criteria":[],"summary":"s","items":[],"follow_ups":[{"title":"Opt in to Health locally","files":[{"path":"Shared/Health/HealthSync.swift","lines":"103-121"}],"problem":"p","fix":"f"}]}"#;
+        let verdict: Verdict = serde_json::from_str(new).unwrap();
+        assert_eq!(verdict.follow_ups[0].paths(), vec!["Shared/Health/HealthSync.swift"]);
+        // A misspelt field is still refused, so the reviewer is asked again.
+        assert!(serde_json::from_str::<Verdict>(&new.replace("follow_ups", "followups")).is_err());
+
+        // A run interrupted by an engine from before follow-ups picks up.
+        let progress = json!({
+            "names": ["develop", "verify", "review"], "index": 2, "used": {"local": 1, "github": 0, "syncs": 0}, "feedback": null,
+            "base_sha": "2f812dfe0a", "expected": "350965b7de", "head_sha": "350965b7de", "acceptance": null, "red": null,
+            "ids": [], "fixes": [], "pr": null, "merged": false, "dev": null, "dev_vendor": "claude", "dev_subject": null,
+            "first_subject": null, "dev_session": null, "earlier_review": serde_json::from_str::<Value>(old).unwrap(),
+            "ruling": null, "verify": "passed", "review": ["chatgpt", serde_json::from_str::<Value>(old).unwrap()]
+        });
+        let progress: Progress = serde_json::from_value(progress).unwrap();
+        assert!(progress.follow_ups.is_empty());
+        assert!(progress.review.unwrap().1.follow_ups.is_empty());
     }
 
     #[test]

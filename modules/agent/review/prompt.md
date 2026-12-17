@@ -45,6 +45,8 @@ The diff shows what changed, not what it affects. Read the code around it.
 2. For each function, type, property, stored key or accessibility ID the diff adds, changes or removes, search the repository for its other uses and check that each still works.
 3. Check that new code doesn't duplicate something the project already has.
 4. Before you list anything for a person to check, try to settle it from the code. Keep an item only when the code can't answer it, such as how something looks or feels on a device. A possible bug that reading the code can't rule out is a reason for `changes`, not an item.
+5. A criterion that keeps existing behaviour, with words such as "still", "keep" or "never", is met when this change doesn't make that behaviour worse. A gap in that behaviour that was there before this change doesn't make the criterion unmet.
+6. A gap that is already on `{{base}}`, in files outside the scope that this change doesn't touch, is not this change's to fix. The developer may not edit those files. Report it in `follow_ups` with the files and lines and a suggested fix, not in `items`, and don't let it decide the verdict. A file inside the scope, or one the diff touches, is never a follow-up.
 
 # Earlier review of this issue
 
@@ -66,8 +68,15 @@ Read any file you need for context.
 
 Reply with only the JSON object described by the output schema:
 
-- `verdict`: `approve` when every acceptance criterion is met and you found no bug. Otherwise `changes`. Ask for a change only when a criterion is unmet, there is a bug, or there may be one the code can't rule out. A matter of taste goes in `items` with `approve`.
+- `verdict`: `approve` when every acceptance criterion is met and you found no bug. Otherwise `changes`. Ask for a change only when a criterion is unmet, there is a bug, or there may be one the code can't rule out. A matter of taste goes in `items` with `approve`. A follow-up is never a reason for `changes`.
 - `head_sha`: the commit you reviewed, copied from above.
 - `criteria`: one entry per acceptance criterion, in the issue's order: the criterion in a few words, then `met at <file>:<line>`, or `unmet:` and why.
 - `summary`: your reasoning in two to five sentences.
 - `items`: for `changes`, one entry per requested change, each naming the file and what to do. For `approve`, things only a person on a device can check, or an empty list.
+- `follow_ups`: gaps already on `{{base}}`, in files outside the scope that the diff doesn't touch, or an empty list. One entry each:
+  - `title`: a short title for the issue it becomes.
+  - `files`: each file as `path` from the repository root, with its `lines`, such as `103-121, 151-155`.
+  - `problem`: what is wrong and how it shows.
+  - `fix`: what to change.
+
+  The engine checks each one. A follow-up that names a file inside the scope, a file the diff touches, or a file `{{base}}` doesn't have comes back to the developer as a change. The others are filed as issues of their own and don't hold this issue back.

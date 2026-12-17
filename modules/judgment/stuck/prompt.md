@@ -34,6 +34,8 @@ Attempt {{attempt}} stopped at the `{{failed_step}}` step:
 
 {{review}}
 
+Follow-ups, when the verdict lists any, are gaps the review found already on the base branch, in files outside this issue's scope. The engine files each one as an issue of its own, and none holds this issue back. Don't escalate only for a follow-up.
+
 ## Earlier attempts and decisions
 
 {{earlier}}

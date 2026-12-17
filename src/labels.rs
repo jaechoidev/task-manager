@@ -17,6 +17,10 @@ pub struct LabelDef {
 pub const FACTORY: &str = "factory";
 /// On a person-made issue that went into a factory plan, so it isn't collected twice.
 pub const COLLECTED: &str = "collected";
+/// On an issue the engine filed for a problem a review found already on the
+/// base branch, outside the reviewed issue's scope. It carries no factory
+/// marker, so it is collected into a plan like an issue a person filed.
+pub const FOLLOW_UP: &str = "follow-up";
 
 pub const LABELS: &[LabelDef] = &[
     LabelDef { name: "today", color: "0e8a16", description: "Picked for the task manager to run", plan: false },
@@ -24,6 +28,7 @@ pub const LABELS: &[LabelDef] = &[
     LabelDef { name: "blocked", color: "d73a4a", description: "Waiting for a human decision", plan: false },
     LabelDef { name: FACTORY, color: "006b75", description: "Made by factory", plan: false },
     LabelDef { name: COLLECTED, color: "c5def5", description: "Collected into a factory plan", plan: false },
+    LabelDef { name: FOLLOW_UP, color: "f9d0c4", description: "Found by a factory review, already on the base branch", plan: false },
     LabelDef { name: "needs-sim", color: "5319e7", description: "Needs the iOS simulator lock", plan: true },
     LabelDef { name: "needs-research", color: "1d76db", description: "Research runs before development", plan: true },
     LabelDef { name: "size:S", color: "c2e0c6", description: "Small change", plan: true },
@@ -54,7 +59,7 @@ pub fn is_state_label(name: &str) -> bool {
 
 /// True for the labels factory sets to mark where an issue came from.
 pub fn is_marker_label(name: &str) -> bool {
-    name == FACTORY || name == COLLECTED
+    name == FACTORY || name == COLLECTED || name == FOLLOW_UP
 }
 
 pub fn plan_label_names() -> Vec<&'static str> {
@@ -66,13 +71,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn factory_and_collected_are_labels_a_plan_cannot_set() {
-        for name in [FACTORY, COLLECTED] {
+    fn factory_collected_and_follow_up_are_labels_a_plan_cannot_set() {
+        for name in [FACTORY, COLLECTED, FOLLOW_UP] {
             assert!(LABELS.iter().any(|l| l.name == name), "{name} is not in LABELS");
             assert!(!is_plan_label(name), "{name} is a plan label");
             assert!(is_marker_label(name), "{name} is not a marker label");
         }
-        assert_eq!((FACTORY, COLLECTED), ("factory", "collected"));
+        assert_eq!((FACTORY, COLLECTED, FOLLOW_UP), ("factory", "collected", "follow-up"));
         assert!(!is_marker_label("today"));
         assert!(!is_marker_label("size:S"));
     }
