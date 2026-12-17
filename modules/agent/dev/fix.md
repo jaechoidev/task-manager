@@ -49,8 +49,11 @@ If a flow assumes something the acceptance criteria don't require, or can't work
 - Never create or edit a file in `.maestro/`.
 - Do not run `git add`, `git commit`, `git push` or any command that changes branches. The engine commits your fix after you finish.
 - Do not edit project files outside the scope, including the Xcode project.
-- You may run `./verify.sh`. If the sandbox blocks it, set `verify_ran` to `blocked` and carry on.
 - If you believe the failure is wrong and nothing should change, change nothing and explain why in `notes`. The run then stops for a person to look.
+
+# Checking your work
+
+{{self_check}}
 
 # Your final message
 

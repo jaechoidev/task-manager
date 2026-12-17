@@ -148,6 +148,25 @@ pub fn acquire_slot(home: &Path, name: &str, size: u32, who: Option<&Who>, on_wa
     }
 }
 
+/// As `acquire_slot`, but waits only until `deadline`, and no longer once
+/// `give_up` says so. `None` when no slot came free by then.
+pub fn acquire_slot_until(home: &Path, name: &str, size: u32, who: Option<&Who>, deadline: std::time::Instant, give_up: &dyn Fn() -> bool, on_wait: &dyn Fn()) -> Result<Option<(Held, u32)>> {
+    let mut waited = false;
+    loop {
+        if let Some(found) = try_slot(home, name, size, who, &[])? {
+            return Ok(Some(found));
+        }
+        if std::time::Instant::now() >= deadline || give_up() {
+            return Ok(None);
+        }
+        if !waited {
+            on_wait();
+            waited = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
 /// Takes one free slot of a pool of `size` that is not in `taken`, the slots
 /// this caller already holds. `None` at once when there is none.
 ///
@@ -230,6 +249,31 @@ mod tests {
         // Each extra slot says who has it, like the first.
         let slots: Vec<u32> = holders(&home).iter().map(|h| h.slot).collect();
         assert_eq!(slots, vec![1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_wait_with_a_deadline_gives_up_and_takes_a_slot_that_comes_free() {
+        let home = std::env::temp_dir().join(format!("factory-lock-until-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let soon = || std::time::Instant::now() + std::time::Duration::from_millis(400);
+        // A free slot is taken at once, deadline or not.
+        let (first, one) = acquire_slot_until(&home, "simulator", 1, None, std::time::Instant::now(), &|| true, &|| panic!("a free pool should not wait")).unwrap().unwrap();
+        assert_eq!(one, 1);
+        // While it is held, the wait ends at the deadline, or sooner when told to give up.
+        let started = std::time::Instant::now();
+        assert!(acquire_slot_until(&home, "simulator", 1, None, soon(), &|| false, &|| {}).unwrap().is_none());
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        assert!(acquire_slot_until(&home, "simulator", 1, None, started + std::time::Duration::from_secs(30), &|| true, &|| {}).unwrap().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // A slot let go during the wait is taken.
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| acquire_slot_until(&home, "simulator", 1, None, std::time::Instant::now() + std::time::Duration::from_secs(30), &|| false, &|| {}).unwrap().map(|(_, slot)| slot));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(first);
+            assert_eq!(waiter.join().unwrap(), Some(1));
+        });
         let _ = std::fs::remove_dir_all(&home);
     }
 

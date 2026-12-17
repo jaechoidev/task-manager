@@ -198,6 +198,8 @@ n=$(( $(cat "$STUB_DIR/codex.count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$STUB_DIR/codex.count"
 rmdir "$STUB_DIR/codex.lock"
 echo "$*" > "$STUB_DIR/codex.args.$n"
+# The same, one argument to a line, for the self-check's MCP client.
+printf '%s\n' "$@" > "$STUB_DIR/codex.argv.$n"
 cat > "$STUB_DIR/codex.prompt.$n"
 out=""; model=""; prev=""
 for arg in "$@"; do [ "$prev" = "-o" ] && out="$arg"; [ "$prev" = "-m" ] && model="$arg"; prev="$arg"; done
@@ -333,6 +335,33 @@ case "$STUB_DEV" in
       request='"a.yaml: drop the last assertion, the criteria do not ask for it"'
     else
       echo "// meets the flow as written" >> Sources/A.swift
+    fi ;;
+  self-checks)
+    # Checks its work before it hands over, through the engine's MCP
+    # server: the first try fails the check, and the fix passes it. Each
+    # answer is kept, one JSON line to a check.
+    if [ "$n" = 1 ]; then
+      printf 'let a = 1\n' > Sources/A.swift
+      mcp-call "$STUB_DIR/codex.argv.$n" '{}' >> "$STUB_DIR/checks"
+      printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+      mcp-call "$STUB_DIR/codex.argv.$n" '{"flows":["a.yaml"]}' >> "$STUB_DIR/checks"
+    else
+      echo "// round $n" >> Sources/A.swift
+    fi ;;
+  self-checks-past-the-cap)
+    # Asks four times in one call, each time through a server of its own.
+    printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+    if [ "$n" = 1 ]; then
+      for _ in 1 2 3 4; do mcp-call "$STUB_DIR/codex.argv.$n" '{"flows":[]}' >> "$STUB_DIR/checks"; done
+    fi ;;
+  self-check-outside-scope)
+    # Asks for a check with a file outside the scope, then without it.
+    printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+    if [ "$n" = 1 ]; then
+      echo "exit 0" >> verify.sh
+      mcp-call "$STUB_DIR/codex.argv.$n" '{}' >> "$STUB_DIR/checks"
+      git checkout -- verify.sh
+      mcp-call "$STUB_DIR/codex.argv.$n" '{"flows":["nope.yaml"]}' >> "$STUB_DIR/checks"
     fi ;;
 esac
 echo '{"thread_id":"stub-session"}'
@@ -594,6 +623,46 @@ echo "Sources/A.swift lacks the FIXED marker"
 exit 1
 "#;
 
+const MCP_CALL: &str = r#"#!/usr/bin/env python3
+# Stands in for Codex's side of MCP, as a developer that asks for one
+# self-check. Reads the engine's server from Codex's -c arguments (argv[1]
+# holds them, one to a line), starts it, says hello, checks it offers the
+# tool, calls it with the arguments in argv[2], and prints the result.
+import json, subprocess, sys
+
+config = {}
+lines = open(sys.argv[1]).read().split("\n")
+for i, arg in enumerate(lines[:-1]):
+    if arg == "-c" and lines[i + 1].startswith("mcp_servers.factory."):
+        key, value = lines[i + 1][len("mcp_servers.factory."):].split("=", 1)
+        config[key] = json.loads(value)
+server = subprocess.Popen([config["command"]] + config["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+def send(message):
+    server.stdin.write(json.dumps(message) + "\n")
+    server.stdin.flush()
+
+def receive(number):
+    while True:
+        line = server.stdout.readline()
+        if not line:
+            sys.exit("the server ended")
+        message = json.loads(line)
+        if message.get("id") == number:
+            return message
+
+send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "stub", "version": "1"}}})
+receive(0)
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+send({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+tools = receive(1)["result"]["tools"]
+assert [tool["name"] for tool in tools] == ["self_check"], tools
+send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "self_check", "arguments": json.loads(sys.argv[2])}})
+print(json.dumps(receive(2)["result"]), flush=True)
+server.stdin.close()
+server.wait()
+"#;
+
 const ISSUE_WITH_FLOW: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"The element can be tapped\"],\"flows\":[{\"file\":\"a.yaml\",\"new\":true}],\"accessibility_ids\":[\"a.b\"]} -->\n\nAdd the element.\n";
 
 const WORKFLOW_WITH_ACCEPTANCE: &str = "workflow:
@@ -651,7 +720,7 @@ impl Trial {
             fs::create_dir_all(trial.dir.join(sub)).unwrap();
         }
         fs::write(trial.dir.join("gitconfig"), "[user]\n\tname = Trial\n\temail = trial@example.invalid\n").unwrap();
-        for (file, text) in [("gh", GH), ("codex", CODEX), ("claude", CLAUDE)] {
+        for (file, text) in [("gh", GH), ("codex", CODEX), ("claude", CLAUDE), ("mcp-call", MCP_CALL)] {
             executable(&trial.dir.join("bin").join(file), text);
         }
         let issue = serde_json::json!({ "number": 7, "state": "open", "title": "Add the file", "body": issue_body });
@@ -1487,6 +1556,107 @@ fn flows_trial(name: &str, workflow: &str, issue: &str, flows: &[&str]) -> Trial
 /// has no arguments.
 fn round_lines(trial: &Trial) -> Vec<String> {
     trial.stub("verify.args").lines().filter(|line| line.starts_with("--only")).map(str::to_string).collect()
+}
+
+/// What the developer's self-checks answered, oldest first.
+fn checks(trial: &Trial) -> Vec<serde_json::Value> {
+    trial.stub("checks").lines().map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("not an answer: {e}: {line}"))).collect()
+}
+
+fn answer_text(answer: &serde_json::Value) -> &str {
+    answer["content"][0]["text"].as_str().unwrap_or("")
+}
+
+/// A stand-in's file, a line for each time it was written to, blank ones too.
+fn stub_lines(trial: &Trial, file: &str) -> Vec<String> {
+    fs::read_to_string(trial.dir.join("stub").join(file)).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+/// The one run folder of issue 7.
+fn run_folder(trial: &Trial) -> PathBuf {
+    let runs: Vec<PathBuf> = fs::read_dir(trial.dir.join("home/runs/o__r/issue-7")).unwrap().flatten().map(|entry| entry.path()).collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs[0].clone()
+}
+
+#[test]
+fn a_developer_that_checks_its_own_work_hands_over_what_passes_verify() {
+    let trial = full_run_trial("self-check");
+    let (output, text) = trial.run("self-checks", "approve");
+    assert!(output.status.success(), "{text}");
+    // One develop call, no fix round: the round passed verify the first time.
+    assert_eq!(trial.stub("codex.count"), "1", "{text}");
+    assert!(!text.contains("fix round"), "{text}");
+    assert_eq!(trial.commits(), vec!["feat(a): attempt 1"]);
+
+    // The call could ask, and its sandbox stayed as it was.
+    let args = trial.stub("codex.args.1");
+    assert!(args.contains("--sandbox workspace-write") && args.contains("mcp_servers.factory.command="), "{args}");
+    let prompt = trial.stub("codex.prompt.1");
+    assert!(prompt.contains("Call the `self_check` tool") && prompt.contains("at most 3 times") && prompt.contains("`.maestro/a.yaml`"), "{prompt}");
+
+    // Its first check failed with verify's own words, and its second, after
+    // the fix, passed. Each ran the verify step's command on the issue's flow.
+    let answers = checks(&trial);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    let (first, second) = (answer_text(&answers[0]), answer_text(&answers[1]));
+    assert_eq!((&answers[0]["isError"], &answers[1]["isError"]), (&serde_json::json!(false), &serde_json::json!(false)));
+    assert!(first.starts_with("Self-check 1 of 3 failed") && first.contains("Sources/A.swift lacks the FIXED marker") && first.contains("You have 2 self-checks left"), "{first}");
+    assert!(second.starts_with("Self-check 2 of 3 passed") && second.contains("`./verify.sh --only '.maestro/a.yaml'` exited 0") && second.contains("You have 1 self-check left"), "{second}");
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml"; 3], "{text}");
+    // Each check held this Mac's simulator, and had no flows runner that
+    // could send its flows to a lent Mac. Only the full run had one.
+    assert_eq!(stub_lines(&trial, "verify.slots"), ["1", "1", "1", "1"]);
+    assert_eq!(stub_lines(&trial, "verify.runner"), ["", "", "", "runner"]);
+
+    // One line per check in the run's log, its output next to the call's
+    // files, and a row of its own in the steps table.
+    assert!(text.contains("develop: self-check 1 of 3 failed in") && text.contains("develop: self-check 2 of 3 passed in"), "{text}");
+    let folder = run_folder(&trial);
+    let failed = fs::read_to_string(folder.join("01-develop-1.self-check-1.stdout.log")).unwrap();
+    assert!(failed.contains("lacks the FIXED marker"), "{failed}");
+    assert!(folder.join("01-develop-1.self-check-2.stderr.log").exists());
+    let rows: Vec<serde_json::Value> = trial.log().lines().map(|line| serde_json::from_str(line).unwrap()).filter(|row: &serde_json::Value| row["step"] == "self-check").collect();
+    let rows: Vec<(String, String, u64, bool)> = rows.iter().map(|row| (row["verdict"].as_str().unwrap().to_string(), row["module"].as_str().unwrap().to_string(), row["attempt"].as_u64().unwrap(), row["vendor"].is_null())).collect();
+    assert_eq!(rows, [("fail".to_string(), "check/verify-flows".to_string(), 1, true), ("pass".to_string(), "check/verify-flows".to_string(), 2, true)]);
+}
+
+#[test]
+fn a_fourth_self_check_in_one_call_is_refused() {
+    let trial = full_run_trial("self-check-cap");
+    let (output, text) = trial.run("self-checks-past-the-cap", "approve");
+    assert!(output.status.success(), "{text}");
+    let answers = checks(&trial);
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    for (n, answer) in answers.iter().take(3).enumerate() {
+        let said = answer_text(answer);
+        assert!(said.starts_with(&format!("Self-check {} of 3 passed", n + 1)) && answer["isError"] == false, "{said}");
+        // An empty list of flows only builds and runs the unit tests.
+        assert!(said.contains("`./verify.sh --only ` exited 0"), "{said}");
+    }
+    let fourth = answer_text(&answers[3]);
+    assert!(answers[3]["isError"] == true && fourth.contains("The cap is reached") && fourth.contains("did not run"), "{fourth}");
+    assert!(text.contains("develop: self-check refused, the cap of 3 is reached"), "{text}");
+    // Three checks ran, then the step's own verify and the full run.
+    assert_eq!(stub_lines(&trial, "verify.args"), ["--only", "--only", "--only", "--only .maestro/a.yaml", ""], "{text}");
+}
+
+#[test]
+fn a_self_check_runs_only_a_change_the_engine_would_accept() {
+    let trial = full_run_trial("self-check-scope");
+    let (output, text) = trial.run("self-check-outside-scope", "approve");
+    assert!(output.status.success(), "{text}");
+    let answers = checks(&trial);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    // An edited verify.sh is outside the scope, so nothing ran it.
+    let outside = answer_text(&answers[0]);
+    assert!(answers[0]["isError"] == true && outside.contains("outside the issue's scope: verify.sh") && outside.contains("does not count"), "{outside}");
+    // A flow that is not the issue's is never put on a command line.
+    let unknown = answer_text(&answers[1]);
+    assert!(answers[1]["isError"] == true && unknown.contains("`nope.yaml` is not among this issue's flows") && unknown.contains("`.maestro/a.yaml`"), "{unknown}");
+    // Only the step's own verify and the full run ran verify.sh.
+    assert_eq!(stub_lines(&trial, "verify.args"), ["--only .maestro/a.yaml", ""], "{text}");
+    assert!(!trial.log().contains("\"step\":\"self-check\""));
 }
 
 #[test]

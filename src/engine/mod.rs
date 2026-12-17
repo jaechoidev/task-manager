@@ -29,6 +29,7 @@ pub mod qualify;
 pub mod queue;
 pub mod remote;
 pub mod rounds;
+pub mod self_check;
 pub mod shards;
 pub mod service;
 pub mod state;
@@ -316,6 +317,10 @@ struct Run<'a> {
     /// Whether a check runs only the issue's flows, so a full run's failed
     /// flows have rounds to join.
     scoped_rounds: bool,
+    /// What a developer's self-check runs: the workflow's check of the
+    /// issue's flows. None when it has none, and then the developer is
+    /// offered no self-check.
+    self_check_step: Option<Step>,
     /// The device the issue's label picked: its kind of acceptance test, its
     /// simulators and the folder its flows are in.
     device: DeviceInfo,
@@ -558,6 +563,21 @@ fn device_line(device: &DeviceInfo) -> String {
         None => "no simulator",
     };
     format!("{} ({}, {runs_on})", device.name, device.acceptance.as_str())
+}
+
+/// What a command is told about the slots it holds of the pool `name`, the
+/// first one first: `FACTORY_SLOT_SIMULATOR=2`, and for simulators the list
+/// too, `FACTORY_SLOT_SIMULATORS=2,3`.
+fn slot_env(name: &str, slots: &[u32]) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if name == "simulator" {
+        env.push(("FACTORY_SLOT_SIMULATORS".to_string(), slots.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
+    }
+    if let Some(first) = slots.first() {
+        let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+        env.push((format!("FACTORY_SLOT_{key}"), first.to_string()));
+    }
+    env
 }
 
 impl Run<'_> {
@@ -914,7 +934,9 @@ impl Run<'_> {
                 None => None,
             };
             self.store.set_stage(&self.repo, self.issue.number, name, "running", None)?;
-            let reply = agent::call(&agent::Call {
+            // The developer may ask the engine to check its work during the call.
+            let checks = self.self_check_for(step, &by, &stem, timeout)?;
+            let call = agent::Call {
                 runner: &by.runner,
                 access,
                 cwd: &self.worktree,
@@ -925,7 +947,12 @@ impl Run<'_> {
                 timeout,
                 resume: continued,
                 web: step.def.web.unwrap_or(false),
-            })?;
+                self_check: checks.as_ref().map(|(server, _)| server),
+            };
+            let reply = match &checks {
+                Some((_, check)) => self.call_with_self_checks(name, &call, check)?,
+                None => agent::call(&call)?,
+            };
             drop(slot);
             // What the call said about its plan is kept for every run on
             // this machine. Where the provider has a report of its own to
@@ -1282,6 +1309,7 @@ impl Run<'_> {
     /// developer continues its session and is told what failed.
     fn develop(&mut self, index: usize, step: &Step, feedback: Option<&Feedback>) -> Result<Outcome> {
         let mut values = self.issue_values();
+        values.push(("self_check", self.self_check_note()));
         // A flow change request turned down while the code went on. The
         // round after it says so once, so the developer doesn't ask again.
         let rejection = self.rejection.take();
@@ -1596,7 +1624,6 @@ impl Run<'_> {
                     held.push(extra);
                     slots.push(slot);
                 }
-                env.push(("FACTORY_SLOT_SIMULATORS".into(), slots.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
             }
             if slots.len() > 1 {
                 let list = slots.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
@@ -1604,8 +1631,7 @@ impl Run<'_> {
             } else if size > 1 {
                 println!("  {}: has {name} {slot} of {size}", step.name);
             }
-            let key: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
-            env.push((format!("FACTORY_SLOT_{key}"), slot.to_string()));
+            env.extend(slot_env(name, &slots));
         }
         if !wanted.is_empty() {
             self.store.set_stage(&self.repo, self.issue.number, &step.name, "running", None)?;
@@ -2606,6 +2632,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         dev_step: steps.get(dev_index).cloned(),
         verify_plan: workflow::verify_plan(&steps),
         scoped_rounds: steps.iter().any(|s| s.def.runs_issue_flows()),
+        self_check_step: steps.iter().find(|s| s.def.runs_issue_flows()).cloned(),
         device: device.clone(),
         devices: devices.clone(),
         repo: repo.clone(),
@@ -3167,5 +3194,13 @@ mod tests {
     fn templates_are_filled() {
         let out = render("#{{number}} {{title}} / {{number}}", &[("number", "4"), ("title", "Shell")]);
         assert_eq!(out, "#4 Shell / 4");
+    }
+
+    #[test]
+    fn a_command_is_told_which_slots_it_holds() {
+        let env = |name: &str, slots: &[u32]| slot_env(name, slots).into_iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>();
+        assert_eq!(env("simulator", &[2]), ["FACTORY_SLOT_SIMULATORS=2", "FACTORY_SLOT_SIMULATOR=2"]);
+        assert_eq!(env("simulator", &[1, 3]), ["FACTORY_SLOT_SIMULATORS=1,3", "FACTORY_SLOT_SIMULATOR=1"]);
+        assert_eq!(env("ios-device", &[1]), ["FACTORY_SLOT_IOS_DEVICE=1"]);
     }
 }
