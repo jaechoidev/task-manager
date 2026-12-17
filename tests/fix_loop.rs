@@ -2875,6 +2875,165 @@ fn kept_flows_never_leave_the_next_developer_in_the_writers_family() {
     assert_eq!(red_runs(&trial), 2);
 }
 
+/// Acceptance, red, develop, verify and review with no fix round and no
+/// judgment, so a review that asks for changes leaves the issue for a
+/// person. With `github`, a run goes on to GitHub and merges.
+fn retried_workflow(github: bool) -> String {
+    let github = if github { "github:\n  review_check: review\n" } else { "" };
+    format!("{WORKFLOW_WITH_ACCEPTANCE}{github}limits:\n  fix_rounds: 0\n  github_fix_rounds: 0\n")
+}
+
+/// The developer and the reviewer of a run and of the retry after it: the
+/// first review asks for changes, and every later one approves.
+const RETRIED: [(&str, &str); 2] = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "changes-first-review")];
+
+/// Runs issue 7 until its review asks for changes and it waits for a
+/// person, as BLNK-Tracker-Water #101 did, with its flows written and red.
+/// Returns that run's id.
+fn blocked_at_review(trial: &Trial) -> String {
+    let (output, text) = trial.factory(&[], &RETRIED);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("FAILED at review"), "{text}");
+    let runs: Vec<String> = fs::read_dir(trial.dir.join("home/runs/o__r/issue-7")).unwrap().flatten().map(|run| run.file_name().to_string_lossy().to_string()).collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs[0].clone()
+}
+
+/// The commit `refs/factory/flows/7` names in the project's checkout, or
+/// nothing when it is not there.
+fn saved_flows(trial: &Trial) -> String {
+    trial.git(&trial.dir.join("repo"), &["for-each-ref", "--format=%(objectname)", "refs/factory/flows/7"])
+}
+
+/// Another issue merges into dev on GitHub.
+fn move_dev(trial: &Trial) {
+    let elsewhere = trial.dir.join("stub/elsewhere");
+    trial.git(&trial.dir, &["clone", "--quiet", trial.dir.join("origin.git").to_str().unwrap(), elsewhere.to_str().unwrap()]);
+    fs::write(elsewhere.join("Other.txt"), "from another issue\n").unwrap();
+    trial.git(&elsewhere, &["add", "-A"]);
+    trial.git(&elsewhere, &["commit", "--quiet", "-m", "feat: another issue"]);
+    trial.git(&elsewhere, &["push", "--quiet", "origin", "dev"]);
+}
+
+#[test]
+fn a_persons_retry_after_a_review_failure_keeps_the_flows_and_skips_acceptance_and_red() {
+    let trial = Trial::build("retry-keeps", &retried_workflow(false), ISSUE_WITH_FLOW);
+    let first = blocked_at_review(&trial);
+    // The run saved its acceptance commit where the retry's cleanup leaves it.
+    let repo = trial.dir.join("repo");
+    let saved = saved_flows(&trial);
+    assert_eq!(trial.git(&repo, &["log", "-1", "--format=%s", &saved]), "test(acceptance): flows for #7");
+
+    let (output, text) = trial.cli(&["retry", "7"], &RETRIED);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("retry: keeps the acceptance flows of run {first} (contract unchanged), unless they no longer apply on the new base")), "{text}");
+    assert!(text.contains("acceptance: kept the flows from the run before the retry (contract unchanged, base unchanged, red skipped)"), "{text}");
+    assert!(text.contains("red: skipped, the kept flows failed on this same base in the run before the retry"), "{text}");
+    assert!(text.contains("PASSED every step"), "{text}");
+    // One acceptance call and one red check, across both runs.
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview\nreview");
+    assert_eq!(red_runs(&trial), 1);
+    // The engine committed the flows again, and the new developer built on them.
+    assert_eq!(trial.commits(), vec!["test(acceptance): flows for #7", "feat(a): attempt 2"]);
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert!(trial.git(&worktree, &["log", "-1", "--format=%b", "HEAD~1"]).contains(&format!("Kept from run {first}, where they were {}.", &saved[..10])));
+    assert!(trial.stub("codex.prompt.2").contains("the element must be tappable"), "the writer's notes still reach the developer");
+    let log = trial.log();
+    let reused: Vec<&str> = log.lines().filter(|line| line.contains("\"verdict\":\"reused\"")).collect();
+    assert_eq!(reused.len(), 2, "{log}");
+    // The saved flows are now the new commit, and were never pushed.
+    assert_eq!(saved_flows(&trial), trial.git(&worktree, &["rev-parse", "HEAD~1"]));
+    assert!(trial.git(&trial.dir.join("origin.git"), &["for-each-ref", "refs/factory"]).is_empty());
+}
+
+#[test]
+fn a_persons_retry_runs_red_again_on_the_kept_flows_when_dev_moved() {
+    let trial = Trial::build("retry-moved", &retried_workflow(true), ISSUE_WITH_FLOW);
+    let first = blocked_at_review(&trial);
+    move_dev(&trial);
+
+    let (output, text) = trial.cli(&["retry", "7"], &RETRIED);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("retry: keeps the acceptance flows of run {first}")), "{text}");
+    let dev = trial.git(&trial.dir.join("origin.git"), &["rev-parse", "dev"]);
+    assert!(text.contains(&format!("from dev at {}", &dev[..10])), "{text}");
+    assert!(text.contains("acceptance: kept the flows from the run before the retry (contract unchanged, red again since dev moved)"), "{text}");
+    assert!(text.contains("red: skipped, it already ran on the kept flows, at the acceptance step"), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // Written once, checked on each base.
+    assert_eq!(acceptance_calls(&trial, "claude"), 1);
+    assert_eq!(red_runs(&trial), 2);
+    // Merged: the saved flows are gone with the branch and the worktree.
+    assert_eq!(saved_flows(&trial), "");
+}
+
+#[test]
+fn a_persons_retry_writes_the_flows_again_when_the_issue_changed() {
+    let trial = Trial::build("retry-changed", &retried_workflow(false), ISSUE_WITH_FLOW);
+    let first = blocked_at_review(&trial);
+    // A person sharpens a criterion on GitHub before retrying.
+    let file = trial.dir.join("stub/issue.json");
+    let mut issue: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    issue["body"] = serde_json::json!(ISSUE_WITH_FLOW.replace("The element can be tapped", "The element can be tapped twice"));
+    fs::write(&file, issue.to_string()).unwrap();
+
+    let (output, text) = trial.cli(&["retry", "7"], &RETRIED);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("retry: writes the acceptance flows again, not those of run {first}: the issue changed since they were written")), "{text}");
+    assert!(text.contains("acceptance: could not keep the flows from the run before the retry: the issue changed since they were written. Writing them again"), "{text}");
+    assert_eq!(trial.stub("claude.roles"), "acceptance\nreview\nacceptance\nreview");
+    assert_eq!(red_runs(&trial), 2);
+    assert!(!trial.log().contains("\"verdict\":\"reused\""));
+}
+
+#[test]
+fn retry_fresh_writes_the_flows_again() {
+    let trial = Trial::build("retry-fresh", &retried_workflow(false), ISSUE_WITH_FLOW);
+    blocked_at_review(&trial);
+    let (output, text) = trial.cli(&["retry", "7", "--fresh"], &RETRIED);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("retry: writes the acceptance flows again (--fresh)"), "{text}");
+    assert!(!text.contains("could not keep the flows") && !text.contains("kept the flows"), "{text}");
+    assert_eq!(acceptance_calls(&trial, "claude"), 2);
+    assert_eq!(red_runs(&trial), 2);
+    // The new flows are what is saved now.
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert_eq!(saved_flows(&trial), trial.git(&worktree, &["rev-parse", "HEAD~1"]));
+}
+
+#[test]
+fn a_retry_whose_saved_commit_is_gone_writes_the_flows_again() {
+    let trial = Trial::build("retry-missing", &retried_workflow(false), ISSUE_WITH_FLOW);
+    let first = blocked_at_review(&trial);
+    trial.git(&trial.dir.join("repo"), &["update-ref", "-d", "refs/factory/flows/7"]);
+
+    let (output, text) = trial.cli(&["retry", "7"], &RETRIED);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("retry: writes the acceptance flows again, not those of run {first}: their saved commit refs/factory/flows/7 is missing")), "{text}");
+    assert!(text.contains("acceptance: could not keep the flows from the run before the retry: their saved commit refs/factory/flows/7 is missing. Writing them again"), "{text}");
+    assert_eq!(acceptance_calls(&trial, "claude"), 2);
+    assert_eq!(red_runs(&trial), 2);
+}
+
+#[test]
+fn drop_removes_the_saved_flows_so_a_later_retry_writes_them_again() {
+    let trial = Trial::build("retry-drop", &retried_workflow(false), ISSUE_WITH_FLOW);
+    let first = blocked_at_review(&trial);
+    assert_ne!(saved_flows(&trial), "");
+
+    let (output, text) = trial.cli(&["drop", "7"], &[]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("removed the saved acceptance flows refs/factory/flows/7"), "{text}");
+    assert_eq!(saved_flows(&trial), "");
+    // Its run files stay, and still say which flows it wrote.
+    assert!(trial.dir.join(format!("home/runs/o__r/issue-7/{first}/progress.json")).exists());
+
+    let (output, text) = trial.cli(&["retry", "7"], &RETRIED);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("their saved commit refs/factory/flows/7 is missing"), "{text}");
+    assert_eq!(acceptance_calls(&trial, "claude"), 2);
+}
+
 #[test]
 fn an_answer_off_the_menu_goes_to_a_person() {
     let trial = Trial::build("j-menu", &judged_workflow(0, 2), ISSUE_BODY);

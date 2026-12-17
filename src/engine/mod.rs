@@ -42,6 +42,7 @@ pub mod vault;
 pub mod workflow;
 
 use crate::gh;
+use crate::plan::create::{parse_marker, Marker};
 use anyhow::{anyhow, bail, Context, Result};
 use issue::Issue;
 use providers::Candidate;
@@ -79,6 +80,11 @@ pub struct RunOptions {
     /// Start over even when an earlier run left a branch and a pull request
     /// on GitHub: close that pull request and delete that branch first.
     pub take_over: bool,
+    /// A person's `factory retry`: the new attempt keeps the acceptance flows
+    /// of the issue's latest run when they still apply.
+    pub retry: bool,
+    /// With `retry`, write the acceptance flows again all the same.
+    pub fresh: bool,
 }
 
 /// The developer's final message.
@@ -131,6 +137,10 @@ struct Acceptance {
     vendor: String,
     sha: String,
     report: AcceptanceReport,
+    /// The `contract_hash` of the issue the flows were written for. None in
+    /// a run from before it was recorded, whose flows a retry never keeps.
+    #[serde(default)]
+    contract: Option<String>,
 }
 
 /// An attempt's acceptance flows, carried into the next attempt because they
@@ -140,6 +150,10 @@ struct Acceptance {
 struct KeptFlows {
     /// The attempt they come from.
     attempt: u32,
+    /// The run they come from, when a person's retry carried them over from
+    /// the issue's latest run. None for an attempt of the same run.
+    #[serde(default)]
+    run: Option<String>,
     /// What that attempt's acceptance step left, with the commit they are in.
     acceptance: Acceptance,
     /// Who made the writer's model. The next developer must still differ.
@@ -150,6 +164,16 @@ struct KeptFlows {
     /// The base commit the red check found them failing on, and what it said.
     /// None when the workflow has no red check.
     red: Option<(String, String)>,
+}
+
+impl KeptFlows {
+    /// Where they come from, as the log says it.
+    fn source(&self) -> String {
+        match &self.run {
+            Some(_) => "the run before the retry".to_string(),
+            None => format!("attempt {}", self.attempt),
+        }
+    }
 }
 
 /// How an attempt ended, as far as its acceptance flows go.
@@ -184,6 +208,132 @@ fn flows_stand(ending: &Ending) -> std::result::Result<(), String> {
         return Err("the judgment did not say they are not part of the problem".to_string());
     }
     Ok(())
+}
+
+/// Whether the developer asked for a flow change in an attempt, and whether
+/// the acceptance writer accepted one, from the attempt's last ruling and
+/// developer's report.
+fn flow_requests(ruling: Option<&(Ruling, Option<String>)>, dev: Option<&DevReport>) -> (bool, bool) {
+    let accepted = matches!(ruling, Some((_, Some(_))));
+    let asked = ruling.is_some() || dev.is_some_and(|d| d.flow_change_request.is_some());
+    (asked, accepted)
+}
+
+/// A stable hash of what an issue's acceptance flows are written from: the
+/// plan, key, scope, criteria, flows and accessibility IDs of the marker in
+/// its body. FNV-1a over their JSON, the same in every build and on every
+/// machine. Not a secret, only a way to see that the contract changed.
+fn contract_hash(marker: &Marker) -> String {
+    let parts = (&marker.plan, &marker.key, &marker.scope, &marker.accept, &marker.flows, &marker.accessibility_ids);
+    let text = serde_json::to_string(&parts).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Where the project's checkout keeps the latest acceptance commit of issue
+/// `number`, so that a person's retry still finds it once the branch and
+/// the worktree are gone. Never pushed: every push names the branch.
+fn flows_ref(number: u64) -> String {
+    format!("refs/factory/flows/{number}")
+}
+
+/// The commit saved for issue `number`, when the ref is there and the
+/// commit it names is in the checkout.
+fn saved_flows(repo_dir: &Path, number: u64) -> Option<String> {
+    git::git(repo_dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", flows_ref(number))]).ok()
+}
+
+/// Removes the saved acceptance commit of issue `number`, once the issue
+/// merged or was dropped. Whether there was one.
+fn forget_flows(repo_dir: &Path, number: u64) -> Result<bool> {
+    let name = flows_ref(number);
+    if git::git(repo_dir, &["rev-parse", "--verify", "--quiet", &name]).is_err() {
+        return Ok(false);
+    }
+    git::git(repo_dir, &["update-ref", "-d", &name])?;
+    Ok(true)
+}
+
+/// The issue's contract as it is on GitHub now. Unlike `issue::load`, it
+/// checks nothing else about the issue.
+fn contract_now(repo: &str, number: u64) -> Result<Marker> {
+    let value = gh::api("GET", &format!("repos/{repo}/issues/{number}"), None)?;
+    let body = value.get("body").and_then(Value::as_str).unwrap_or("");
+    parse_marker(body).ok_or_else(|| anyhow!("issue #{number} has no contract line"))
+}
+
+/// What a person's retry does with the acceptance flows of the issue's
+/// latest run.
+struct RetryFlows {
+    /// The flows the new attempt keeps, unless they no longer apply on its
+    /// base.
+    kept: Option<KeptFlows>,
+    /// Why the latest run's flows are written again, for the acceptance
+    /// step's log. None when it left none, or with `--fresh`.
+    refused: Option<String>,
+    /// What the retry says about it, in one line.
+    said: String,
+}
+
+/// What a person's retry of issue `number` does with the acceptance flows
+/// of its latest run, `run_id`, whose files are in `runs`. They are kept
+/// when nothing the engine recorded says they were the problem, by the rule
+/// of `flows_stand`, their commit is saved in `repo_dir`, and the issue's
+/// contract is the one they were written for. `fresh` has them written
+/// again all the same. `contract` reads the issue's marker as it is now. It
+/// may ask GitHub, so it is called last.
+fn retry_flows(repo_dir: &Path, runs: &Path, number: u64, run_id: Option<&str>, fresh: bool, contract: &dyn Fn() -> Result<Marker>) -> RetryFlows {
+    let none = || RetryFlows { kept: None, refused: None, said: "no acceptance flows to keep: the last run committed none".to_string() };
+    let Some(run_id) = run_id else { return none() };
+    let Some(progress) = std::fs::read_to_string(runs.join(run_id).join("progress.json")).ok().and_then(|text| serde_json::from_str::<Progress>(&text).ok()) else {
+        return none();
+    };
+    // Its own flows, or those an earlier attempt handed it that it had not
+    // reached its acceptance step to commit, as when research came first.
+    let earlier = match (progress.acceptance.clone(), progress.keep.clone()) {
+        (Some(acceptance), _) => KeptFlows {
+            attempt: 0,
+            run: None,
+            acceptance,
+            family: progress.acceptance_family.clone(),
+            ids: progress.ids.clone(),
+            red: progress.red.clone().map(|result| (progress.base_sha.clone(), result)),
+        },
+        (None, Some(keep)) => keep,
+        (None, None) => return none(),
+    };
+    if fresh {
+        return RetryFlows { kept: None, refused: None, said: "writes the acceptance flows again (--fresh)".to_string() };
+    }
+    let refuse = |why: String| RetryFlows { said: format!("writes the acceptance flows again, not those of run {run_id}: {why}"), refused: Some(why), kept: None };
+    let stopped_at = progress.names.get(progress.index).map(String::as_str).unwrap_or("the end");
+    let (asked, accepted) = flow_requests(progress.ruling.as_ref(), progress.dev.as_ref());
+    // A person asked for the retry, so no judgment has to clear the flows.
+    let ending = Ending { stopped_at, acceptance: progress.acceptance_step.as_deref().unwrap_or(""), red: progress.red_step.as_deref(), keep_flows: true, asked, accepted };
+    if let Err(why) = flows_stand(&ending) {
+        return refuse(why);
+    }
+    let Some(then) = earlier.acceptance.contract.clone() else {
+        return refuse("that run recorded no contract to compare the issue with".to_string());
+    };
+    match saved_flows(repo_dir, number) {
+        None => return refuse(format!("their saved commit {} is missing", flows_ref(number))),
+        Some(sha) if sha != earlier.acceptance.sha => return refuse(format!("{} holds another commit than theirs", flows_ref(number))),
+        Some(_) => {}
+    }
+    match contract() {
+        Err(e) => refuse(format!("the issue could not be read: {e:#}")),
+        Ok(marker) if contract_hash(&marker) != then => refuse("the issue changed since they were written".to_string()),
+        Ok(_) => RetryFlows {
+            said: format!("keeps the acceptance flows of run {run_id} (contract unchanged), unless they no longer apply on the new base"),
+            kept: Some(KeptFlows { run: Some(run_id.to_string()), ..earlier }),
+            refused: None,
+        },
+    }
 }
 
 /// The researcher's final message.
@@ -340,6 +490,12 @@ struct Progress {
     keep: Option<KeptFlows>,
     #[serde(default)]
     red_stands: Option<String>,
+    /// The names of the steps that write the flows and check that they
+    /// fail, so a person's retry can tell whether the run stopped there.
+    #[serde(default)]
+    acceptance_step: Option<String>,
+    #[serde(default)]
+    red_step: Option<String>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -504,6 +660,13 @@ struct Run<'a> {
     /// Why the red step need not run: the acceptance step kept flows whose
     /// red check stands for this base. What the red step logs.
     red_stands: Option<String>,
+    /// Why a person's retry could not keep the flows of the run before it.
+    /// The acceptance step says so before it asks for new ones.
+    flows_refused: Option<String>,
+    /// The workflow's step that writes the flows and its check that they
+    /// fail, by name, for `progress.json`.
+    acceptance_step: Option<String>,
+    red_step: Option<String>,
 }
 
 /// How merging the base branch in went.
@@ -854,6 +1017,8 @@ impl Run<'_> {
             flaky: self.flaky.clone(),
             keep: self.keep.clone(),
             red_stands: self.red_stands.clone(),
+            acceptance_step: self.acceptance_step.clone(),
+            red_step: self.red_step.clone(),
         };
         // Written whole or not at all, so a crash never leaves half a file.
         let file = self.run_dir.join("progress.json");
@@ -1344,6 +1509,8 @@ impl Run<'_> {
             if let Some(outcome) = self.keep_flows(index, step, red, kept)? {
                 return Ok(outcome);
             }
+        } else if let Some(why) = self.flows_refused.take() {
+            println!("  {}: could not keep the flows from the run before the retry: {why}. Writing them again", step.name);
         }
         let values = self.issue_values();
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1406,9 +1573,19 @@ impl Run<'_> {
         }
         self.ids = ids;
         self.expected = sha.clone();
+        self.save_flows(&sha);
         self.acceptance_family = Some(by.family.clone());
-        self.acceptance = Some(Acceptance { vendor: by.provider, sha, report });
+        self.acceptance = Some(Acceptance { vendor: by.provider, sha, report, contract: Some(contract_hash(&self.issue.marker)) });
         Ok(Outcome::Pass)
+    }
+
+    /// Points the issue's saved flows at `sha`, its newest acceptance commit,
+    /// so a person's retry finds it after the branch is gone. A failure
+    /// only means such a retry writes the flows again.
+    fn save_flows(&self, sha: &str) {
+        if let Err(e) = git::git(&self.repo_dir, &["update-ref", &flows_ref(self.issue.number), sha]) {
+            eprintln!("warning: could not save the acceptance flows for a retry: {e:#}");
+        }
     }
 
     /// Commits the flows an earlier attempt wrote, on this attempt's base, in
@@ -1417,16 +1594,28 @@ impl Run<'_> {
     /// no longer apply: the worktree is then as it was, and the flows are
     /// written again.
     fn keep_flows(&mut self, index: usize, step: &Step, red: Option<&Step>, kept: KeptFlows) -> Result<Option<Outcome>> {
-        let from = kept.attempt;
+        let from = kept.source();
+        let retried = kept.run.is_some();
         let before = self.expected.clone();
         let short = |sha: &str| sha[..sha.len().min(10)].to_string();
+        // Written for another contract, as when the issue changed before an
+        // interrupted run picked up.
+        if kept.acceptance.contract.as_deref().is_some_and(|then| then != contract_hash(&self.issue.marker)) {
+            return self.write_flows_again(step, &from, &before, "the issue changed since they were written");
+        }
+        // The developer must still come from another family than the writer.
+        if let (Some(family), Some(dev)) = (kept.family.as_deref(), self.dev_step.as_ref()) {
+            if !self.can_develop_apart(dev, &self.avoid_dev, family) {
+                return self.write_flows_again(step, &from, &before, &format!("{family} wrote them, and nobody from another family may develop next"));
+            }
+        }
         if let Err(conflicts) = git::pick(&self.worktree, &kept.acceptance.sha)? {
             let why = if conflicts.is_empty() {
                 format!("their commit {} could not be applied", short(&kept.acceptance.sha))
             } else {
                 format!("applying them conflicts with {} in {}", self.base, conflicts.join(", "))
             };
-            return self.write_flows_again(step, from, &before, &why);
+            return self.write_flows_again(step, &from, &before, &why);
         }
         // The same gates new flows pass: exactly the issue's new flow files,
         // plain Maestro, and IDs that are listed or in the code.
@@ -1436,48 +1625,60 @@ impl Run<'_> {
         changed.sort();
         wanted.sort();
         if changed != wanted {
-            return self.write_flows_again(step, from, &before, &format!("they change {changed:?}, and the issue adds {wanted:?}"));
+            return self.write_flows_again(step, &from, &before, &format!("they change {changed:?}, and the issue adds {wanted:?}"));
         }
         if let Some((_, problem)) = self.flow_problems(&new, &kept.ids)? {
-            return self.write_flows_again(step, from, &before, &problem);
+            return self.write_flows_again(step, &from, &before, &problem);
         }
         let subject = format!("test(acceptance): flows for #{}", self.issue.number);
-        let body = format!("Issue #{}\n\nKept from attempt {from}, where they were {}.", self.issue.number, short(&kept.acceptance.sha));
+        let origin = match &kept.run {
+            Some(run_id) => format!("run {run_id}"),
+            None => from.clone(),
+        };
+        let body = format!("Issue #{}\n\nKept from {origin}, where they were {}.", self.issue.number, short(&kept.acceptance.sha));
         let sha = git::commit_all(&self.worktree, &subject, &body)?;
         println!("  committed {} \"{subject}\": {}", short(&sha), new.join(", "));
         self.expected = sha.clone();
         self.ids = kept.ids;
         self.acceptance_family = kept.family;
-        self.acceptance = Some(Acceptance { sha, ..kept.acceptance });
+        self.acceptance = Some(Acceptance { sha: sha.clone(), ..kept.acceptance });
+        // A retry's flows were checked against the issue as it is now.
+        let contract = if retried { "contract unchanged, " } else { "" };
         match (red, kept.red) {
-            (None, _) => println!("  {}: kept the flows from attempt {from}", step.name),
+            (None, _) if retried => println!("  {}: kept the flows from {from} (contract unchanged)", step.name),
+            (None, _) => println!("  {}: kept the flows from {from}", step.name),
             // They already failed on this exact app.
             (Some(_), Some((base, result))) if base == self.base_sha => {
-                println!("  {}: kept the flows from attempt {from} (base unchanged, red skipped)", step.name);
+                println!("  {}: kept the flows from {from} ({contract}base unchanged, red skipped)", step.name);
                 self.red = Some(result);
-                self.red_stands = Some(format!("the kept flows failed on this same base in attempt {from}"));
+                self.red_stands = Some(format!("the kept flows failed on this same base in {from}"));
             }
             // They must still fail on the new base. Run here, so that a
             // failure can still fall back to writing them again.
             (Some(red), earlier) => {
                 let since = if earlier.is_some() { format!(" since {} moved", self.base) } else { String::new() };
-                println!("  {}: kept the flows from attempt {from}, red again{since}", step.name);
+                if retried {
+                    println!("  {}: kept the flows from {from} ({contract}red again{since})", step.name);
+                } else {
+                    println!("  {}: kept the flows from {from}, red again{since}", step.name);
+                }
                 let outcome = self.check(index, red)?;
                 if let Outcome::Rework(why) | Outcome::Stop(why) | Outcome::Again(why) = &outcome {
                     let why = format!("`{}` did not pass on them: {}", red.name, first_line(why));
-                    return self.write_flows_again(step, from, &before, &why);
+                    return self.write_flows_again(step, &from, &before, &why);
                 }
                 self.red_stands = Some(format!("it already ran on the kept flows, at the {} step", step.name));
             }
         }
+        self.save_flows(&sha);
         self.note(step, "reused")?;
         Ok(Some(Outcome::Pass))
     }
 
     /// Puts the worktree back to `before`, when kept flows no longer apply,
     /// and says why. None: the acceptance step writes the flows again.
-    fn write_flows_again(&mut self, step: &Step, from: u32, before: &str, why: &str) -> Result<Option<Outcome>> {
-        println!("  {}: could not keep the flows from attempt {from}: {why}. Writing them again", step.name);
+    fn write_flows_again(&mut self, step: &Step, from: &str, before: &str, why: &str) -> Result<Option<Outcome>> {
+        println!("  {}: could not keep the flows from {from}: {why}. Writing them again", step.name);
         git::git(&self.worktree, &["reset", "--quiet", "--hard", before])?;
         git::git(&self.worktree, &["clean", "--quiet", "-fd"])?;
         self.expected = before.to_string();
@@ -1501,9 +1702,7 @@ impl Run<'_> {
     /// Whether the developer asked for a flow change in this attempt, and
     /// whether the acceptance writer accepted one.
     fn flow_requests(&self) -> (bool, bool) {
-        let accepted = matches!(self.ruling, Some((_, Some(_))));
-        let asked = self.ruling.is_some() || self.dev.as_ref().is_some_and(|d| d.flow_change_request.is_some());
-        (asked, accepted)
+        flow_requests(self.ruling.as_ref(), self.dev.as_ref())
     }
 
     /// What the next attempt keeps of this one's flows, once a judgment
@@ -1524,6 +1723,7 @@ impl Run<'_> {
         }
         Some(Ok(KeptFlows {
             attempt,
+            run: None,
             acceptance,
             family: self.acceptance_family.clone(),
             ids: self.ids.clone(),
@@ -2918,13 +3118,24 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     let branch = format!("factory/issue-{}-{}", issue.number, issue.key);
     let worktree = home.join("worktrees").join(&name).join(format!("issue-{}", issue.number));
     let runs = home.join("runs").join(&name).join(format!("issue-{}", issue.number));
+    // A person's retry keeps the acceptance flows of the issue's latest run
+    // when they still apply, and says so before it takes anything down. Read
+    // before this run's own row replaces that run's.
+    let mut kept_flows: Option<KeptFlows> = None;
+    let mut flows_refused: Option<String> = None;
+    if opts.retry && has_acceptance && issue.marker.flows.iter().any(|flow| flow.new) {
+        let latest = store.issue(&repo, issue.number)?.map(|row| row.run_id);
+        let plan = retry_flows(&repo_dir, &runs, issue.number, latest.as_deref(), opts.fresh, &|| Ok(issue.marker.clone()));
+        println!("  retry: {}", plan.said);
+        kept_flows = plan.kept;
+        flows_refused = plan.refused;
+    }
     // One pass through this loop is one attempt at the issue. A judgment may
     // ask for another, which starts from nothing, except for the acceptance
     // flows when they were not the problem.
     let mut attempt = 1u32;
     let mut earlier: Vec<String> = Vec::new();
     let mut research_question: Option<String> = None;
-    let mut kept_flows: Option<KeptFlows> = None;
     let mut git_lock = Some(git_lock);
     loop {
     // An earlier run that was cut off, or stopped by hand, picks up where it
@@ -3053,6 +3264,9 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         flaky: Vec::new(),
         keep: kept_flows.take(),
         red_stands: None,
+        flows_refused: flows_refused.take(),
+        acceptance_step: acceptance_index.map(|i| steps[i].name.clone()),
+        red_step: red_index.map(|i| steps[i].name.clone()),
     };
 
     let start = match interrupted {
@@ -3241,11 +3455,14 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         eprintln!("warning: could not delete the branch {branch} on GitHub: {e}");
     }
     let cleanup = run.git_lock().and_then(|_held| {
-        git::git(&run.repo_dir, &["worktree", "remove", "--force", &worktree.display().to_string()])
-            .and_then(|_| git::git(&run.repo_dir, &["branch", "-D", &branch]))
+        let removed = git::git(&run.repo_dir, &["worktree", "remove", "--force", &worktree.display().to_string()])
+            .and_then(|_| git::git(&run.repo_dir, &["branch", "-D", &branch]));
+        // No retry follows a merge, so its saved flows go too.
+        forget_flows(&run.repo_dir, issue.number)?;
+        removed
     });
     if let Err(e) = cleanup {
-        eprintln!("warning: could not remove the worktree or its branch: {e:#}");
+        eprintln!("warning: could not remove the worktree, its branch or its saved flows: {e:#}");
     }
     println!("MERGED into {base}: {url}");
     return Ok(true);
@@ -3394,6 +3611,10 @@ pub fn drop_issue(repo_dir: &Path, number: u64) -> Result<bool> {
         println!("removed the worktree {}", worktree.display());
     }
     let _ = git::git(&repo_dir, &["branch", "-D", &branch]);
+    // A retry after a drop writes its flows again.
+    if forget_flows(&repo_dir, number)? {
+        println!("removed the saved acceptance flows {}", flows_ref(number));
+    }
     for label_name in ["today", "in-progress", "blocked"] {
         label(&repo, number, None, Some(label_name));
     }
@@ -3614,6 +3835,9 @@ mod tests {
         }"#;
         let progress: Progress = serde_json::from_str(old).unwrap();
         assert!(progress.keep.is_none() && progress.red_stands.is_none());
+        // Nor does it name its flow steps, or the contract its flows were written for.
+        assert!(progress.acceptance_step.is_none() && progress.red_step.is_none());
+        assert!(progress.acceptance.as_ref().is_some_and(|a| a.contract.is_none()));
         assert_eq!(progress.acceptance.map(|a| a.sha), Some("ccc".to_string()));
 
         // What this version writes comes back whole.
@@ -3623,8 +3847,140 @@ mod tests {
         value["red_stands"] = json!("the kept flows failed on this same base in attempt 1");
         let progress: Progress = serde_json::from_value(value).unwrap();
         let kept = progress.keep.unwrap();
+        assert!(kept.run.is_none(), "flows kept within one run come from an attempt");
+        assert_eq!(kept.source(), "attempt 1");
         assert_eq!((kept.attempt, kept.family.as_deref(), kept.red), (1, Some("anthropic"), Some(("aaa".to_string(), "passed (exit 0, 3 s)".to_string()))));
         assert!(progress.red_stands.unwrap().contains("same base"));
+    }
+
+    const MARKED: &str = r#"<!-- factory:issue {"v":1,"plan":"trial","key":"a","scope":["Sources/"],"accept":["The element can be tapped"],"flows":[{"file":"a.yaml","new":true}],"accessibility_ids":["a.b"]} -->"#;
+
+    #[test]
+    fn the_contract_hash_is_stable_and_follows_only_what_the_flows_are_written_from() {
+        let marker = parse_marker(MARKED).unwrap();
+        // Pinned: a change to the hash makes every retry after it write its flows again.
+        assert_eq!(contract_hash(&marker), "9fefff182adec4a8");
+        let edited = |edit: &dyn Fn(&mut Marker)| {
+            let mut copy = marker.clone();
+            edit(&mut copy);
+            contract_hash(&copy)
+        };
+        let edits: [&dyn Fn(&mut Marker); 7] = [
+            &|m| m.plan = "trial-2".into(),
+            &|m| m.key = Some("b".into()),
+            &|m| m.scope.push("Shared/".into()),
+            &|m| m.accept[0] = "The element can be tapped twice".into(),
+            &|m| m.flows[0].file = "b.yaml".into(),
+            &|m| m.flows[0].new = false,
+            &|m| m.accessibility_ids.push("a.c".into()),
+        ];
+        for (n, edit) in edits.iter().enumerate() {
+            assert_ne!(edited(*edit), contract_hash(&marker), "edit {n} changes the contract");
+        }
+        // What the flows are not written from leaves it as it was.
+        assert_eq!(edited(&|m| m.depends_on.push("#3".into())), contract_hash(&marker));
+        assert_eq!(edited(&|m| m.v = 2), contract_hash(&marker));
+    }
+
+    #[test]
+    fn a_retry_keeps_the_last_runs_flows_only_when_nothing_rules_them_out() {
+        let dir = std::env::temp_dir().join(format!("factory-retry-flows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| git::git(&repo, &["-c", "user.name=T", "-c", "user.email=t@example.invalid"].iter().chain(args).copied().collect::<Vec<_>>()).unwrap();
+        run(&["init", "--quiet", "-b", "dev"]);
+        std::fs::write(repo.join("a.yaml"), "- launchApp\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "test(acceptance): flows for #7"]);
+        let flows = git::head(&repo).unwrap();
+        let marker = parse_marker(MARKED).unwrap();
+        let runs = dir.join("runs");
+        std::fs::create_dir_all(runs.join("run1")).unwrap();
+        // The latest run: its flows passed red on base `aaa`, and review failed.
+        let base = json!({
+            "names": ["acceptance", "red", "develop", "verify", "review"], "index": 4,
+            "used": {"local": 0, "github": 0, "syncs": 0}, "feedback": null,
+            "base_sha": "aaa", "expected": "bbb", "head_sha": "bbb",
+            "acceptance": {"vendor": "claude", "sha": flows, "contract": contract_hash(&marker), "report": {"summary": "s", "flows": [".maestro/a.yaml"], "added_ids": [], "notes": "n"}},
+            "acceptance_family": "anthropic", "acceptance_step": "acceptance", "red_step": "red",
+            "red": "passed (exit 0, 3 s)", "ids": ["a.b"], "fixes": [], "pr": null, "merged": false,
+            "dev": null, "dev_vendor": "codex", "dev_subject": null, "first_subject": null, "dev_session": null,
+            "earlier_review": null, "ruling": null, "verify": null, "review": null
+        });
+        let with = |edit: &dyn Fn(&mut Value)| {
+            let mut progress = base.clone();
+            edit(&mut progress);
+            std::fs::write(runs.join("run1/progress.json"), progress.to_string()).unwrap();
+        };
+        let now = marker.clone();
+        let plan = |fresh: bool| retry_flows(&repo, &runs, 7, Some("run1"), fresh, &|| Ok(now.clone()));
+        // Anything that refuses before the contract is read never asks GitHub.
+        let unasked = |fresh: bool| retry_flows(&repo, &runs, 7, Some("run1"), fresh, &|| panic!("the contract was read"));
+        let refused = |flows: RetryFlows| {
+            assert!(flows.kept.is_none(), "{}", flows.said);
+            assert!(flows.said.starts_with("writes the acceptance flows again, not those of run run1: "), "{}", flows.said);
+            flows.refused.unwrap()
+        };
+
+        // Nothing to keep: no run, or a run that committed no flows.
+        assert_eq!(retry_flows(&repo, &runs, 7, None, false, &|| panic!()).said, "no acceptance flows to keep: the last run committed none");
+        with(&|p| p["acceptance"] = Value::Null);
+        assert!(unasked(false).said.starts_with("no acceptance flows to keep"));
+
+        // No saved commit, as after `factory drop`.
+        with(&|_| {});
+        assert_eq!(refused(unasked(false)), "their saved commit refs/factory/flows/7 is missing");
+        run(&["update-ref", "refs/factory/flows/7", &flows]);
+
+        // Kept, with what the next attempt needs.
+        let kept = plan(false);
+        assert!(kept.refused.is_none());
+        assert_eq!(kept.said, "keeps the acceptance flows of run run1 (contract unchanged), unless they no longer apply on the new base");
+        let kept = kept.kept.unwrap();
+        assert_eq!((kept.run.as_deref(), kept.source()), (Some("run1"), "the run before the retry".to_string()));
+        assert_eq!((kept.acceptance.sha.as_str(), kept.family.as_deref(), kept.ids), (flows.as_str(), Some("anthropic"), vec!["a.b".to_string()]));
+        assert_eq!(kept.red, Some(("aaa".to_string(), "passed (exit 0, 3 s)".to_string())));
+
+        // --fresh, whatever else holds.
+        let fresh = unasked(true);
+        assert_eq!((fresh.said.as_str(), fresh.kept.is_none(), fresh.refused), ("writes the acceptance flows again (--fresh)", true, None));
+
+        // The rule of flows_stand, which a person's retry needs no judgment for.
+        with(&|p| p["index"] = json!(1));
+        assert_eq!(refused(unasked(false)), "the attempt stopped at `red`");
+        with(&|p| p["dev"] = json!({"summary": "s", "commit_subject": "c", "files_changed": [], "verify_ran": "not_run", "notes": "", "flow_change_request": "a.yaml: drop it"}));
+        assert_eq!(refused(unasked(false)), "the developer asked for a flow change");
+        with(&|p| p["ruling"] = json!([{"decision": "accept", "reason": "r"}, "ddd"]));
+        assert_eq!(refused(unasked(false)), "an accepted flow change request changed them");
+
+        // A run from before the contract was recorded.
+        with(&|p| p["acceptance"]["contract"] = Value::Null);
+        assert_eq!(refused(unasked(false)), "that run recorded no contract to compare the issue with");
+        // The saved commit is another run's.
+        with(&|p| p["acceptance"]["sha"] = json!("0".repeat(40)));
+        assert_eq!(refused(unasked(false)), "refs/factory/flows/7 holds another commit than theirs");
+
+        // The issue changed, or could not be read.
+        with(&|_| {});
+        let mut changed = marker.clone();
+        changed.accept.push("It shows a checkmark".into());
+        assert_eq!(refused(retry_flows(&repo, &runs, 7, Some("run1"), false, &|| Ok(changed.clone()))), "the issue changed since they were written");
+        let unread = retry_flows(&repo, &runs, 7, Some("run1"), false, &|| Err(anyhow!("HTTP 502")));
+        assert_eq!(refused(unread), "the issue could not be read: HTTP 502");
+
+        // Flows an earlier attempt handed the latest one, which stopped
+        // before its acceptance step, as at research.
+        with(&|p| {
+            let kept = json!({"attempt": 1, "acceptance": p["acceptance"].clone(), "family": "anthropic", "ids": ["a.b"], "red": ["aaa", "passed"]});
+            p["keep"] = kept;
+            p["acceptance"] = Value::Null;
+            p["index"] = json!(0);
+            p["names"] = json!(["research", "acceptance", "red", "develop", "verify", "review"]);
+        });
+        let kept = plan(false).kept.unwrap();
+        assert_eq!((kept.attempt, kept.run.as_deref()), (1, Some("run1")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
