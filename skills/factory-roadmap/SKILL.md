@@ -1,6 +1,6 @@
 ---
 name: factory-roadmap
-description: Use when the person says "make the roadmap", "update the roadmap", "add this to the roadmap" or "to the inbox", "sort the inbox", "mark 0.2.0 shipped", or asks what is on the roadmap, in a repository run by factory. Also used by the factory-interview and factory-promote skills.
+description: Use when the person says "make the roadmap", "update the roadmap", "add this to the roadmap" or "to the inbox", "sort the inbox", "mark 0.2.0 shipped", or asks what is on the roadmap, in a repository run by factory. Also used by the factory-interview and factory-release skills.
 ---
 
 # Keep the roadmap
@@ -9,7 +9,7 @@ description: Use when the person says "make the roadmap", "update the roadmap", 
 
 ## The file
 
-Exactly this shape. No other sections, columns or status words, because the interview, `factory-plan` and `factory-promote` read it. An empty Inbox is its heading alone.
+Exactly this shape. No other sections, columns or status words, because the interview, `factory-plan` and `factory-release` read it. An empty Inbox is its heading alone.
 
 ```markdown
 # Roadmap
@@ -66,7 +66,7 @@ A line leaves the Inbox only when it has gone to one of those three places.
 
 ## Mark a version shipped
 
-When `git ls-remote --tags origin v<version>` answers a line, set every row with that version to `shipped`, show the change, and save on their yes. When it answers nothing, change no row: tell the person `v<version>` isn't tagged yet, and that tagging belongs to the `factory-promote` skill.
+When `git ls-remote --tags origin v<version>` answers a line, set every row with that version to `shipped`, show the change, and save on their yes. When it answers nothing, change no row: tell the person `v<version>` isn't tagged yet, and that tagging belongs to the `factory-release` skill.
 
 ## Save
 

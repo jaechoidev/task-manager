@@ -471,6 +471,26 @@ Every other test starts from a fresh install, but a person's phone updates over 
   - `upgrade check: couldn't run: <reason>`: exit 75, for a build that failed, no simulator, or no `maestro`. A failed build's line names its first error and its log, `build/upgrade/build-from.log` or `build-to.log`
 - **iPhone only** for now.
 
+### Releasing to TestFlight
+
+The `factory-release` skill builds the promote pull request's merge commit and uploads it to TestFlight. Once the person has checked that build on a device, it tags the commit and publishes the GitHub release. Each step that leaves the Mac waits for the person's word, and submitting to the App Store stays theirs.
+
+It runs on the Mac that uploads, the Studio. The person who owns the App Store Connect account sets that Mac up once:
+
+- **The key.** In App Store Connect, under Users and Access, then Integrations, make a team key for the App Store Connect API. A Mac with no signing certificates of its own needs the Admin role, because Xcode's cloud signing makes the certificates and profiles through the key and refuses a narrower one. A narrower role can still upload when the Mac has its own Apple Distribution certificate.
+- **Where it goes.** Save the `.p8`, which App Store Connect lets you download once, as `~/.appstoreconnect/private_keys/AuthKey_<key id>.p8`, readable only by you (`chmod 600`). Then write `~/.factory/app-store-connect.yaml`:
+
+  ```yaml
+  key_path: /Users/<you>/.appstoreconnect/private_keys/AuthKey_<key id>.p8
+  key_id: <key id>
+  issuer_id: <issuer id>
+  ```
+
+  The skill passes the key's path to `xcodebuild` and never reads the key. The IDs aren't secret, but they stay out of `~/.factory/config.yaml`, which refuses fields the engine doesn't know.
+- **Each app** needs a record in App Store Connect before its first upload, under Apps, then New App, with the bundle ID the project builds. The API can't make apps. The project needs its `DEVELOPMENT_TEAM` set too.
+
+The build number is the upload time in UTC, as in `202612151430`. It only goes up and needs nothing from App Store Connect. It is given to `xcodebuild` and never committed. Every upload adds a line to `~/.factory/testflight-uploads.txt`, so the tag goes on the commit of the build that passed. A version is tagged only once a build passes, so a fix found on the device ships in the same version, through another promotion and a new build.
+
 ## The API and the app
 
 `factory serve` answers JSON under `/v1`, on `127.0.0.1:7878` unless told otherwise. The app in [app/](app/) is a client of it, and so is anything else: no client gets a private path.
@@ -1057,7 +1077,8 @@ A project run by factory carries skills for the Claude Code sessions people work
 | `factory-plan` | Turning a signed intent card, or a feature discussion, spec or document, into a plan file and its pull request into `main`, in the milestone the person picks. Checks that every goal and example of the card is served by an issue. Says what to do when a run shows a plan was wrong: amend the card, then write an amend plan. The person merges a plan's pull request, except a fix plan's: one of `size:S` issues with no card, which the skill merges once the person said to file the fix and `plan-validate` passed. Labelling its issues `today` stays the person's word |
 | `factory-collect` | Gathering the open issues people filed in one milestone into a plan, and labelling them `collected` once its pull request is open |
 | `factory-status` | What runs, what is blocked and why, and a retry or a drop when the person asks, through the API |
-| `factory-promote` | The promote pull request, whose merge stays the person's, then the release's tag and GitHub release, and its features marked `shipped` on the roadmap |
+| `factory-promote` | The version a promotion releases, set on `dev` first, then the promote pull request, whose merge stays the person's |
+| `factory-release` | What a promotion put on `main`, built on the Mac that uploads and sent to TestFlight. Once the person has checked that build on a device: the tag, the GitHub release, and its features marked `shipped` on the roadmap |
 
 Their text is in [skills/](skills/) and is built into the program, so a project's copy matches the engine that runs it. `repo init` writes them, `factory skills update <owner>/<name>` refreshes them after an engine update, and the preflight warns when they differ. Only `factory-*` folders are factory's: a project's other skills are left alone.
 
