@@ -15,6 +15,8 @@ const GH: &str = r#"#!/usr/bin/env python3
 # Stands in for gh and for GitHub: one repository, o/r. With issue.json it
 # has one open issue, #7. With issues.json it has several. The pull request
 # for issue N is number N + 2. STUB_GITHUB says how checks and reviews answer.
+# Issues the engine files are kept in filed.json, numbered from 100. With
+# STUB_FILE=fail, filing one fails.
 # A second repository, o/r2, exists when a test made the checkout `repo2`:
 # its state is in the folder r2 and its remote is origin2.git.
 import glob, json, os, re, subprocess, sys
@@ -52,6 +54,9 @@ def issues():
         return json.load(open(f"{stub}/issues.json"))
     return {"7": json.load(open(f"{stub}/issue.json"))}
 
+def filed():
+    return json.load(open(f"{stub}/filed.json")) if os.path.exists(f"{stub}/filed.json") else []
+
 def issue(number):
     found = dict(issues()[str(number)])
     found["number"] = int(number)
@@ -87,9 +92,31 @@ if method == "GET" and path.startswith("repos/o/r/issues?"):
     if os.path.exists(f"{stub}/gh.down"):
         sys.stderr.write("error connecting to api.github.com\n")
         sys.exit(1)
-    label = re.search(r"labels=([^&]*)", path).group(1)
-    listed = [issue(n) for n in issues()]
-    out([i for i in listed if i["state"] == "open" and any(l["name"] == label for l in i["labels"])])
+    label = re.search(r"labels=([^&]*)", path)
+    listed = [issue(n) for n in issues()] + filed()
+    out([i for i in listed if i["state"] == "open" and (label is None or any(l["name"] == label.group(1) for l in i["labels"]))])
+elif method == "POST" and path == "repos/o/r/issues":
+    if os.environ.get("STUB_FILE") == "fail":
+        sys.stderr.write("gh: Server Error (HTTP 502)\n")
+        sys.exit(1)
+    request = json.loads(body)
+    listed = filed()
+    number = 100 + len(listed)
+    url = f"https://example.invalid/o/r/issues/{number}"
+    labels = [{"name": name} for name in request.get("labels", [])]
+    listed.append({"number": number, "title": request["title"], "body": request["body"], "state": "open", "labels": labels, "milestone": request.get("milestone"), "html_url": url})
+    open(f"{stub}/filed.json", "w").write(json.dumps(listed))
+    out({"number": number, "html_url": url})
+elif method == "GET" and (found := match(r"repos/o/r/labels/(.+)")):
+    # Only the labels the engine made here exist.
+    made = open(f"{stub}/labels.made").read().split() if os.path.exists(f"{stub}/labels.made") else []
+    if found.group(1) not in made:
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        sys.exit(1)
+    out({"name": found.group(1)})
+elif method == "POST" and path == "repos/o/r/labels":
+    open(f"{stub}/labels.made", "a").write(json.loads(body)["name"] + "\n")
+    out({})
 elif method == "GET" and (found := match(r"repos/o/r/issues/(\d+)")):
     out(issue(found.group(1)))
 elif method == "GET" and (found := match(r"repos/o/r/issues/(\d+)/dependencies/blocked_by.*")):
@@ -542,7 +569,28 @@ fi
 if [ "$STUB_REVIEW" = "changes-first-review" ] && [ "$(grep -c '^review$' "$STUB_DIR/claude.roles")" = 1 ]; then
   verdict=changes; items='["Sources/A.swift: the approach is wrong"]'
 fi
-echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"structured_output\":{\"verdict\":\"$verdict\",\"head_sha\":\"$sha\",\"criteria\":[\"Adds the file: met at Sources/A.swift:1\"],\"summary\":\"looked at it\",\"items\":$items}}"
+# A follow-up on one file. The other modes answer as a reviewer from before
+# follow-ups did, without the field.
+follow_up() { echo "\"follow_ups\":[{\"title\":\"Ask for Health access only after a local opt-in\",\"files\":[{\"path\":\"$1\",\"lines\":\"3-5\"}],\"problem\":\"A synced preference brings up the prompt.\",\"fix\":\"Keep a local opt-in and check it first.\"}],"; }
+extra=''
+case "$STUB_REVIEW" in
+  follow-up)
+    # As on BLNK-Tracker-Water #101: changes, and a gap outside the scope is all it asks for.
+    verdict=changes; extra=$(follow_up Shared/Health/HealthSync.swift) ;;
+  follow-up-in-scope)
+    # The first review calls a file inside the scope a follow-up.
+    if [ "$n" = 1 ]; then extra=$(follow_up Sources/A.swift); fi ;;
+  follow-up-and-changes-once)
+    # The first review asks for a change and finds a follow-up. Every later one approves and finds it again.
+    if [ "$n" = 1 ]; then verdict=changes; items='["Sources/A.swift: rename the constant"]'; fi
+    extra=$(follow_up Shared/Health/HealthSync.swift) ;;
+  notes-only)
+    # As #101's last reviews: changes, for a check only a person can do and
+    # for things beyond the criteria, one of them marked as a change with no tie.
+    verdict=changes
+    items='[{"kind":"person_check","text":"A person should compare the dot positions on an iPad.","tie":""},{"kind":"suggestion","text":"Sources/A.swift: show the save error in the list instead.","tie":""},{"kind":"change","text":"Sources/A.swift: cap the name at 30 characters while composing.","tie":""}]' ;;
+esac
+echo "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"stub-review\",\"structured_output\":{\"verdict\":\"$verdict\",\"head_sha\":\"$sha\",\"criteria\":[\"Adds the file: met at Sources/A.swift:1\"],$extra\"summary\":\"looked at it\",\"items\":$items}}"
 "#;
 
 const VERIFY: &str = r#"#!/bin/sh
@@ -867,6 +915,27 @@ impl Trial {
     /// Runs `factory run 7` all the way to GitHub, which answers as `github` says.
     fn run_to_github(&self, dev: &str, github: &str, flags: &[&str]) -> (Output, String) {
         self.factory(flags, &[("STUB_DEV", dev), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", github)])
+    }
+
+    /// Puts `Shared/Health/HealthSync.swift` on dev, outside the issue's
+    /// scope, for a review to find a gap in. Issue 7 goes in milestone 3.
+    fn with_gap_on_dev(self) -> Trial {
+        let repo = self.dir.join("repo");
+        fs::create_dir_all(repo.join("Shared/Health")).unwrap();
+        fs::write(repo.join("Shared/Health/HealthSync.swift"), "func save() {\n  askForAccess()\n}\n").unwrap();
+        self.git(&repo, &["add", "-A"]);
+        self.git(&repo, &["commit", "--quiet", "-m", "seed"]);
+        self.git(&repo, &["push", "--quiet", "origin", "dev"]);
+        let file = self.dir.join("stub/issue.json");
+        let mut issue: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        issue["milestone"] = serde_json::json!({"number": 3, "title": "0.3.0"});
+        fs::write(&file, issue.to_string()).unwrap();
+        self
+    }
+
+    /// How many issues the engine filed: its calls that create one.
+    fn issues_filed(&self) -> usize {
+        self.stub("gh.calls").lines().filter(|line| *line == "POST repos/o/r/issues").count()
     }
 
     /// Puts these labels on issue 7, and keeps the rest of it.
@@ -1204,6 +1273,113 @@ fn a_review_asking_for_changes_is_followed_by_verify_and_a_fresh_review() {
     assert!(second.contains("Sources/A.swift: rename the constant"), "{second}");
     assert!(second.contains("An earlier commit"), "{second}");
     assert!(!trial.stub("claude.args.2").contains("--resume"), "each review is a new session");
+}
+
+#[test]
+fn a_review_whose_only_request_is_a_follow_up_approves_and_files_it() {
+    // As BLNK-Tracker-Water #101: the reviewer asks for changes, and all it
+    // asks for is a gap already on dev, in a file outside the scope that the
+    // change doesn't touch.
+    let trial = Trial::new("follow-up", 3).with_gap_on_dev();
+    let (output, text) = trial.factory(&[], &[("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "follow-up")]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("review: counts as approved, nothing it lists blocks: only follow-ups, person checks and suggestions"), "{text}");
+    assert!(text.contains("review: follow-up filed as #100 (Shared/Health/HealthSync.swift, already on dev)"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "no fix round: {text}");
+
+    // One issue, in the same milestone, with the new label and no factory marker.
+    assert_eq!(trial.issues_filed(), 1);
+    assert_eq!(trial.stub("labels.made"), "follow-up");
+    let filed = &trial.json("filed.json")[0];
+    assert_eq!(filed["title"], "Ask for Health access only after a local opt-in");
+    assert_eq!(filed["labels"], serde_json::json!([{"name": "follow-up"}]));
+    assert_eq!(filed["milestone"], 3);
+    let body = filed["body"].as_str().unwrap();
+    assert!(body.starts_with("A synced preference brings up the prompt.\n\n## Where\n\n- `Shared/Health/HealthSync.swift`, lines 3-5\n"), "{body}");
+    assert!(body.contains("## Suggested fix\n\nKeep a local opt-in and check it first."), "{body}");
+    assert!(body.contains("Found by review of #7, already on the base branch `dev`. From `factory run`, run `"), "{body}");
+    assert!(!body.contains("factory:issue"), "{body}");
+
+    // The pull request links it, and its review line says what counted.
+    let pr = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(pr.contains("- Review (claude): approve on `"), "{pr}");
+    assert!(pr.contains("\n## Follow-ups\n\nThe review found these already on `dev`"), "{pr}");
+    assert!(pr.contains("- #100: Ask for Health access only after a local opt-in (`Shared/Health/HealthSync.swift:3-5`)\n"), "{pr}");
+}
+
+#[test]
+fn person_checks_and_suggestions_never_block_and_go_in_the_pull_request() {
+    let trial = Trial::new("notes-only", 3);
+    let (output, text) = trial.factory(&[], &[("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "notes-only")]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("review: item 3 \"Sources/A.swift: cap the name at 30 characters while composing.\": it names no criterion, anti-goal or regression, so it is a suggestion"), "{text}");
+    assert!(text.contains("review: counts as approved, nothing it lists blocks"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "no fix round: {text}");
+
+    let pr = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(pr.contains("- Review (claude): approve on `"), "{pr}");
+    assert!(
+        pr.contains("\n## Suggestions\n\nThe review's notes beyond the acceptance criteria, for a person to weigh. None of them held this change back.\n\n- Sources/A.swift: show the save error in the list instead.\n- Sources/A.swift: cap the name at 30 characters while composing.\n"),
+        "{pr}"
+    );
+    let human = pr.split("## For a human to check").nth(1).unwrap();
+    assert!(human.contains("- A person should compare the dot positions on an iPad."), "{pr}");
+    assert!(!human.contains("cap the name"), "{pr}");
+}
+
+#[test]
+fn a_follow_up_that_cant_be_filed_goes_in_the_pull_request() {
+    let trial = Trial::new("follow-up-fails", 3).with_gap_on_dev();
+    let (output, text) = trial.factory(&[], &[("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "follow-up"), ("STUB_FILE", "fail")]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("review: follow-up \"Ask for Health access only after a local opt-in\" could not be filed, so the pull request's body lists it (Shared/Health/HealthSync.swift, already on dev)"), "{text}");
+    let pr = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(pr.contains("- Not filed (POST repos/o/r/issues: gh: Server Error (HTTP 502)). File it by hand: Ask for Health access only after a local opt-in (`Shared/Health/HealthSync.swift:3-5`). A synced preference brings up the prompt. Suggested fix: Keep a local opt-in and check it first.\n"), "{pr}");
+}
+
+#[test]
+fn a_follow_up_inside_the_scope_goes_back_as_a_change_request() {
+    // Sources/ is the issue's scope, so Sources/A.swift is the developer's to fix.
+    let trial = Trial::new("follow-up-scope", 3).with_gap_on_dev();
+    let (output, text) = trial.run("right-first-time", "follow-up-in-scope");
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("review: follow-up \"Ask for Health access only after a local opt-in\" goes back as a change request: Sources/A.swift is inside the issue's scope"),
+        "{text}"
+    );
+    assert!(text.contains("passed after 1 fix round(s)"), "{text}");
+    assert_eq!(trial.issues_filed(), 0, "{}", trial.stub("gh.calls"));
+
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("at the `review` step"), "{prompt}");
+    assert!(prompt.contains("R1: `Sources/A.swift:3-5`: Ask for Health access only after a local opt-in. A synced preference brings up the prompt."), "{prompt}");
+    assert!(prompt.contains("it is a change for this issue: Sources/A.swift is inside the issue's scope, and this change touches Sources/A.swift."), "{prompt}");
+    // The next review checks it as a change that was asked for.
+    assert!(trial.stub("claude.prompt.2").contains("An earlier commit"), "{}", trial.stub("claude.prompt.2"));
+}
+
+#[test]
+fn a_follow_up_is_filed_once_across_reviews_and_retries() {
+    let trial = Trial::new("follow-up-once", 3).with_gap_on_dev();
+    // The first review asks for a change and finds the gap. The second approves and finds it again.
+    let (output, text) = trial.run("never-breaks", "follow-up-and-changes-once");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("review: follow-up filed as #100 (Shared/Health/HealthSync.swift, already on dev)"), "{text}");
+    assert!(text.contains("review: follow-up already filed as #100 (Shared/Health/HealthSync.swift, already on dev)"), "{text}");
+    // The developer is told to fix the change and to leave the follow-up alone.
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("R1: Sources/A.swift: rename the constant"), "{prompt}");
+    assert!(!prompt.contains("R2:"), "{prompt}");
+    assert!(prompt.contains("not yours to fix, so leave those files alone:\n\n- #100: Ask for Health access only after a local opt-in (`Shared/Health/HealthSync.swift:3-5`)"), "{prompt}");
+    assert_eq!(trial.issues_filed(), 1);
+
+    // A new run of the same issue, from nothing, finds the open issue on GitHub.
+    let (output, text) = trial.run("never-breaks", "follow-up-and-changes-once");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("files for this run:") && !text.contains("resuming run"), "{text}");
+    assert!(text.contains("review: follow-up already filed as #100 (Shared/Health/HealthSync.swift, already on dev)"), "{text}");
+    assert_eq!(trial.issues_filed(), 1, "{}", trial.stub("gh.calls"));
+    assert_eq!(trial.json("filed.json").as_array().unwrap().len(), 1);
 }
 
 #[test]

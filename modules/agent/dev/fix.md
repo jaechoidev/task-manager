@@ -12,6 +12,8 @@ This is fix round {{round}} of {{max_rounds}}. When the rounds run out, the issu
 
 Change only what the failure needs. Don't rewrite what already works.
 
+A finding names the places the reviewer saw. Before you fix it, search the scope for every other place with the same cause, such as other listeners of the same notification, other callers of the same API or other tests that share the same state, and fix them all in this round. That is still what the failure needs. A place left for the next review costs a whole round.
+
 # The issue, unchanged
 
 ## #{{number}}: {{title}}

@@ -1,12 +1,49 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["verdict", "head_sha", "criteria", "summary", "items"],
+  "required": ["verdict", "head_sha", "criteria", "summary", "items", "follow_ups"],
   "properties": {
     "verdict": { "type": "string", "enum": ["approve", "changes"] },
     "head_sha": { "type": "string" },
     "criteria": { "type": "array", "items": { "type": "string" } },
     "summary": { "type": "string" },
-    "items": { "type": "array", "items": { "type": "string" } }
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "text", "tie"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["change", "person_check", "suggestion"] },
+          "text": { "type": "string" },
+          "tie": { "type": "string" }
+        }
+      }
+    },
+    "follow_ups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "files", "problem", "fix"],
+        "properties": {
+          "title": { "type": "string" },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "lines"],
+              "properties": {
+                "path": { "type": "string" },
+                "lines": { "type": "string" }
+              }
+            }
+          },
+          "problem": { "type": "string" },
+          "fix": { "type": "string" }
+        }
+      }
+    }
   }
 }

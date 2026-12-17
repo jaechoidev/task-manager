@@ -719,7 +719,8 @@ fn codeowners_checks(repo: &str, state: &OnMain, proposal: Option<u64>) -> Vec<C
 }
 
 /// The label rows of a preflight, from the labels the repository has.
-/// A missing `factory` or `collected` label only warns: no run depends on it.
+/// A missing `factory`, `collected` or `follow-up` label only warns: no run
+/// depends on it.
 fn label_checks(repo: &str, live: &[Value]) -> Vec<Check> {
     let missing = |marker: bool| -> Vec<&str> {
         LABELS
@@ -799,6 +800,11 @@ mod tests {
         let warnings: Vec<&Check> = checks.iter().filter(|c| c.status == Status::Warn).collect();
         assert_eq!(warnings.len(), 1, "{checks:?}");
         assert_eq!(warnings[0].detail, "missing: factory, collected. Run `factory repo init o/r` again");
+        assert!(passed(&checks), "{checks:?}");
+
+        // A repo made before the engine filed follow-ups.
+        let checks = label_checks("o/r", &live_labels(&["follow-up"]));
+        assert_eq!(checks.iter().filter(|c| c.status == Status::Warn).map(|c| c.detail.as_str()).collect::<Vec<_>>(), vec!["missing: follow-up. Run `factory repo init o/r` again"]);
         assert!(passed(&checks), "{checks:?}");
 
         let complete = label_checks("o/r", &live_labels(&[]));

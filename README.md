@@ -122,14 +122,15 @@ The parent issue carries the same line without `key`. This line is the contract 
 
 The rest of the body repeats the same data as markdown for people.
 
-### The `factory` and `collected` labels
+### The `factory`, `collected` and `follow-up` labels
 
 | Label | On | Added by |
 | --- | --- | --- |
 | `factory` | Every issue and pull request factory makes. Anything without the label or the issue marker was made by a person. Older factory issues, and issues from runs where labelling failed, have the marker but no label | `plan create`, the engine right after it opens a pull request, and the `factory-plan` and `factory-collect` skills |
 | `collected` | A person-made issue that went into a plan, so it isn't collected twice | The `factory-collect` skill, once the plan's pull request is open |
+| `follow-up` | An issue the engine filed for a gap a review found already on the base branch, outside the reviewed issue's scope. It has no marker line, so it never runs by itself. A person or the `factory-collect` skill turns it into a plan, as with an issue a person filed | The engine, during a review. See [Follow-ups](#follow-ups) |
 
-`repo init` creates both. They are for people. The engine decides nothing from them: the marker line above is what makes an issue runnable. They are best-effort, so a missing label never stops a run, a plan or a pull request. `plan create` makes the `factory` label when it is missing, the engine prints a line and goes on, and the skills open the pull request without it and say to run `repo init`.
+`repo init` creates all three. They are for people. The engine decides nothing from them, except that it looks for an open `follow-up` issue before it files one again: the marker line above is what makes an issue runnable. They are best-effort, so a missing label never stops a run, a plan or a pull request, and the preflight only warns about one. `plan create` makes the `factory` label when it is missing, and the engine makes the `follow-up` label. When it can't, the engine prints a line and goes on, and the skills open the pull request without the label and say to run `repo init`. A plan can't set any of the three.
 
 ## Running an issue
 
@@ -142,7 +143,7 @@ The rest of the body repeats the same data as markdown for people.
    - **red**: `./verify.sh --red <new flows>`. It passes only when each new flow is valid Maestro and fails on the app as it is, which shows the flow tests something new. Kept flows skip it on the same base commit.
    - **develop**: one headless agent call that may only write inside the worktree.
    - **verify**: the repo's `./verify.sh --only <flows>`, which builds the app, runs the unit tests in `Tests/` if there are any, and runs only the issue's flows and those a failed full run carried. Exit code 0 is the only pass. Flows the base branch has that fail run once more before the failure counts: see [Flaky flows](#flaky-flows).
-   - **review**: one read-only agent call, by a different vendor from the developer.
+   - **review**: one read-only agent call, by a different vendor from the developer. Only the changes it asks for send the issue back. Checks only a person can do and suggestions go in the pull request: see [What a review's items count as](#what-a-reviews-items-count-as). A gap it finds already on the base branch, outside the scope, is filed as an issue of its own: see [Follow-ups](#follow-ups).
    - **full**: the repo's plain `./verify.sh`, once, after the review approves. It runs every flow, split across up to three free simulators. A flow that fails runs once more first, and a failure that stands goes back to the developer like any other.
 3. The engine's own steps, which are not in `factory.yaml`:
    - **sync**: if the default branch moved, merge it in and run every step after develop again. A review is skipped when the issue's own change is the one the reviewer already approved, which a clean merge leaves as it was. Under a scoped workflow with a `github` block, the full run, the pull request and the merge hold the project's merge lock, so the full run happens once per merge on the latest base branch. If taking the base branch in there changes the issue's own change, the run lets the lock go and goes back for a round and a review. A run with `--no-pr` or `--no-merge` doesn't queue.
@@ -236,7 +237,7 @@ A failure the developer can fix sends the issue back to the dev step. The develo
 | --- | --- |
 | A check, such as verify | The command, its exit code, the end of its output, and where Maestro's failure screenshots are |
 | The full run | The same, and which flows failed. Those flows now run in every round until a full run passes |
-| Review asked for changes | The reviewer's summary and its numbered items |
+| Review asked for changes | The reviewer's summary and its numbered change requests, with any follow-up that failed the engine's check among them, and the follow-ups that held, to leave alone. Person checks and suggestions aren't sent |
 | A gate on the developer's own change: scope, locked flows, missing IDs | Which gate and why. Nothing was committed |
 | The acceptance writer rejected a flow change request | The writer's reason |
 
@@ -247,6 +248,38 @@ The rounds are limited: 3 by default, set with `limits.fix_rounds` in `factory.y
 Some failures are never retried, because another attempt would not help: an agent whose reply is unusable twice, a developer who changes no files, a check that times out or exits 75 to say it couldn't run, a reviewer who names the wrong commit, and any change to git history.
 
 Later reviews see what the earlier review asked for, and are told not to raise new matters of taste.
+
+### What a review's items count as
+
+Each item a reviewer lists is marked with a `kind`, and the engine checks the marks it can check:
+
+| Kind | What it is | What the engine does |
+| --- | --- | --- |
+| `change` | A request tied, in `tie`, to an unmet criterion (`criterion 3: ...`), an anti-goal (`anti-goal: ...`), or a defect this change's diff introduces (`regression: ...`), such as a crash, data loss, a race, or behaviour that worked on the base branch and no longer does | Blocks. The developer gets it in a fix round. A change with no such tie counts as a suggestion |
+| `person_check` | Something only a person or a device can confirm: how something looks, VoiceOver on hardware, iPad parity | Never blocks. It goes under "For a human to check" in the pull request. One that asks the developer for code counts as a change: a sentence that starts with a verb such as "add", "fix" or "require", or a phrase such as "add a test" |
+| `suggestion` | Anything else beyond the criteria, such as a limit no criterion asks for or a better place for an alert | Never blocks. The pull request lists it under "Suggestions" |
+
+Real bugs, and requests about the tests of a criterion marked "(unit test)", stay changes. A review that asked for changes counts as approved when nothing it lists blocks: only person checks, suggestions and follow-ups that held, with no criterion marked unmet. The log says when the engine counts an item as something other than its mark, as in `review: item 3 "...": it names no criterion, anti-goal or regression, so it is a suggestion`.
+
+A reviewer module from before kinds lists plain text. Its items count as they always did: change requests under `changes`, notes for a person under `approve`.
+
+### Follow-ups
+
+A reviewer can find a real problem this issue can't fix: one already on the base branch, in files outside the scope that the change doesn't touch. The developer may not edit those files, so asking it to only uses up the fix rounds. The reviewer reports such a gap in `follow_ups`, each with a title, the files and lines, the problem and a suggested fix. The review prompt also says that a criterion that keeps existing behaviour, with words such as "still", "keep" or "never", is met when the change doesn't make that behaviour worse.
+
+The engine doesn't take the reviewer's word for it. A follow-up holds only when every file it names:
+
+- is outside the issue's scope, matched as the scope gate matches it
+- isn't changed by the issue's own diff against its base, which includes the acceptance writer's flows
+- is a file on the base branch
+
+One that fails goes back to the developer as a change request, with the reason, and the log says why, as in `review: follow-up "..." goes back as a change request: Sources/A.swift is inside the issue's scope`.
+
+A follow-up that holds never blocks. A review whose only requests are follow-ups that held, person checks and suggestions, and that marks no criterion unmet, counts as approved. In a fix round for other changes, the developer is told to leave the follow-ups alone.
+
+Each follow-up that holds is filed as an issue in the same repository and milestone, labelled `follow-up`, with the reviewer's text, the files and lines, the run it came from, and "Found by review of #N, already on the base branch". It has no marker line, so it never runs by itself. Before filing, the engine looks for an open issue with the same title, the `follow-up` label and that line for the same issue, so a later review, a retry or a resumed run files nothing twice. A failure to file never fails the run: the log says so, and the pull request lists the follow-up for a person to file.
+
+The log has a line for each, as in `review: follow-up filed as #124 (Shared/Health/HealthSync.swift, already on dev)`. The pull request's body has a Follow-ups section that links each one, and the judgment and the summary see them with the review.
 
 ### Flaky flows
 
@@ -370,6 +403,8 @@ Code decides what an answer may do:
 - A split goes through the same validator as a plan written by a person. An invalid one goes back to the LLM once, with the validator's errors.
 - No action skips a check. A new attempt goes through every gate again. The one check it may leave out is red, for kept flows that already failed on the same base commit.
 
+The judgment sees each item of the review with what it [counts as](#what-a-reviews-items-count-as), and the review's [follow-ups](#follow-ups). Its prompt says only a change blocks and the engine files follow-ups by itself, so a follow-up, a person check or a suggestion alone is no reason to escalate.
+
 A new attempt closes the pull request and deletes the branch the earlier attempt left on GitHub. Those are the engine's own.
 
 Without a `judgment` block, a stuck issue goes straight to a person. `factory blocked` lists everything that waits, `factory retry` starts one over, and `factory drop` takes one off the queue. Closing a stuck issue on GitHub, as after a judgment split it, also takes it off: the scheduler stops listing it as failed at its next look, and its row becomes dropped.
@@ -405,7 +440,7 @@ With a `summary` block in `factory.yaml`, one LLM call writes the part of the bo
 summary: { module: agent/summary, vendor: claude }
 ```
 
-The facts stay the engine's. The verified commit, the gates, the verify result and the review verdict are written by code, below the summary, and the summary module is told not to repeat them. Under the verdict, the reviewer names where the code meets each acceptance criterion, or why it doesn't. If the summary call fails, the pull request is opened without it.
+The facts stay the engine's. The verified commit, the gates, the verify result and the review verdict are written by code, below the summary, and the summary module is told not to repeat them. Under the verdict, the reviewer names where the code meets each acceptance criterion, or why it doesn't. A Follow-ups section links the issues filed for the review's [follow-ups](#follow-ups), a Suggestions section lists its suggestions, and its person checks are under "For a human to check". If the summary call fails, the pull request is opened without it.
 
 ### The handoff
 
@@ -1137,7 +1172,9 @@ cargo install --path .
 | `src/engine/providers.rs` | This machine's subscriptions, and who may fill which role |
 | `src/engine/qualify.rs` | The check a provider must pass before the engine uses it |
 | `src/engine/ledger.rs` | Who is out of quota or credit, until when, and the reset times messages name |
-| `src/engine/github.rs` | Checks, the review verdict and the merge, each tied to one commit |
+| `src/engine/github.rs` | Checks, the review verdict and the merge, each tied to one commit, and the issues filed for follow-ups |
+| `src/engine/follow_ups.rs` | A review's follow-ups: the check of each against the scope and the diff, and the issue and pull request text |
+| `src/engine/review_items.rs` | What each item of a review counts as, and whether the review approves |
 | `src/engine/network.rs` | Which failures are the network's, and waiting them out in the steps that talk to GitHub |
 | `tests/fix_loop.rs` | The real engine run against stand-ins for `gh`, `codex` and `claude` |
 | `tests/plan_validate.rs` | `plan validate --changed-since` in a real git checkout, as `plan-validate` runs it |

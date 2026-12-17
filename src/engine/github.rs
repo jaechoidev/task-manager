@@ -1,12 +1,12 @@
 //! What the engine reads from and does on GitHub once a pull request is
 //! open: the checks on its head commit, the review workflow's verdict, and
-//! the merge.
+//! the merge. Also the issues it files for a review's follow-ups.
 //!
 //! Every signal is tied to one commit. A check or a verdict for another
 //! commit says nothing about this one.
 
 use crate::gh;
-use crate::labels::FACTORY;
+use crate::labels::{FACTORY, FOLLOW_UP, LABELS};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -229,6 +229,67 @@ pub fn update_pr_body(repo: &str, pr: u64, body: &str) -> Result<()> {
     Ok(())
 }
 
+/// Makes a label of the shared set unless the repository has it already.
+pub fn ensure_label(repo: &str, name: &str) -> Result<()> {
+    let def = LABELS.iter().find(|l| l.name == name).ok_or_else(|| anyhow!("'{name}' is not in the label set"))?;
+    match gh::api("GET", &format!("repos/{repo}/labels/{}", gh::encode(name)), None) {
+        Ok(_) => Ok(()),
+        Err(e) if e.is(404) => {
+            let request = json!({ "name": def.name, "color": def.color, "description": def.description });
+            gh::api("POST", &format!("repos/{repo}/labels"), Some(&request))?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The open issue, not pull request, with this title whose body carries
+/// `found_by`: its number and URL.
+fn already_filed(issues: &[Value], title: &str, found_by: &str) -> Option<(u64, String)> {
+    issues
+        .iter()
+        .filter(|i| i.get("pull_request").is_none() && i.get("state").and_then(Value::as_str).is_none_or(|state| state == "open"))
+        .filter(|i| i.get("title").and_then(Value::as_str).map(str::trim) == Some(title.trim()))
+        .filter(|i| i.get("body").and_then(Value::as_str).is_some_and(|body| body.contains(found_by)))
+        .find_map(|i| Some((i.get("number")?.as_u64()?, i.get("html_url").and_then(Value::as_str).unwrap_or("").to_string())))
+}
+
+/// Files a follow-up a review found, in the milestone given, or finds the
+/// one filed for it before: an open issue with the same title and the
+/// `follow-up` label whose body carries `found_by`, which names the reviewed
+/// issue. So a retry or a resumed run files nothing twice. Returns the
+/// issue's number and URL, and whether it was there already.
+///
+/// The label is best-effort, as the `factory` label is. When it can't be
+/// made, the issue goes without it, and the search looks at every open issue.
+pub fn file_follow_up(repo: &str, title: &str, body: &str, found_by: &str, milestone: Option<u64>) -> Result<(u64, String, bool)> {
+    let labelled = match ensure_label(repo, FOLLOW_UP) {
+        Ok(()) => true,
+        Err(e) => {
+            println!("  could not make the {FOLLOW_UP} label, so the issue goes without it: {e:#}");
+            false
+        }
+    };
+    let open = match labelled {
+        true => format!("repos/{repo}/issues?state=open&labels={}", gh::encode(FOLLOW_UP)),
+        false => format!("repos/{repo}/issues?state=open"),
+    };
+    if let Some((number, url)) = already_filed(&gh::api_list(&open)?, title, found_by) {
+        return Ok((number, url, true));
+    }
+    let mut request = json!({ "title": title, "body": body });
+    if labelled {
+        request["labels"] = json!([FOLLOW_UP]);
+    }
+    if let Some(milestone) = milestone {
+        request["milestone"] = json!(milestone);
+    }
+    let value = gh::api("POST", &format!("repos/{repo}/issues"), Some(&request))?;
+    let number = value.get("number").and_then(Value::as_u64).ok_or_else(|| anyhow!("GitHub returned no issue number"))?;
+    let url = value.get("html_url").and_then(Value::as_str).unwrap_or("").to_string();
+    Ok((number, url, false))
+}
+
 /// Merges the pull request, but only if its head is still `sha`.
 pub fn merge(repo: &str, pr: u64, sha: &str, method: &str, title: &str, message: &str) -> Result<()> {
     let body = json!({ "merge_method": method, "sha": sha, "commit_title": title, "commit_message": message });
@@ -314,6 +375,24 @@ mod tests {
         assert_eq!(judge(&s, &runs, None, true), Standing::Green);
         let runs = [check(9, "build", Some("failure")), check(5, "build", Some("success"))];
         assert!(matches!(judge(&s, &runs, None, true), Standing::Failed { .. }));
+    }
+
+    #[test]
+    fn a_follow_up_filed_before_is_found_by_its_title_and_its_issue() {
+        let mark = "Found by review of #101, already on the base branch";
+        let issue = |number: u64, title: &str, body: &str| json!({ "number": number, "title": title, "body": body, "state": "open", "html_url": format!("https://example.invalid/{number}") });
+        let list = vec![
+            // Filed for another issue's review, a pull request, and another title.
+            issue(120, "Opt in to Health locally", "Found by review of #10, already on the base branch `dev`."),
+            json!({ "number": 121, "title": "Opt in to Health locally", "body": format!("{mark} `dev`."), "pull_request": {} }),
+            issue(122, "Something else", &format!("{mark} `dev`.")),
+            issue(124, " Opt in to Health locally ", &format!("The prompt.\n\n---\n{mark} `dev`.")),
+        ];
+        assert_eq!(already_filed(&list, "Opt in to Health locally", mark), Some((124, "https://example.invalid/124".to_string())));
+        assert_eq!(already_filed(&list[..3], "Opt in to Health locally", mark), None);
+        let mut closed = list[3].clone();
+        closed["state"] = json!("closed");
+        assert_eq!(already_filed(&[closed], "Opt in to Health locally", mark), None);
     }
 
     #[test]
