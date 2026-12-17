@@ -124,6 +124,11 @@ elif method == "GET" and path.startswith("repos/o/r/pulls?"):
     out([{"number": number + 2, "html_url": f"https://example.invalid/o/r/pull/{number + 2}"}] if is_open else [])
 elif method == "GET" and (found := match(r"repos/o/r/pulls/(\d+)")):
     out({"merged": os.path.exists(f"{stub}/merge-{int(found.group(1)) - 2}.json")})
+elif method == "GET" and "/check-runs" in path and (down := int(open(f"{stub}/gh.503").read() if os.path.exists(f"{stub}/gh.503") else 0)) > 0:
+    # GitHub is down for as many calls as gh.503 says.
+    open(f"{stub}/gh.503", "w").write(str(down - 1))
+    sys.stderr.write("gh: No server is currently available to service your request. Sorry about that. (HTTP 503)\n")
+    sys.exit(1)
 elif method == "GET" and "/check-runs" in path:
     n = nth(path.split("/commits/")[1].split("/")[0])
     runs = []
@@ -153,6 +158,9 @@ elif method == "GET" and "/actions/jobs/" in path:
     print("step one ok\nerror: the build broke on line 3")
 elif method == "PUT" and (found := match(r"repos/o/r/pulls/(\d+)/merge")):
     number = int(found.group(1)) - 2
+    if mode == "not-mergeable":
+        sys.stderr.write("gh: Pull Request is not mergeable (HTTP 405)\n")
+        sys.exit(1)
     if os.environ.get("STUB_REAL_MERGE"):
         # Squash the branch into dev, as GitHub would, so later issues start from it.
         # GitHub takes merges one at a time, and takes one whose branch is behind.
@@ -3327,3 +3335,59 @@ fn a_round_whose_flow_fails_again_goes_back_to_the_developer() {
     assert!(prompt.contains("The flows that failed ran once more") && prompt.contains("a failed again on a rerun"), "{prompt}");
 }
 
+/// Puts a `git` in front of the real one that fails a fetch or a push from
+/// an issue's worktree as a failed DNS lookup does, as many times as
+/// `fetch.down` and `push.down` in the stub folder say.
+fn with_flaky_network(trial: &Trial) {
+    let found = Command::new("/usr/bin/which").arg("git").output().unwrap();
+    let real = String::from_utf8_lossy(&found.stdout).trim().to_string();
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  fetch|push)
+    case "$(pwd)" in
+      */worktrees/*)
+        n=$(cat "$STUB_DIR/$1.down" 2>/dev/null || echo 0)
+        if [ "$n" -gt 0 ]; then
+          echo $((n - 1)) > "$STUB_DIR/$1.down"
+          echo "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com" >&2
+          exit 128
+        fi ;;
+    esac ;;
+esac
+exec '{real}' "$@"
+"#
+    );
+    executable(&trial.dir.join("bin/git"), &script);
+}
+
+#[test]
+fn a_network_that_drops_is_waited_out_at_sync_pr_and_github() {
+    let trial = Trial::build("network-down", &github_workflow(2), ISSUE_BODY);
+    with_flaky_network(&trial);
+    trial.stub_file("fetch.down", "2");
+    trial.stub_file("push.down", "1");
+    trial.stub_file("gh.503", "2");
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green"), ("FACTORY_TEST_NETWORK_WAIT", "0")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("MERGED into dev: https://example.invalid/o/r/pull/9"), "{text}");
+    assert!(text.contains("  sync: could not reach GitHub: git fetch --quiet origin failed: fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com. Looking again later"), "{text}");
+    for step in ["sync", "pr", "github"] {
+        assert_eq!(text.matches(&format!("  {step}: could not reach GitHub: ")).count(), 1, "{step}: {text}");
+        assert!(text.contains(&format!("  {step}: GitHub answers again, after ")), "{step}: {text}");
+    }
+    assert_eq!((trial.stub("fetch.down"), trial.stub("push.down"), trial.stub("gh.503")), ("0".into(), "0".into(), "0".into()));
+}
+
+#[test]
+fn a_merge_github_refuses_is_not_tried_again() {
+    let trial = Trial::build("merge-refused", &github_workflow(2), ISSUE_BODY);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "not-mergeable"), ("FACTORY_TEST_NETWORK_WAIT", "0")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("GitHub refused to merge #9 at ") && text.contains("(HTTP 405)"), "{text}");
+    assert!(!text.contains("could not reach GitHub"), "{text}");
+    let merges = trial.stub("gh.calls").lines().filter(|line| line.starts_with("PUT ") && line.ends_with("/merge")).count();
+    assert_eq!(merges, 1, "{text}");
+}

@@ -20,6 +20,7 @@ pub mod issue;
 pub mod judgment;
 pub mod ledger;
 pub mod lock;
+pub mod network;
 pub mod prices;
 pub mod proc;
 pub mod providers;
@@ -670,6 +671,25 @@ impl Run<'_> {
     /// repository shares: fetched refs, the worktree list, branches.
     fn git_lock(&self) -> Result<lock::Held> {
         lock::acquire(&self.home, &format!("git-{}", util::repo_dir_name(&self.repo)), &|| {})
+    }
+
+    /// Makes one call to GitHub for the step `name`: a `git fetch`, a `git
+    /// push` or a `gh` call. One the network failed, by DNS, a connection
+    /// or an HTTP 5xx, is tried again for about ten minutes, as the
+    /// scheduler looks again later. Any other failure comes back at once.
+    fn patiently<T>(&self, name: &str, call: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut said = |said: network::Said| match said {
+            network::Said::Lost(why, total) => {
+                let total = if total.as_secs() >= 120 { format!("{} min", (total.as_secs() + 30) / 60) } else { seconds(total) };
+                println!("  {name}: could not reach GitHub: {why}. Looking again later, for up to {total}");
+                let _ = self.store.set_stage(&self.repo, self.issue.number, name, "waiting", Some(&format!("GitHub to answer: {why}")));
+            }
+            network::Said::Back(after) => {
+                println!("  {name}: GitHub answers again, after {}", seconds(after));
+                let _ = self.store.set_stage(&self.repo, self.issue.number, name, "running", None);
+            }
+        };
+        network::patiently(&network::waits(), &mut std::thread::sleep, &mut said, call)
     }
 
     /// Writes where the run stands, before the step at `index` begins.
@@ -1937,8 +1957,13 @@ impl Run<'_> {
     /// Merges the base branch in when it moved, and says how it went.
     fn take_in_base(&mut self, name: &str) -> Result<BaseMerge> {
         let started = Instant::now();
-        let _git = self.git_lock()?;
-        git::git(&self.worktree, &["fetch", "--quiet", "origin"])?;
+        // The lock is held from a fetch that went through, and let go
+        // while the network is waited for.
+        let _git = self.patiently(name, || {
+            let held = self.git_lock()?;
+            git::git(&self.worktree, &["fetch", "--quiet", "origin"])?;
+            Ok(held)
+        })?;
         if git::is_ancestor(&self.worktree, &self.base_ref, "HEAD")? {
             if name == "sync" {
                 self.engine_step(name, "pass", started)?;
@@ -1977,10 +2002,10 @@ impl Run<'_> {
             }
         }
         let started = Instant::now();
-        let pushed = {
+        let pushed = self.patiently("pr", || {
             let _git = self.git_lock()?;
             git::git(&self.worktree, &["push", "--quiet", "-u", "origin", &self.branch])
-        };
+        });
         if let Err(e) = pushed {
             self.engine_step("pr", "push-failed", started)?;
             return Ok(Outcome::Stop(format!("could not push {}: {e:#}", self.branch)));
@@ -1988,7 +2013,7 @@ impl Run<'_> {
         self.pushed = Some(Instant::now());
         // A run interrupted right after opening the pull request finds it here.
         if self.pr.is_none() {
-            self.pr = github::find_pr(&self.repo, &self.branch)?;
+            self.pr = self.patiently("pr", || github::find_pr(&self.repo, &self.branch))?;
             if let Some((number, url)) = &self.pr {
                 self.store.set_pr(&self.repo, self.issue.number, *number, url)?;
             }
@@ -1997,7 +2022,7 @@ impl Run<'_> {
         std::fs::write(self.run_dir.join(format!("pr-body{}.md", self.round_tag())), &body)?;
         match &self.pr {
             Some((number, _)) => {
-                github::update_pr_body(&self.repo, *number, &body)?;
+                self.patiently("pr", || github::update_pr_body(&self.repo, *number, &body))?;
                 println!("  pr: pushed {} to #{number}", &self.expected[..self.expected.len().min(10)]);
             }
             None => {
@@ -2005,7 +2030,18 @@ impl Run<'_> {
                     Some(subject) => subject.clone(),
                     None => git::git(&self.worktree, &["log", "-1", "--format=%s"])?,
                 };
-                let (number, url) = match github::open_pr(&self.repo, &self.base, &self.branch, &title, &body) {
+                // A try GitHub took but never answered may have opened it.
+                let mut tries = 0;
+                let opened = self.patiently("pr", || {
+                    tries += 1;
+                    if tries > 1 {
+                        if let Some(found) = github::find_pr(&self.repo, &self.branch)? {
+                            return Ok(found);
+                        }
+                    }
+                    github::open_pr(&self.repo, &self.base, &self.branch, &title, &body)
+                });
+                let (number, url) = match opened {
                     Ok(found) => found,
                     Err(e) => {
                         self.engine_step("pr", "open-failed", started)?;
@@ -2040,9 +2076,9 @@ impl Run<'_> {
         let settle = Duration::from_secs(seconds_from("FACTORY_SETTLE_SECONDS", 30));
         let mut shown = String::new();
         loop {
-            let checks = github::checks(&self.repo, &head)?;
+            let checks = self.patiently("github", || github::checks(&self.repo, &head))?;
             let review = match settings.review_check {
-                Some(_) => github::review_for(&self.repo, pr, &head)?,
+                Some(_) => self.patiently("github", || github::review_for(&self.repo, pr, &head))?,
                 None => None,
             };
             let settled = self.pushed.is_none_or(|at| at.elapsed() >= settle);
@@ -2130,7 +2166,16 @@ impl Run<'_> {
             self.engine_step("merge", "merged", started)?;
             return Ok(Outcome::Pass);
         }
-        if let Err(e) = github::merge(&self.repo, pr, &head, &settings.merge, &title, &message) {
+        // A try GitHub took but never answered may have merged it.
+        let mut tries = 0;
+        let merged = self.patiently("merge", || {
+            tries += 1;
+            if tries > 1 && github::is_merged(&self.repo, pr)? {
+                return Ok(());
+            }
+            github::merge(&self.repo, pr, &head, &settings.merge, &title, &message)
+        });
+        if let Err(e) = merged {
             self.engine_step("merge", "refused", started)?;
             return Ok(Outcome::Stop(format!("GitHub refused to merge #{pr} at {head}: {e:#}")));
         }

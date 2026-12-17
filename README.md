@@ -125,7 +125,7 @@ The rest of the body repeats the same data as markdown for people.
    - **github**: wait for the checks and the review on the pull request's head commit.
    - **merge**: merge at exactly that commit, then delete the branch and the worktree.
 
-The last two run only when `factory.yaml` has a `github` block. Without it, a run ends with the pull request open.
+The last two run only when `factory.yaml` has a `github` block. Without it, a run ends with the pull request open. A network that drops during these four steps is waited out: see [When GitHub doesn't answer](#when-github-doesnt-answer).
 
 The acceptance and red steps are skipped for an issue that adds no flow, and a repo without UI flows can leave them out of `factory.yaml`.
 
@@ -257,6 +257,12 @@ A green check is not an approval. The review workflow posts a comment whose firs
 A GitHub fix round is a full round: the developer continues its session, then verify and the local review run again, and only then is the new commit pushed. GitHub rounds have their own limit, separate from `fix_rounds`.
 
 If the default branch moves during a run, the engine merges it into the issue's branch, which makes a commit nothing has judged, so verify, the local review and GitHub all run again. It uses a merge, not a rebase, so it never force-pushes. A conflict stops the run for a person. This may happen 3 times in one run.
+
+### When GitHub doesn't answer
+
+The sync, pr, github and merge steps wait out a network that drops, as the scheduler does when it can't list a project's issues. A `git fetch`, `git push` or `gh` call that fails with a DNS or connection error, or with an HTTP 5xx, is tried again after 10, 20, 40 and 80 s, then every 150 s, 10 minutes in all. The step's log says so once, as in `sync: could not reach GitHub: ... Could not resolve host: github.com. Looking again later, for up to 10 min`, and once more when it ends, as in `sync: GitHub answers again, after 45 s`. Meanwhile the issue shows as waiting for GitHub to answer, and holds no git lock.
+
+A real answer fails at once, as before: a rejected push, a 4xx such as a merge GitHub refuses, or a merge conflict. When GitHub still hasn't answered after the waits, the step fails as it did before, with the last error. A call to open the pull request or to merge that is tried again first looks for what an unanswered earlier try may have done, so a pull request that try opened, or a merge it made, isn't taken for a failure.
 
 ### How agents are confined
 
@@ -1042,6 +1048,7 @@ cargo install --path .
 | `src/engine/qualify.rs` | The check a provider must pass before the engine uses it |
 | `src/engine/ledger.rs` | Who is out of quota, and until when |
 | `src/engine/github.rs` | Checks, the review verdict and the merge, each tied to one commit |
+| `src/engine/network.rs` | Which failures are the network's, and waiting them out in the steps that talk to GitHub |
 | `tests/fix_loop.rs` | The real engine run against stand-ins for `gh`, `codex` and `claude` |
 | `src/engine/flows.rs` | What the engine checks in a flow file without running it |
 | `src/engine/workflow.rs` | `factory.yaml` and `module.yaml` loading and checks, and the device profiles |
