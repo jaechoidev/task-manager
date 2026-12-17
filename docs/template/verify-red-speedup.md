@@ -2,7 +2,7 @@
 
 The red step runs `./verify.sh --red FLOW...`: it builds the app as it is, then every new acceptance flow must fail. On 2026-12-17 it took 227 to 247 s each of the four times it ran for BLNK-Tracker-Water #101's five flows. This is the change to `verify.sh` that makes it faster. It is a patch only. It is applied nowhere yet.
 
-The engine side is in this branch: the red step now takes every free simulator slot of this Mac, up to three and no more than it has new flows, and passes them in `FACTORY_SLOT_SIMULATORS` as the full run gets its own. Today's `verify.sh` uses only the first of them in red mode, so the engine change saves nothing until this patch is in.
+The engine side is in this branch. When the worktree's `verify.sh` has a line that is `# factory: red shards` alone, which patch 1 adds, the red step takes every free simulator slot of this Mac, up to three and no more than it has new flows, and passes them in `FACTORY_SLOT_SIMULATORS` as the full run gets its own. Without that line it takes one slot, as before, since today's `verify.sh` uses only the first in red mode. So the engine can be updated before or after the projects, and the split starts with whichever comes last.
 
 ## Where red's time goes
 
@@ -29,7 +29,7 @@ Across every red log on this Mac (99 runs): 90 had one flow and 9 had two or mor
 ## What the patch changes, in red mode only
 
 1. **No macOS build.** Red runs the new flows on the iOS app, on the base branch's code plus those flows. A Mac build there checks nothing the base branch's own verify didn't. Every other mode still builds for the Mac.
-2. **The flows split across the simulators the engine gives.** The loop that adds the extra slots' simulators now runs in red mode too, as it does for a full run, and stops at as many simulators as there are flows. With two or more, red goes through the same `maestro test --shard-split N --device <udid,udid>` line a full run without the flows runner takes. Maestro 2.12.1 deals the flows round robin, in the order given as far as its source shows, and writes one merged JUnit report to `--output` (`TestCommand.makeChunkPlans` and `mergeSummaries` in its jar). With one slot, or from an older engine, red runs as before.
+2. **The flows split across the simulators the engine gives.** A line `# factory: red shards` tells the engine this `verify.sh` can, and the engine gives red its extra slots only when it finds that line. The loop that adds the extra slots' simulators now runs in red mode too, as it does for a full run, and stops at as many simulators as there are flows. With two or more, red goes through the same `maestro test --shard-split N --device <udid,udid>` line a full run without the flows runner takes. Maestro 2.12.1 deals the flows round robin, in the order given as far as its source shows, and writes one merged JUnit report to `--output` (`TestCommand.makeChunkPlans` and `mergeSummaries` in its jar). With one slot, or from an older engine, red runs as before.
 3. **Red's final check is unchanged.** Every named flow must have run, none may pass, and the same lines decide it. It reads the merged report exactly as it read the single one.
 
 Left out:
@@ -49,7 +49,7 @@ From the measurements above, on this Mac's simulator pool of 2:
 | Split across 3 free simulators, on a pool of 3 | about 72 s: the longest share is `days` and `names`, 81 to 82 s | as with 2 | nothing | nothing for one flow |
 | Both, pool of 2 | from 227 to 247 s down to about 160 to 175 s | from 151 to 170 s down to about 85 to 100 s | from 91 to 175 s down to about 60 to 150 s | none |
 
-The split saves time only when the extra simulators are free as red starts. Red never waits for them, but what it holds, another issue's check waits for. In run 4, #136's full run took the second simulator 12 s after red started. With the engine change red would have held both, and that full run would have waited for red to end: about 2.5 minutes with the patch, 4 without it.
+The split saves time only when the extra simulators are free as red starts. Red never waits for them, but what it holds, another issue's check waits for. In run 4, #136's full run took the second simulator 12 s after red started. With both changes red would have held both simulators, and that full run would have waited about 2.5 minutes for red to end. Without the marker line red holds one, as before.
 
 What is unsure: two simulators running at once could make each flow slower than alone. BLNK-Swipe's 13 sharded full runs (12-01 and 12-02) timed 50 flows that also ran alone, and together they took 0.97 times as long sharded. Those flows passed, and no red has run sharded yet.
 
@@ -62,9 +62,9 @@ Both patches are against the project copy of `verify.sh` as it is on `dev` and `
 
 `git apply --check` passes for each patch on each copy it is meant for, and the two applied one after the other give the same file as both at once. The patched script was run against stand-ins for `xcrun`, `xcodebuild` and `maestro`: with slots `1,2,3` and three flows red used `--shard-split 3` on three simulators, with two flows it used two, with slot `1` alone or no slot it ran unsharded as before, a passing flow still failed it with exit 1, and the full run and `--only` still built for the Mac and split as before.
 
-The template repository, `jaechoidev/app-template`, could not be read from this Mac. The README says its `verify.sh` reads `FACTORY_SIMULATOR` and `FACTORY_ACCEPTANCE_DIR` for devices, and none of the three project copies does, so the template's copy is likely newer than these. The same two changes go there by hand if the hunks don't apply: the `mode = green` test of the extra-slot loop becomes `mode != only` with the red cap in the loop, and the macOS build sits inside `if [ "$mode" != red ]`. The owner applies them through the `factory-update-project` skill, on the machine that owns the repositories.
+The template repository, `jaechoidev/app-template`, could not be read from this Mac. The README says its `verify.sh` reads `FACTORY_SIMULATOR` and `FACTORY_ACCEPTANCE_DIR` for devices, and none of the three project copies does, so the template's copy is likely newer than these. The same two changes go there by hand if the hunks don't apply: the `mode = green` test of the extra-slot loop becomes `mode != only` with the red cap in the loop and the marker line next to it, and the macOS build sits inside `if [ "$mode" != red ]`. The owner applies them through the `factory-update-project` skill, on the machine that owns the repositories.
 
-**Order:** apply the template first, then update the engine. The patched `verify.sh` works with today's engine, which gives red one slot. The new engine with today's `verify.sh` gives red extra slots that it doesn't use, and an issue that needs a simulator meanwhile waits for red to end.
+**Order:** either. The patched `verify.sh` works with today's engine, which gives red one slot. The new engine gives red one slot until the project's `verify.sh` has the marker line, so it never holds a simulator a `verify.sh` won't use. If the template's copy is patched by hand, keep the marker as a line of its own: the engine compares each line, trimmed, with `# factory: red shards`.
 
 ### Patch 1: split red's flows across the slots (every project)
 
@@ -83,7 +83,7 @@ The template repository, `jaechoidev/app-template`, could not be read from this 
  set -euo pipefail
  
  # Set these two for this project.
-@@ -89,14 +92,18 @@
+@@ -89,14 +92,20 @@
  fi
  echo "simulator: $SIMULATOR ($udid)"
  
@@ -94,6 +94,8 @@ The template repository, `jaechoidev/app-template`, could not be read from this 
 +# their simulators. The extra slots are a bonus: one whose simulator is
 +# missing is skipped, and the run goes on with the rest. It splits only when
 +# two or more are left. Red uses no more simulators than it has flows.
++# The engine gives red more than one slot only when it finds the next line.
++# factory: red shards
  devices="$udid"
  shards=1
 -if [ "$mode" = green ] && [ -z "${SIMULATOR_UDID:-}" ]; then

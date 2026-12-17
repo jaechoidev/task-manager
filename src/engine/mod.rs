@@ -821,6 +821,17 @@ fn device_line(device: &DeviceInfo) -> String {
     format!("{} ({}, {runs_on})", device.name, device.acceptance.as_str())
 }
 
+/// The line a project's `verify.sh` carries when its red mode splits the
+/// flows across every simulator slot it is given.
+const RED_SHARDS: &str = "# factory: red shards";
+
+/// Whether the `verify.sh` in `worktree` says its red mode splits the flows
+/// across its simulator slots: a line that is `RED_SHARDS` alone. One that
+/// can't be read says no.
+fn splits_red(worktree: &Path) -> bool {
+    std::fs::read_to_string(worktree.join("verify.sh")).is_ok_and(|text| text.lines().any(|line| line.trim() == RED_SHARDS))
+}
+
 /// What a command is told about the slots it holds of the pool `name`, the
 /// first one first: `FACTORY_SLOT_SIMULATOR=2`, and for simulators the list
 /// too, `FACTORY_SLOT_SIMULATORS=2,3`.
@@ -2041,11 +2052,22 @@ impl Run<'_> {
         let mut wanted = step.def.locks.clone();
         wanted.sort();
         wanted.dedup();
-        // How many simulators it may hold. The red check holds no more than
-        // it has new flows: a simulator with no flow to run would only keep
-        // another issue's check waiting.
+        // How many simulators it may hold. The red check holds more than one
+        // only when the worktree's verify.sh says its red mode splits the
+        // flows, and no more than it has new flows. A simulator verify.sh
+        // leaves alone, or one with no flow to run, would only keep another
+        // issue's check waiting.
         let simulators = step.def.simulators.unwrap_or(1) as usize;
-        let simulators = if red { simulators.min(new.len()) } else { simulators };
+        let simulators = if !red {
+            simulators
+        } else if splits_red(&self.worktree) {
+            simulators.min(new.len())
+        } else {
+            if simulators > 1 && new.len() > 1 && self.config.pool("simulator") > 1 {
+                println!("  {}: takes one simulator, since verify.sh has no `{RED_SHARDS}` line", step.name);
+            }
+            1
+        };
         let mut held = Vec::new();
         let mut env: Vec<(String, String)> = self.device_env();
         for name in &wanted {
@@ -4037,5 +4059,25 @@ mod tests {
         assert_eq!(env("simulator", &[2]), ["FACTORY_SLOT_SIMULATORS=2", "FACTORY_SLOT_SIMULATOR=2"]);
         assert_eq!(env("simulator", &[1, 3]), ["FACTORY_SLOT_SIMULATORS=1,3", "FACTORY_SLOT_SIMULATOR=1"]);
         assert_eq!(env("ios-device", &[1]), ["FACTORY_SLOT_IOS_DEVICE=1"]);
+    }
+
+    #[test]
+    fn only_a_verify_sh_with_the_marker_line_splits_red() {
+        let dir = std::env::temp_dir().join(format!("factory-red-shards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No verify.sh at all.
+        assert!(!splits_red(&dir));
+        let says = |text: &str| {
+            std::fs::write(dir.join("verify.sh"), text).unwrap();
+            splits_red(&dir)
+        };
+        assert!(says("#!/usr/bin/env bash\n# factory: red shards\ndevices=\"$udid\"\n"));
+        assert!(says("if true; then\n  # factory: red shards  \nfi\n"));
+        // Today's template, and the words inside another line.
+        assert!(!says("#!/usr/bin/env bash\nshards=1\n"));
+        assert!(!says("echo \"# factory: red shards\"\n"));
+        assert!(!says("# factory: red shards later\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
