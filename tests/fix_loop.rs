@@ -607,8 +607,13 @@ fi
 if grep -q "You are the acceptance writer" "$STUB_DIR/claude.prompt.$n"; then
   echo acceptance >> "$STUB_DIR/claude.roles"
   mkdir -p .maestro
-  printf '%s\n' 'appId: com.example.trial' '---' '- launchApp' '- tapOn:' '    id: "a.b"' > .maestro/a.yaml
-  reply '{"summary":"taps the element","flows":[".maestro/a.yaml"],"added_ids":[],"notes":"the element must be tappable"}'
+  # With STUB_NEW_FLOWS, as `a b c`, it writes each of those flows, not a alone.
+  written=""
+  for stem in ${STUB_NEW_FLOWS:-a}; do
+    printf '%s\n' 'appId: com.example.trial' '---' '- launchApp' '- tapOn:' '    id: "a.b"' > ".maestro/$stem.yaml"
+    written="$written${written:+,}\".maestro/$stem.yaml\""
+  done
+  reply "{\"summary\":\"taps the element\",\"flows\":[$written],\"added_ids\":[],\"notes\":\"the element must be tappable\"}"
   exit 0
 fi
 echo review >> "$STUB_DIR/claude.roles"
@@ -660,6 +665,15 @@ echo "$*" >> "$STUB_DIR/verify.args"
 echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
 # Whether the engine offered its flows runner, one line per call.
 echo "${FACTORY_FLOWS_RUNNER:+runner}" >> "$STUB_DIR/verify.runner"
+# Every simulator slot held at this moment and the step holding it, as
+# `1:red 2:red`, one line per call.
+held=""
+for note in "$FACTORY_HOME"/locks/simulator-*.holder; do
+  [ -f "$note" ] || continue
+  slot=$(basename "$note" .holder)
+  held="$held${held:+ }${slot#simulator-}:$(sed -n 's/.*"what":"\([^"]*\)".*/\1/p' "$note")"
+done
+echo "$held" >> "$STUB_DIR/verify.held"
 # The device the engine named, one line per call.
 echo "$FACTORY_DEVICE $FACTORY_ACCEPTANCE $FACTORY_DEVICES $FACTORY_SIMULATOR $FACTORY_ACCEPTANCE_DIR" >> "$STUB_DIR/verify.device"
 # With STUB_FULL=runner, every full call hands the flows to that runner,
@@ -1087,6 +1101,17 @@ impl Trial {
     /// Sets this machine's pool sizes, as `factory capacity --write` would.
     fn with_pools(self, pools: &str) -> Trial {
         fs::write(self.dir.join("home/config.yaml"), format!("pools: {pools}\n")).unwrap();
+        self
+    }
+
+    /// Gives verify.sh on dev the line that says its red mode splits the
+    /// flows across its simulators, as the patched template's does.
+    fn with_red_shards(self) -> Trial {
+        let repo = self.dir.join("repo");
+        let script = fs::read_to_string(repo.join("verify.sh")).unwrap();
+        executable(&repo.join("verify.sh"), &format!("{script}# factory: red shards\n"));
+        self.git(&repo, &["commit", "--quiet", "-am", "verify.sh splits red"]);
+        self.git(&repo, &["push", "--quiet", "origin", "dev"]);
         self
     }
 
@@ -1788,6 +1813,100 @@ fn a_full_run_with_one_simulator_takes_just_that() {
     let (output, text) = trial.run("right-first-time", "approve");
     assert!(output.status.success(), "{text}");
     assert_eq!(trial.stub("verify.slots").lines().last(), Some("1"), "{text}");
+}
+
+/// An issue that adds these flows, each tapping the element `a.b`.
+fn issue_adding(flows: &[&str]) -> String {
+    let flows: Vec<String> = flows.iter().map(|stem| format!("{{\"file\":\"{stem}.yaml\",\"new\":true}}")).collect();
+    let marker = format!("{{\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"The element can be tapped\"],\"flows\":[{}],\"accessibility_ids\":[\"a.b\"]}}", flows.join(","));
+    format!("<!-- factory:issue {marker} -->\n\nAdd the element.\n")
+}
+
+/// The calls verify.sh got, each as its arguments, its slots and every
+/// simulator slot held at that moment: `("--red ...", "1,2", "1:red 2:red")`.
+fn verify_calls(trial: &Trial) -> Vec<(String, String, String)> {
+    let (args, slots, held) = (stub_lines(trial, "verify.args"), stub_lines(trial, "verify.slots"), stub_lines(trial, "verify.held"));
+    assert!(args.len() == slots.len() && args.len() == held.len(), "{args:?} {slots:?} {held:?}");
+    args.into_iter().zip(slots).zip(held).map(|((args, slots), held)| (args, slots, held)).collect()
+}
+
+#[test]
+fn the_red_check_takes_every_free_simulator_and_lets_the_extra_ones_go() {
+    let trial = Trial::build("red-slots", WORKFLOW_WITH_ACCEPTANCE, &issue_adding(&["a", "b", "c"])).with_pools("{simulator: 3}").with_red_shards();
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve"), ("STUB_NEW_FLOWS", "a b c")];
+    let (output, text) = trial.run_with(&env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("red: has simulators 1, 2, 3 of 3"), "{text}");
+    // Red held all three for its three flows, and only while it ran: the
+    // verify round after it holds its one, and nobody holds the others.
+    let calls = verify_calls(&trial);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], ("--red .maestro/a.yaml .maestro/b.yaml .maestro/c.yaml".to_string(), "1,2,3".to_string(), "1:red 2:red 3:red".to_string()));
+    assert_eq!((calls[1].1.as_str(), calls[1].2.as_str()), ("1", "1:verify"), "{calls:?}");
+    // Nothing is held once the run is over.
+    assert!(!fs::read_dir(trial.dir.join("home/locks")).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().ends_with(".holder")), "{text}");
+}
+
+#[test]
+fn the_red_check_holds_one_simulator_when_verify_sh_does_not_split_it() {
+    // Today's template: its red mode uses the first slot only, so red takes
+    // that one, as before, and leaves the two free ones to other issues.
+    let trial = Trial::build("red-slots-unsplit", WORKFLOW_WITH_ACCEPTANCE, &issue_adding(&["a", "b", "c"])).with_pools("{simulator: 3}");
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve"), ("STUB_NEW_FLOWS", "a b c")];
+    let (output, text) = trial.run_with(&env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("red: takes one simulator, since verify.sh has no `# factory: red shards` line"), "{text}");
+    assert!(text.contains("red: has simulator 1 of 3") && !text.contains("red: has simulators"), "{text}");
+    let calls = verify_calls(&trial);
+    assert_eq!(calls[0], ("--red .maestro/a.yaml .maestro/b.yaml .maestro/c.yaml".to_string(), "1".to_string(), "1:red".to_string()));
+    assert_eq!((calls[1].1.as_str(), calls[1].2.as_str()), ("1", "1:verify"), "{calls:?}");
+}
+
+#[test]
+fn the_red_check_takes_no_busy_simulator_and_no_more_than_its_flows() {
+    // Another issue holds simulator 2. Red has two flows, so it takes 1 and
+    // 3 without waiting for 2, and a pool of four leaves 4 alone.
+    let trial = Trial::build("red-slots-busy", WORKFLOW_WITH_ACCEPTANCE, &issue_adding(&["a", "b"])).with_pools("{simulator: 4}").with_red_shards();
+    fs::create_dir_all(trial.dir.join("home/locks")).unwrap();
+    let busy = fs::OpenOptions::new().create(true).truncate(false).write(true).open(trial.dir.join("home/locks/simulator-2.lock")).unwrap();
+    busy.try_lock().unwrap();
+    let env = [("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve"), ("STUB_NEW_FLOWS", "a b")];
+    let (output, text) = trial.run_with(&env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("red: has simulators 1, 3 of 4"), "{text}");
+    assert!(!text.contains("waiting for a free simulator"), "{text}");
+    let calls = verify_calls(&trial);
+    assert_eq!((calls[0].1.as_str(), calls[0].2.as_str()), ("1,3", "1:red 3:red"), "{calls:?}");
+    assert_eq!((calls[1].1.as_str(), calls[1].2.as_str()), ("1", "1:verify"), "{calls:?}");
+    drop(busy);
+}
+
+#[test]
+fn the_red_check_never_uses_a_lent_mac() {
+    // A Mac is lent and this one is paused for full runs. Red still runs
+    // here, on this Mac's own free simulators, and gets no flows runner
+    // even when the engine was started with one.
+    let trial = Trial::build("red-not-lent", WORKFLOW_WITH_ACCEPTANCE, &issue_adding(&["a", "b", "c"])).with_red_shards();
+    fs::write(trial.dir.join("home/config.yaml"), "pools: {simulator: 2}\nhere_paused: true\nremote_simulators: [{ host: m, user: r, slots: 3 }]\n").unwrap();
+    let ssh = trial.dir.join("ssh");
+    executable(&ssh, "#!/bin/sh\necho \"$*\" >> \"$STUB_DIR/ssh.calls\"\nexit 255\n");
+    let runner = trial.dir.join("runner");
+    executable(&runner, "#!/bin/sh\necho \"$*\" >> \"$STUB_DIR/runner.calls\"\nexit 1\n");
+    let env = [
+        ("STUB_DEV", "adds-its-id"),
+        ("STUB_REVIEW", "approve"),
+        ("STUB_NEW_FLOWS", "a b c"),
+        ("FACTORY_SSH", ssh.to_str().unwrap()),
+        ("FACTORY_FLOWS_RUNNER", runner.to_str().unwrap()),
+    ];
+    let (output, text) = trial.run_with(&env);
+    assert!(output.status.success(), "{text}");
+    let calls = verify_calls(&trial);
+    assert!(calls[0].0.starts_with("--red "), "{calls:?}");
+    assert_eq!((calls[0].1.as_str(), calls[0].2.as_str()), ("1,2", "1:red 2:red"), "{calls:?}");
+    // No check was offered a runner, and nothing asked the lent Mac.
+    assert_eq!(stub_lines(&trial, "verify.runner"), ["", ""], "{text}");
+    assert!(!trial.dir.join("stub/ssh.calls").exists() && !trial.dir.join("stub/runner.calls").exists(), "{text}");
 }
 
 /// An issue that relies on the flow `a.yaml`, which is already there.
@@ -3096,6 +3215,32 @@ fn kept_flows_are_checked_red_again_when_the_base_moved() {
     assert_eq!(runs.len(), 2);
     assert!(runs[0].join("02-red.stdout.log").exists());
     assert!(runs[1].join("01-red.stdout.log").exists() && !runs[1].join("02-red.stdout.log").exists());
+}
+
+#[test]
+fn red_on_kept_flows_takes_its_simulators_as_the_red_step_does() {
+    // As above, with two new flows, three simulators and a verify.sh that
+    // splits red. Red on the kept flows, at the acceptance step, takes the
+    // free ones and lets them go like the red step in the first attempt.
+    let trial = Trial::build("keep-flows-slots", &kept_flows_workflow(true), &issue_adding(&["a", "b"])).with_pools("{simulator: 3}").with_red_shards();
+    let env = [
+        ("STUB_DEV", "id-base-moves"),
+        ("STUB_REVIEW", "approve"),
+        ("STUB_GITHUB", "red-once"),
+        ("STUB_JUDGE", "retry-keep"),
+        ("STUB_REAL_DELETE", "1"),
+        ("STUB_NEW_FLOWS", "a b"),
+    ];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("acceptance: kept the flows from attempt 1, red again since dev moved"), "{text}");
+    let calls = verify_calls(&trial);
+    let reds: Vec<(&str, &str)> = calls.iter().filter(|(args, _, _)| args.starts_with("--red")).map(|(_, slots, held)| (slots.as_str(), held.as_str())).collect();
+    assert_eq!(reds, [("1,2", "1:red 2:red"); 2], "{calls:?}");
+    // Every other check holds one, alone.
+    for (args, slots, held) in calls.iter().filter(|(args, _, _)| !args.starts_with("--red")) {
+        assert_eq!((slots.as_str(), held.as_str()), ("1", "1:verify"), "{args:?}: {calls:?}");
+    }
 }
 
 #[test]

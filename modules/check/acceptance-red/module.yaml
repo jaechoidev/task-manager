@@ -8,3 +8,8 @@ run: ./verify.sh --red {{new_flows}}
 pass_when: exit_code == 0
 timeout_minutes: 20
 locks: [simulator]
+# Waits for one simulator. When verify.sh has a line that is
+# `# factory: red shards` alone, it also takes any other free one of this
+# Mac's, up to three and no more than it has new flows. All go back when it
+# ends.
+simulators: 3
