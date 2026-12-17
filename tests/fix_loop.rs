@@ -521,6 +521,22 @@ XML
   fi
   echo "red: $*"; exit 0
 fi
+# With STUB_ROUND_FLAKY, the first round fails its first flow once, as a
+# flaky flow does. With STUB_ROUND_REPORT, every round that fails says its
+# first flow failed. Both leave the report a real round leaves.
+round_report() {
+  mkdir -p build/verify
+  printf '%s\n' "<testsuites><testsuite name=\"Test Suite\"><testcase id=\"$1\" name=\"$1\" classname=\"$1\" time=\"1.0\" status=\"ERROR\"><failure>Element not found</failure></testcase></testsuite></testsuites>" > build/verify/report.xml
+  echo "flows: failed"
+  exit 1
+}
+if [ "$1" = "--only" ] && [ -n "$2" ] && [ -n "$STUB_ROUND_FLAKY" ] && [ ! -f "$STUB_DIR/round.failed" ]; then
+  touch "$STUB_DIR/round.failed"
+  round_report "$(basename "$2" .yaml)"
+fi
+if [ "$1" = "--only" ] && [ -n "$2" ] && [ -n "$STUB_ROUND_REPORT" ] && ! grep -rq FIXED Sources 2>/dev/null; then
+  round_report "$(basename "$2" .yaml)"
+fi
 # With STUB_FULL set, the first full call (no arguments) fails. With
 # `report` it leaves a Maestro report in which flow b failed, and with
 # `no-report` it leaves none, as when the build fails. It also removes the
@@ -3280,3 +3296,34 @@ fn the_last_project_to_stop_exporting_leaves_only_its_handoffs_in_the_vault() {
     assert!(!vault.join("INDEX.md").exists() && !vault.join("r/archive").exists() && !vault.join("r/_overview.md").exists(), "{synced}");
     assert_eq!(fs::read_dir(vault.join("r/handoffs")).unwrap().count(), 1, "{synced}");
 }
+
+#[test]
+fn a_round_whose_flow_fails_once_passes_on_its_rerun() {
+    let trial = full_run_trial("round-flaky");
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_FLAKY", "1")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    // The round's flow failed, ran alone once more, and passed: no fix round.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml", "--only .maestro/a.yaml"], "{text}");
+    assert!(text.contains("  verify: 1 flow failed, so it runs once more: ./verify.sh --only '.maestro/a.yaml'"), "{text}");
+    assert!(text.contains("  verify: a failed, then passed on a rerun (flaky)"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "{text}");
+    // The reviewer's verify result names it, and so does the pull request.
+    assert!(trial.stub("claude.prompt.1").contains("verify: a failed, then passed on a rerun (flaky)"), "{text}");
+    let body = trial.json("pr.json")["body"].as_str().unwrap_or_default().to_string();
+    assert!(body.contains("- Flaky flow in pass 1: verify: a failed, then passed on a rerun (flaky)"), "{body}");
+}
+
+#[test]
+fn a_round_whose_flow_fails_again_goes_back_to_the_developer() {
+    let trial = full_run_trial("round-real");
+    let env = [("STUB_DEV", "fix-on-second"), ("STUB_REVIEW", "approve"), ("STUB_ROUND_REPORT", "1")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // The round, its rerun, then the fix round.
+    assert_eq!(round_lines(&trial), vec!["--only .maestro/a.yaml"; 3], "{text}");
+    assert!(text.contains("  verify: a failed again on a rerun"), "{text}");
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("The flows that failed ran once more") && prompt.contains("a failed again on a rerun"), "{prompt}");
+}
+

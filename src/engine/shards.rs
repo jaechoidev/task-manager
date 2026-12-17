@@ -657,7 +657,8 @@ struct Share<'a> {
 
 /// One Maestro's part of the run: its flows, where it ran, and how it ended.
 struct Shard {
-    /// As the log names it: `simulator 2`, `simulator 2's rerun`, or `m's simulator 1`.
+    /// As the log names it: `simulator 2`, `simulator 2's rerun`,
+    /// `simulator 2's second try`, or `m's simulator 1`.
     name: String,
     /// `here`, or the lent Mac's name, for the history.
     host: String,
@@ -699,18 +700,29 @@ fn driver_lost(case: &Case, flows: &[String], cwd: &Path) -> Option<String> {
     file_of(case, flows, cwd)
 }
 
+/// Which of a run's passes on this Mac's simulators a Maestro belongs to.
+/// Each pass keeps its own report and debug folder.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// The split.
+    First,
+    /// The flows a lent Mac lost.
+    Lost,
+    /// The flows that failed, once more before their failure counts.
+    Again,
+}
+
 /// Runs one Maestro on each of this Mac's devices that has flows in
-/// `lists`, all at once, and waits for them. `again` is the rerun of flows
-/// a lent Mac lost. The children stay in this process group, so a step's
-/// timeout, which kills the group, ends them too.
-fn run_here(opts: &RunFlows, lists: &[Vec<String>], shard_dir: &Path, again: bool) -> Result<Vec<Shard>> {
+/// `lists`, all at once, and waits for them. The children stay in this
+/// process group, so a step's timeout, which kills the group, ends them too.
+fn run_here(opts: &RunFlows, lists: &[Vec<String>], shard_dir: &Path, pass: Pass) -> Result<Vec<Shard>> {
     let mut running = Vec::new();
     for (i, list) in lists.iter().enumerate().filter(|(_, list)| !list.is_empty()) {
         let n = i + 1;
-        let (output, debug, prefix, name) = if again {
-            (shard_dir.join(format!("rerun-{n}.xml")), format!("rerun-{n}"), format!("[rerun {n}] "), format!("simulator {n}'s rerun"))
-        } else {
-            (shard_dir.join(format!("{n}.xml")), format!("sim-{n}"), format!("[{n}] "), format!("simulator {n}"))
+        let (output, debug, prefix, name) = match pass {
+            Pass::First => (shard_dir.join(format!("{n}.xml")), format!("sim-{n}"), format!("[{n}] "), format!("simulator {n}")),
+            Pass::Lost => (shard_dir.join(format!("rerun-{n}.xml")), format!("rerun-{n}"), format!("[rerun {n}] "), format!("simulator {n}'s rerun")),
+            Pass::Again => (shard_dir.join(format!("again-{n}.xml")), format!("again-{n}"), format!("[again {n}] "), format!("simulator {n}'s second try")),
         };
         let mut child = Command::new("maestro")
             .args(["--device", &opts.devices[i], "test", "--format", "junit", "--output"])
@@ -739,9 +751,90 @@ fn run_here(opts: &RunFlows, lists: &[Vec<String>], shard_dir: &Path, again: boo
     Ok(shards)
 }
 
+/// Takes in the cases of these shards, in order, so each flow's latest
+/// result stands: a rerun's over a lent Mac's, a second try's over a first.
+/// A lent Mac's own failure is dropped, but the history keeps it.
+fn keep_latest<'a>(shards: impl IntoIterator<Item = &'a Shard>, flows: &[String], cwd: &Path, history: &mut History, kept: &mut Vec<(Option<String>, Case)>) {
+    for shard in shards {
+        for case in shard.report.as_deref().map(cases).unwrap_or_default() {
+            let file = file_of(&case, flows, cwd);
+            let dropped = shard.host != HERE && driver_lost(&case, flows, cwd).is_some();
+            if let Some(file) = &file {
+                history.record_outcome(file, &shard.host, case.passed, case.seconds);
+                if let (false, Some(seconds)) = (dropped, case.seconds) {
+                    history.record(file, seconds);
+                }
+                if !dropped {
+                    kept.retain(|(earlier, _)| earlier.as_ref() != Some(file));
+                }
+            }
+            if !dropped {
+                kept.push((file, case));
+            }
+        }
+    }
+}
+
+/// The flows whose latest result failed, in the run's order.
+fn failed_flows(flows: &[String], kept: &[(Option<String>, Case)]) -> Vec<String> {
+    flows.iter().filter(|flow| kept.iter().any(|(file, case)| file.as_deref() == Some(flow.as_str()) && !case.passed)).cloned().collect()
+}
+
+/// Whether every flow has a result and passed, and the flows with none.
+fn verdict<'a>(flows: &'a [String], kept: &[(Option<String>, Case)]) -> (bool, Vec<&'a String>) {
+    let mut missing: Vec<&String> = Vec::new();
+    let mut passed = true;
+    for flow in flows {
+        let mine: Vec<&Case> = kept.iter().filter(|(file, _)| file.as_deref() == Some(flow.as_str())).map(|(_, case)| case).collect();
+        if mine.is_empty() {
+            missing.push(flow);
+            passed = false;
+        } else if mine.iter().any(|case| !case.passed) {
+            passed = false;
+        }
+    }
+    (passed, missing)
+}
+
+/// How the log names a flow: its file name without the extension.
+fn flow_label(flow: &str) -> &str {
+    Path::new(flow).file_stem().and_then(|stem| stem.to_str()).unwrap_or(flow)
+}
+
+/// What ends the line that names a flaky flow. The engine finds those
+/// lines in the runner's summary by it.
+pub const FLAKY: &str = " (flaky)";
+
+/// What the log says of a flow that failed and ran once more, by how its
+/// second try went: flaky when it passed then, as in `full: after-drop
+/// failed, then passed on a rerun (flaky)`, failed again when it didn't,
+/// and its failure standing when the second try left no result for it.
+pub fn again_line(label: &str, flow: &str, passed: Option<bool>) -> String {
+    let name = flow_label(flow);
+    match passed {
+        Some(true) => format!("{label}: {name} failed, then passed on a rerun{FLAKY}"),
+        Some(false) => format!("{label}: {name} failed again on a rerun"),
+        None => format!("{label}: {name} failed, and its rerun left no result, so the failure stands"),
+    }
+}
+
+/// One line for each flow that failed and ran once more, from each flow's
+/// latest result and the second try's shards.
+fn again_lines(label: &str, failed: &[String], kept: &[(Option<String>, Case)], again: &[Shard], flows: &[String], cwd: &Path) -> Vec<String> {
+    let tried: Vec<String> = again.iter().flat_map(|shard| shard.report.as_deref().map(cases).unwrap_or_default()).filter_map(|case| file_of(&case, flows, cwd)).collect();
+    failed
+        .iter()
+        .map(|flow| {
+            let passed = kept.iter().any(|(file, case)| file.as_deref() == Some(flow.as_str()) && case.passed);
+            again_line(label, flow, if passed { Some(true) } else if tried.contains(flow) { Some(false) } else { None })
+        })
+        .collect()
+}
+
 /// Runs the flows on the devices, one Maestro each, and on the simulators
 /// of any Mac lent to the run, split by past times, and leaves one report.
-/// True when every flow passed.
+/// A flow that fails runs once more here before it counts. True when every
+/// flow passed.
 pub fn run_flows(opts: &RunFlows) -> Result<bool> {
     if opts.devices.is_empty() {
         bail!("no simulator to run on: --devices is empty");
@@ -910,7 +1003,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             })
             .collect();
         let started = Instant::now();
-        let here = run_here(opts, &lists[..opts.devices.len()], &shard_dir, false);
+        let here = run_here(opts, &lists[..opts.devices.len()], &shard_dir, Pass::First);
         let here_took = started.elapsed();
         let sent: Vec<_> = sending.into_iter().map(|share| share.join().unwrap_or_else(|_| (Err("its thread panicked".to_string()), ShareClock::default(), Duration::ZERO))).collect();
         here.map(|here| (here, sent, here_took))
@@ -992,41 +1085,28 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
         Vec::new()
     } else {
         let timed: Vec<(String, f64)> = rerun.iter().map(|flow| (flow.clone(), history.expected_here(flow))).collect();
-        run_here(opts, &split(&timed, opts.devices.len()), &shard_dir, true)?
+        run_here(opts, &split(&timed, opts.devices.len()), &shard_dir, Pass::Lost)?
     };
 
-    // Each flow's latest result stands: the rerun's over a lent Mac's. A
-    // lent Mac's own failure is dropped, but the history keeps it.
     let mut kept: Vec<(Option<String>, Case)> = Vec::new();
-    for shard in shards.iter().chain(&reruns) {
-        for case in shard.report.as_deref().map(cases).unwrap_or_default() {
-            let file = file_of(&case, &flows, &cwd);
-            let dropped = shard.host != HERE && driver_lost(&case, &flows, &cwd).is_some();
-            if let Some(file) = &file {
-                history.record_outcome(file, &shard.host, case.passed, case.seconds);
-                if let (false, Some(seconds)) = (dropped, case.seconds) {
-                    history.record(file, seconds);
-                }
-                if !dropped {
-                    kept.retain(|(earlier, _)| earlier.as_ref() != Some(file));
-                }
-            }
-            if !dropped {
-                kept.push((file, case));
-            }
-        }
+    keep_latest(shards.iter().chain(&reruns), &flows, &cwd, &mut history, &mut kept);
+    // A flow that failed, here or on a lent Mac, runs once more before its
+    // failure counts. That is here, on the simulators this run holds: the
+    // lent Macs are let go by now. Passing then, it was flaky.
+    let failed = failed_flows(&flows, &kept);
+    let again = if failed.is_empty() {
+        Vec::new()
+    } else {
+        let they = if failed.len() == 1 { "it runs" } else { "they run" };
+        note(opts, &format!("{label}: {} failed, so {they} once more here: {}", plural(failed.len(), "flow"), failed.join(", ")))?;
+        let timed: Vec<(String, f64)> = failed.iter().map(|flow| (flow.clone(), history.expected_here(flow))).collect();
+        run_here(opts, &split(&timed, opts.devices.len()), &shard_dir, Pass::Again)?
+    };
+    keep_latest(&again, &flows, &cwd, &mut history, &mut kept);
+    for line in again_lines(label, &failed, &kept, &again, &flows, &cwd) {
+        note(opts, &line)?;
     }
-    let mut missing: Vec<&String> = Vec::new();
-    let mut passed = true;
-    for flow in &flows {
-        let mine: Vec<&Case> = kept.iter().filter(|(file, _)| file.as_deref() == Some(flow.as_str())).map(|(_, case)| case).collect();
-        if mine.is_empty() {
-            missing.push(flow);
-            passed = false;
-        } else if mine.iter().any(|case| !case.passed) {
-            passed = false;
-        }
-    }
+    let (passed, missing) = verdict(&flows, &kept);
     std::fs::write(&opts.report, merge(kept.iter().map(|(_, case)| case))).with_context(|| format!("writing {}", opts.report.display()))?;
 
     if let Some(repo) = &opts.repo {
@@ -1449,5 +1529,67 @@ mod tests {
         assert_eq!(merged.matches("status=\"SUCCESS\"").count(), 2, "{merged}");
         assert!(merged.starts_with("<?xml") && merged.contains("<testsuites>") && merged.trim_end().ends_with("</testsuites>"), "{merged}");
         assert!(crate::engine::flows::failed_in_report(&merged).is_empty());
+    }
+
+    const DROP: &str = ".maestro/after-drop.yaml";
+    const LAUNCH: &str = ".maestro/launch.yaml";
+
+    /// What one of this Mac's Maestros left: a report with these flows and
+    /// whether each passed, or none.
+    fn shard_of(results: Option<&[(&str, bool)]>) -> Shard {
+        let report = results.map(|results| {
+            let body: String = results
+                .iter()
+                .map(|(flow, passed)| format!("<testcase name=\"{}\" file=\"{flow}\" time=\"1.0\" status=\"{}\"/>", flow_label(flow), if *passed { "SUCCESS" } else { "ERROR" }))
+                .collect();
+            format!("<testsuites><testsuite name=\"Test Suite\">{body}</testsuite></testsuites>")
+        });
+        Shard { name: "simulator 1".into(), host: HERE.into(), flows: Vec::new(), report, exit: "1".into() }
+    }
+
+    /// The first pass, where after-drop failed and launch passed, then the
+    /// second try of what failed. Gives the lines said of the second try,
+    /// whether the run passed, its merged report, and after-drop's outcomes.
+    fn first_then_again(again: Option<&[(&str, bool)]>) -> (Vec<String>, bool, String, Vec<bool>) {
+        let flows = vec![DROP.to_string(), LAUNCH.to_string()];
+        let cwd = scratch("again");
+        let mut history = History::default();
+        let mut kept = Vec::new();
+        keep_latest(&[shard_of(Some(&[(LAUNCH, true), (DROP, false)]))], &flows, &cwd, &mut history, &mut kept);
+        let failed = failed_flows(&flows, &kept);
+        assert_eq!(failed, [DROP]);
+        let again = [shard_of(again)];
+        keep_latest(&again, &flows, &cwd, &mut history, &mut kept);
+        let lines = again_lines("full", &failed, &kept, &again, &flows, &cwd);
+        let (passed, missing) = verdict(&flows, &kept);
+        assert!(missing.is_empty(), "{missing:?}");
+        let outcomes = history.outcomes[DROP].iter().map(|outcome| outcome.passed).collect();
+        (lines, passed, merge(kept.iter().map(|(_, case)| case)), outcomes)
+    }
+
+    #[test]
+    fn a_flow_that_passes_on_its_rerun_is_flaky_and_the_run_passes() {
+        let (lines, passed, report, outcomes) = first_then_again(Some(&[(DROP, true)]));
+        assert_eq!(lines, ["full: after-drop failed, then passed on a rerun (flaky)"]);
+        assert!(lines[0].ends_with(FLAKY));
+        assert!(passed);
+        // The report holds the pass, so no flow is carried. The history keeps both.
+        assert!(crate::engine::flows::failed_in_report(&report).is_empty(), "{report}");
+        assert_eq!(report.matches("<testcase ").count(), 2, "{report}");
+        assert_eq!(outcomes, [false, true]);
+    }
+
+    #[test]
+    fn a_flow_that_fails_its_rerun_still_fails_the_run() {
+        let (lines, passed, report, outcomes) = first_then_again(Some(&[(DROP, false)]));
+        assert_eq!(lines, ["full: after-drop failed again on a rerun"]);
+        assert!(!passed);
+        assert_eq!(crate::engine::flows::failed_in_report(&report), ["after-drop"], "{report}");
+        assert_eq!(outcomes, [false, false]);
+        // A rerun that leaves no report leaves the first failure standing.
+        let (lines, passed, report, _) = first_then_again(None);
+        assert_eq!(lines, ["full: after-drop failed, and its rerun left no result, so the failure stands"]);
+        assert!(!passed);
+        assert_eq!(crate::engine::flows::failed_in_report(&report), ["after-drop"], "{report}");
     }
 }

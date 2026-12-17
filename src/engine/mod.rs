@@ -252,6 +252,8 @@ struct Progress {
     approved_patch: Option<String>,
     #[serde(default)]
     carried: Vec<String>,
+    #[serde(default)]
+    flaky: Vec<String>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -399,6 +401,10 @@ struct Run<'a> {
     /// Flows a full run failed, as repo paths. Every round runs them too,
     /// until a full run passes.
     carried: Vec<String>,
+    /// Each flow that failed and then passed on a rerun, as its line in the
+    /// log with the pass it was in: `pass 3: full: after-drop failed, then
+    /// passed on a rerun (flaky)`.
+    flaky: Vec<String>,
 }
 
 /// How merging the base branch in went.
@@ -699,6 +705,7 @@ impl Run<'_> {
             review: self.review.clone(),
             approved_patch: self.approved_patch.clone(),
             carried: self.carried.clone(),
+            flaky: self.flaky.clone(),
         };
         // Written whole or not at all, so a crash never leaves half a file.
         let file = self.run_dir.join("progress.json");
@@ -741,6 +748,7 @@ impl Run<'_> {
         self.review = progress.review;
         self.approved_patch = progress.approved_patch;
         self.carried = progress.carried;
+        self.flaky = progress.flaky;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
 
@@ -1570,7 +1578,9 @@ impl Run<'_> {
         if !wanted.is_empty() {
             self.store.set_stage(&self.repo, self.issue.number, &step.name, "running", None)?;
         }
-        if full {
+        // A round's second try of its failed flows reads them from the report too.
+        let tries_again = !red && step.def.tries_failed_flows_again();
+        if full || tries_again {
             // The flows a failed full run carries are read from the report it
             // leaves. An older verify.sh clears the report only once the flows
             // start, so a build failure would leave an earlier check's behind.
@@ -1604,27 +1614,75 @@ impl Run<'_> {
             env.push(("FACTORY_FLOWS_RUNNER".into(), runner.display().to_string()));
         }
         println!("  {}: running {command}", step.name);
-        let outcome = proc::run(&proc::Spec {
-            program: "/bin/sh",
-            args: vec!["-c".into(), command.clone()],
-            cwd: &self.worktree,
-            stdin: None,
-            stdout: &stdout,
-            stderr: &stderr,
-            timeout: Duration::from_secs(step.def.timeout_minutes.unwrap_or(20) * 60),
-            env,
-            // Only `device_env` sets it, so a device without simulators runs with none.
-            unset: vec!["FACTORY_SIMULATOR".to_string()],
-        })?;
-        drop(held);
+        let timeout = Duration::from_secs(step.def.timeout_minutes.unwrap_or(20) * 60);
+        let worktree = self.worktree.clone();
+        let run = |command: &str, stdout: &Path, stderr: &Path| {
+            proc::run(&proc::Spec {
+                program: "/bin/sh",
+                args: vec!["-c".into(), command.to_string()],
+                cwd: &worktree,
+                stdin: None,
+                stdout,
+                stderr,
+                timeout,
+                env: env.clone(),
+                // Only `device_env` sets it, so a device without simulators runs with none.
+                unset: vec!["FACTORY_SIMULATOR".to_string()],
+            })
+        };
+        let mut outcome = run(&command, &stdout, &stderr)?;
+        // The runner's lines, and the flows it found flaky.
+        let mut flaky: Vec<String> = Vec::new();
         if let Ok(lines) = std::fs::read_to_string(&summary) {
             for line in lines.lines() {
                 println!("  {line}");
+                if line.ends_with(shards::FLAKY) {
+                    flaky.push(line.to_string());
+                }
+            }
+        }
+        let files = [None, None, Some(stdout.as_path()), Some(stderr.as_path())];
+        self.record(step, &step.name, 1, if outcome.ok() { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
+        let mut took = outcome.duration;
+        let (mut stdout, mut stderr) = (stdout, stderr);
+
+        // A round whose flows failed runs just those once more, on the
+        // simulator it still holds, before the failure counts. A failure
+        // that leaves no report, as a failed build does, names no flow.
+        let mut tried: Vec<String> = Vec::new();
+        let failed = if tries_again && !outcome.ok() && !outcome.timed_out && outcome.exit_code != Some(COULD_NOT_RUN) { self.flows_to_try_again() } else { Vec::new() };
+        if !failed.is_empty() {
+            let again = template.replace("{{issue_flows}}", &quoted(&failed));
+            let they = if failed.len() == 1 { "1 flow failed, so it runs" } else { "flows failed, so they run" };
+            println!("  {}: {they} once more: {again}", step.name);
+            let (again_out, again_err) = (self.run_dir.join(format!("{stem}-again.stdout.log")), self.run_dir.join(format!("{stem}-again.stderr.log")));
+            // What the second try says is read from its own report only.
+            let _ = std::fs::remove_file(self.worktree.join(flows::REPORT));
+            outcome = run(&again, &again_out, &again_err)?;
+            took += outcome.duration;
+            let files = [None, None, Some(again_out.as_path()), Some(again_err.as_path())];
+            self.record(step, &step.name, 2, if outcome.ok() { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
+            let (still, ran, _) = if outcome.ok() { (Vec::new(), failed.clone(), Vec::new()) } else { self.report_flows() };
+            for flow in &failed {
+                let passed = if still.contains(flow) { Some(false) } else if ran.contains(flow) { Some(true) } else { None };
+                let line = shards::again_line(&step.name, flow, passed);
+                println!("  {line}");
+                if passed == Some(true) {
+                    flaky.push(line.clone());
+                }
+                tried.push(line);
+            }
+            (stdout, stderr) = (again_out, again_err);
+        }
+        drop(held);
+        // The judgment and the pull request see each flaky flow, by pass.
+        for line in &flaky {
+            let noted = format!("pass {}: {line}", self.round + 1);
+            if !self.flaky.contains(&noted) {
+                self.flaky.push(noted);
             }
         }
         let passed = outcome.ok();
-        let files = [None, None, Some(stdout.as_path()), Some(stderr.as_path())];
-        self.record(step, &step.name, 1, if passed { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
 
         if !passed {
             let why = match outcome.exit_code {
@@ -1656,15 +1714,23 @@ impl Run<'_> {
             // A workflow whose rounds run every flow has no round for a
             // failed flow to join.
             let carried = if full && self.scoped_rounds { self.carry_failed_flows() } else { String::new() };
+            let again = if tried.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nThe flows that failed ran once more, and the output below is from that second try:\n\n{}", bullets(&tried, false))
+            };
             return Ok(Outcome::Rework(format!(
-                "`{command}` failed: {why}, on commit `{}`.\n\nThe end of its output:\n\n```\n{shown}\n```\n\nIf flows ran, Maestro's report and its screenshots of each failure are under `build/verify/` in your directory.{carried}\n\n{logs}",
+                "`{command}` failed: {why}, on commit `{}`.{again}\n\nThe end of its output:\n\n```\n{shown}\n```\n\nIf flows ran, Maestro's report and its screenshots of each failure are under `build/verify/` in your directory.{carried}\n\n{logs}",
                 self.expected
             )));
         }
         if let Some(problem) = self.same_commit(&command)? {
             return Ok(Outcome::Stop(problem));
         }
-        let result = format!("passed (exit 0, {})", seconds(outcome.duration));
+        let mut result = format!("passed (exit 0, {})", seconds(took));
+        if !flaky.is_empty() {
+            result.push_str(&format!(". {}", flaky.join(". ")));
+        }
         if red {
             self.red = Some(result.clone());
         }
@@ -1674,8 +1740,32 @@ impl Run<'_> {
         if full {
             self.carried.clear();
         }
-        println!("  {}: passed in {}", step.name, seconds(outcome.duration));
+        println!("  {}: passed in {}", step.name, seconds(took));
         Ok(Outcome::Pass)
+    }
+
+    /// The report `verify.sh` left, read for the flows of the device's
+    /// folder: the paths of those that failed, the paths of every one it has
+    /// a result for, and the failed names that match no flow file there. No
+    /// report gives three empty lists.
+    fn report_flows(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let report = std::fs::read_to_string(self.worktree.join(flows::REPORT)).unwrap_or_default();
+        let (failed, unmatched) = flows::files_named(&self.worktree, &self.device.folder, &flows::failed_in_report(&report));
+        let names: Vec<String> = shards::cases(&report).into_iter().map(|case| case.name).collect();
+        let (ran, _) = flows::files_named(&self.worktree, &self.device.folder, &names);
+        (failed, ran, unmatched)
+    }
+
+    /// The flows a failed round runs once more: each flow its report says
+    /// failed. None when a failed name matches no flow file, since only
+    /// files can be run alone, so the round's failure stands as it is.
+    fn flows_to_try_again(&self) -> Vec<String> {
+        let (failed, _, unmatched) = self.report_flows();
+        if unmatched.is_empty() {
+            failed
+        } else {
+            Vec::new()
+        }
     }
 
     /// What every check is told about the issue's device, whatever it locks.
@@ -2054,7 +2144,7 @@ impl Run<'_> {
     /// answer is one action from a fixed menu, checked by code.
     #[allow(clippy::too_many_arguments)]
     fn judge(&mut self, index: usize, step: &Step, attempt: u32, failed: &str, failure: &str, earlier: &[String], menu: judgment::Menu) -> Result<(judgment::Action, String)> {
-        let history: Vec<String> = self
+        let mut history: Vec<String> = self
             .store
             .steps(&self.repo, self.issue.number, &self.run_id)?
             .iter()
@@ -2064,6 +2154,8 @@ impl Run<'_> {
                 format!("pass {}: {}{who}: {}{code}, {:.0} s", ran.round + 1, ran.step, ran.verdict, ran.duration_ms as f64 / 1000.0)
             })
             .collect();
+        // Flows that failed, then passed on a rerun, after the steps.
+        history.extend(self.flaky.iter().cloned());
         let review = match &self.review {
             Some((vendor, verdict)) => format!("{} by {vendor}, on `{}`: {}\n{}", verdict.verdict, verdict.head_sha.trim(), verdict.summary.trim(), bullets(&verdict.items, false)),
             None => "No review ran.".to_string(),
@@ -2245,6 +2337,7 @@ impl Run<'_> {
             notes.push(format!("Reviewer: {}", verdict.summary.trim()));
             notes.extend(verdict.items.iter().map(|i| i.trim().to_string()));
         }
+        notes.extend(self.flaky.iter().map(|line| format!("Flaky flow in {line}")));
         out.push_str(&bullets(&notes, false));
         out.push_str(&format!(
             "\n\n---\nOpened by `factory run`, run `{}`. Developer: {}. Every verdict above is for the commit named.\n",
@@ -2499,6 +2592,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         review: None,
         approved_patch: None,
         carried: Vec::new(),
+        flaky: Vec::new(),
     };
 
     let start = match interrupted {
