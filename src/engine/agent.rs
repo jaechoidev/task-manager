@@ -298,10 +298,27 @@ pub fn answered_model(stdout: &str) -> Option<String> {
     result.get("modelUsage")?.as_object()?.iter().max_by_key(|(_, usage)| written(usage)).map(|(model, _)| model.clone())
 }
 
-/// Signs that a call failed because a usage or rate limit was reached. Each
-/// CLI words this differently and neither documents a stable format, so this
-/// looks for the phrases both use.
-const LIMIT_SIGNS: &[&str] = &["rate limit", "rate_limit", "usage limit", "usage_limit", "too many requests", "429"];
+/// Signs that a call failed because a usage or rate limit was reached, or
+/// because the account has no credit left. Each CLI words this differently
+/// and neither documents a stable format, so this looks for the phrases both
+/// use. The credit ones are whole phrases from Anthropic's and OpenAI's own
+/// errors, not a bare "billing" or "quota" that a test log could print. The
+/// ledger tells a limit from no credit.
+const LIMIT_SIGNS: &[&str] = &[
+    "rate limit",
+    "rate_limit",
+    "usage limit",
+    "usage_limit",
+    "too many requests",
+    "429",
+    // Anthropic: "Your credit balance is too low to access the Anthropic API".
+    "credit balance is too low",
+    "credit balance too low",
+    // OpenAI and Codex: "You exceeded your current quota, please check your
+    // plan and billing details", "Quota exceeded. Check your plan and billing details".
+    "insufficient_quota",
+    "plan and billing details",
+];
 
 fn limit_sign(text: &str) -> Option<String> {
     text.lines()
@@ -725,6 +742,24 @@ mod tests {
         let used_up = fine.replace("allowed", "rejected");
         let stream = format!("{used_up}\n{broken}\n");
         assert_eq!(rate_limited(&reply(Some("claude reported an error"), &stream, "", false)).as_deref(), Some("claude: the five hour limit is reached"));
+
+        // An account with no credit is told apart too, and the ledger sets
+        // it aside as no credit, not as a usage limit.
+        let no_credit = [
+            ("claude reported an error: Credit balance is too low", "", ""),
+            ("claude reported an error: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.", "", ""),
+            ("codex exited with Some(1)", "{\"type\":\"error\",\"message\":\"Quota exceeded. Check your plan and billing details.\"}", ""),
+            ("codex exited with Some(1)", "", "ERROR: You exceeded your current quota, please check your plan and billing details."),
+            ("codex exited with Some(1)", "", "stream error: insufficient_quota"),
+        ];
+        for (error, stdout, stderr) in no_credit {
+            let sign = rate_limited(&reply(Some(error), stdout, stderr, false)).unwrap_or_else(|| panic!("not told: {error} {stdout} {stderr}"));
+            assert!(ledger::no_credit(&sign), "{sign}");
+        }
+        // Work that merely mentions billing or a quota is neither.
+        let tests = "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"aggregated_output\":\"error: BillingTests failed: expected the billing quota to be 2\"}}";
+        assert!(rate_limited(&reply(Some("codex wrote no final message"), tests, "", false)).is_none());
+        assert!(rate_limited(&reply(Some("codex exited with Some(1)"), "", "error: billing details screen crashed\nDisk quota exceeded (os error 69)", false)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

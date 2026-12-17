@@ -387,6 +387,9 @@ pub struct ProviderRow {
     pub quota_windows: Vec<String>,
     /// When that was read, in seconds since 1970.
     pub quota_read_at: Option<u64>,
+    /// Set while it is out for want of credit: what it said, and until when
+    /// it is out unless a good reply brings it back first.
+    pub no_credit: Option<ledger::Entry>,
     pub tiers: Vec<TierRow>,
 }
 
@@ -409,6 +412,8 @@ pub struct TierRow {
     pub check: Option<Checked>,
     /// Set while it is out of quota: until when, in seconds since 1970.
     pub out_until: Option<u64>,
+    /// Whether that is for want of credit, which waiting does not fix.
+    pub no_credit: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -466,15 +471,20 @@ fn build(file: &Path, loaded: Option<&Providers>, checks: &qualify::Store, known
             quota: provider.quota,
             quota_windows: known.quota.get(name).map(|reading| reading.windows.clone()).unwrap_or_default(),
             quota_read_at: known.quota.get(name).map(|reading| reading.at),
+            no_credit: known.no_credit(name, now).cloned(),
             tiers: provider
                 .tiers
                 .iter()
-                .map(|(tier, entry)| TierRow {
-                    tier: tier.clone(),
-                    model: entry.model().to_string(),
-                    family: provider.family_of(tier).map(str::to_string),
-                    check: qualify::current(checks, name, tier, entry.model()).cloned(),
-                    out_until: known.out_until(name, &format!("{name}/{}", entry.model()), now),
+                .map(|(tier, entry)| {
+                    let hold = known.hold(name, &format!("{name}/{}", entry.model()), now);
+                    TierRow {
+                        tier: tier.clone(),
+                        model: entry.model().to_string(),
+                        family: provider.family_of(tier).map(str::to_string),
+                        check: qualify::current(checks, name, tier, entry.model()).cloned(),
+                        out_until: hold.map(|(until, _)| until),
+                        no_credit: hold.is_some_and(|(_, why)| why == ledger::Why::NoCredit),
+                    }
                 })
                 .collect(),
         });
@@ -531,9 +541,16 @@ pub fn print(report: &Report) {
         for window in &row.quota_windows {
             println!("    {window}");
         }
+        if let Some(entry) = &row.no_credit {
+            println!("    {}", no_credit_line(&row.name, entry));
+        }
         for tier in &row.tiers {
             let check = tier.check.as_ref().map(Checked::summary).unwrap_or_else(|| "not checked".into());
-            let out = tier.out_until.map(|until| format!(", OUT OF QUOTA until {}", super::util::clock(until))).unwrap_or_default();
+            let out = match tier.out_until {
+                Some(_) if tier.no_credit => ", NO CREDIT".to_string(),
+                Some(until) => format!(", OUT OF QUOTA until {}", super::util::clock(until)),
+                None => String::new(),
+            };
             println!("    {:<10} {:<28} {:<10} {check}{out}", tier.tier, tier.model, tier.family.as_deref().unwrap_or("NO FAMILY"));
         }
     }
@@ -565,6 +582,15 @@ pub fn print(report: &Report) {
             println!("  {problem}");
         }
     }
+}
+
+/// Why a provider is out for want of credit, and what brings it back.
+fn no_credit_line(name: &str, entry: &ledger::Entry) -> String {
+    let said = entry.reason.lines().next().unwrap_or("");
+    format!(
+        "{name}: no credit, set aside until a refresh shows it works (`factory providers refresh {name}`), or until {}, when a run tries it again. It said: {said}",
+        super::util::clock(entry.until)
+    )
 }
 
 /// The jobs the file gives no list. Each falls back to the workflow's vendor
@@ -688,8 +714,8 @@ mod tests {
         // Only codex is installed, and no env file exists.
         // GLM's plan was read a moment ago, and Claude's large model hit a limit.
         let mut known = Ledger::default();
-        known.quota.insert("glm".into(), ledger::Reading { at: 90, windows: vec!["5-hour window: 12% used".into()], out_until: None });
-        known.out.insert("claude/opus".into(), ledger::Entry { until: 500, hits: 1, reason: "usage limit".into(), at: 80 });
+        known.quota.insert("glm".into(), ledger::Reading { at: 90, windows: vec!["5-hour window: 12% used".into()], out_until: None, ..ledger::Reading::default() });
+        known.out.insert("claude/opus".into(), ledger::Entry { until: 500, hits: 1, reason: "usage limit".into(), at: 80, ..ledger::Entry::default() });
         let report = build(&file, Some(&set), &qualify::Store::new(), &known, 100, &|program| (program == "codex").then(|| PathBuf::from("/bin/codex")), &|_| false);
         assert!(report.found);
         let problems = report.problems.join("\n");
@@ -713,5 +739,22 @@ mod tests {
         // No file is not a problem: the engine carries on as before.
         let none = build(&file, None, &qualify::Store::new(), &Ledger::default(), 100, &|_| None, &|_| false);
         assert!(!none.found && none.problems.is_empty() && none.providers.is_empty());
+    }
+
+    #[test]
+    fn a_provider_with_no_credit_is_out_whichever_model_is_asked_for() {
+        let set = parse(EXAMPLE).unwrap();
+        let said = "API Error: Request rejected (429) · [1113][Insufficient balance or no resource package. Please recharge.]";
+        let mut known = Ledger::default();
+        known.out.insert("glm/opus".into(), ledger::Entry { until: 21_700, hits: 1, reason: said.into(), at: 100, why: ledger::Why::NoCredit });
+        let report = build(&PathBuf::from("/home/providers.yaml"), Some(&set), &qualify::Store::new(), &known, 200, &|_| None, &|_| true);
+        let glm = report.providers.iter().find(|row| row.name == "glm").unwrap();
+        assert!(glm.tiers.iter().all(|tier| tier.no_credit && tier.out_until == Some(21_700)));
+        assert_eq!(
+            no_credit_line("glm", glm.no_credit.as_ref().unwrap()),
+            format!("glm: no credit, set aside until a refresh shows it works (`factory providers refresh glm`), or until 1970-01-01 06:01 UTC, when a run tries it again. It said: {said}")
+        );
+        let claude = report.providers.iter().find(|row| row.name == "claude").unwrap();
+        assert!(claude.no_credit.is_none() && claude.tiers.iter().all(|tier| !tier.no_credit && tier.out_until.is_none()));
     }
 }

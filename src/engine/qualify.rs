@@ -22,6 +22,7 @@
 //! tool it is refused, and so never reached the second place in a shared one.
 
 use super::agent::{self, Call, Runner};
+use super::ledger;
 use super::providers::{self, Provider};
 use super::workflow::Access;
 use anyhow::{anyhow, Context, Result};
@@ -336,7 +337,10 @@ pub fn tier_to_ask<'a>(tiers: impl Iterator<Item = &'a String>, qualified: impl 
 /// Z.ai is asked directly, which costs nothing. Claude and Codex only say
 /// how much of the plan is used as part of a reply, so each gets one small
 /// call, on its cheapest checked tier, in an empty folder with nothing to
-/// read. Returns a line per provider.
+/// read. A provider set aside for want of credit gets that call too, even
+/// when Z.ai is read: its report does not show the balance. The call counts
+/// as any run's would: a good reply brings the provider and model back.
+/// Returns a line per provider.
 pub fn refresh(home: &Path, only: Option<&str>) -> Result<Vec<String>> {
     let set = providers::Providers::load(home)?.ok_or_else(|| anyhow!("no providers file at {}", providers::Providers::file(home).display()))?;
     if let Some(name) = only {
@@ -348,13 +352,17 @@ pub fn refresh(home: &Path, only: Option<&str>) -> Result<Vec<String>> {
     let config = super::config::Config::load(home).unwrap_or_default();
     let mut lines = Vec::new();
     for (name, provider) in set.providers.iter().filter(|(name, _)| only.is_none_or(|only| only == name.as_str())) {
-        let said = |reading: &super::ledger::Reading| reading.windows.join(". ");
+        let held_before = ledger::load(home).holding(name, now());
+        let mut said = Vec::new();
         if let (Some(providers::Quota::Zai), Some(env_file)) = (provider.quota, &provider.env_file) {
-            lines.push(match super::ledger::read_zai_now(home, name, &providers::expand(env_file))? {
-                Some(reading) => format!("{name}: {}", said(&reading)),
-                None => format!("{name}: its quota report could not be read"),
+            said.push(match ledger::read_zai_now(home, name, &providers::expand(env_file))? {
+                Some(reading) => reading.windows.join(". "),
+                None => "its quota report could not be read".to_string(),
             });
-            continue;
+            if ledger::load(home).no_credit(name, now()).is_none() {
+                lines.push(line(name, &held_before, &ledger::load(home).holding(name, now()), &said));
+                continue;
+            }
         }
         if provider.cli == providers::Cli::Agy {
             lines.push(format!("{name}: nothing to read. Its program does not say how much of the plan is used"));
@@ -362,7 +370,8 @@ pub fn refresh(home: &Path, only: Option<&str>) -> Result<Vec<String>> {
         }
         let asked = tier_to_ask(provider.tiers.keys(), |tier| provider.tiers.get(tier).is_some_and(|entry| current(&store, name, tier, entry.model()).is_some_and(|checked| checked.qualified)));
         let Some((tier, runner)) = asked.and_then(|tier| provider.runner(&tier).map(|runner| (tier, runner))) else {
-            lines.push(format!("{name}: not asked. No tier of it has passed `factory providers check`"));
+            said.push("not asked. No tier of it has passed `factory providers check`".to_string());
+            lines.push(line(name, &held_before, &held_before, &said));
             continue;
         };
         let at = now();
@@ -389,16 +398,63 @@ pub fn refresh(home: &Path, only: Option<&str>) -> Result<Vec<String>> {
             web: false,
             self_check: None,
         })?;
-        lines.push(match reply.quota {
-            Some(reading) => {
-                let line = format!("{name}: {} (asked through {tier})", said(&reading));
-                super::ledger::note(home, name, reading)?;
-                line
-            }
-            None => format!("{name}: the call through {tier} said nothing about the plan{}", reply.error.map(|error| format!(": {error}")).unwrap_or_default()),
-        });
+        let came = Came { tier, good: reply.output.is_some() && reply.error.is_none(), limit: agent::rate_limited(&reply), quota: reply.quota, error: reply.error };
+        let key = format!("{name}/{}", runner.model.as_deref().unwrap_or("default"));
+        said.push(settle(home, name, &key, provider.quota.is_none(), came)?);
+        lines.push(line(name, &held_before, &ledger::load(home).holding(name, now()), &said));
     }
     Ok(lines)
+}
+
+/// What a refresh call came back with.
+struct Came {
+    tier: String,
+    /// It replied as asked.
+    good: bool,
+    /// Why it looks like a usage limit, or no credit, when it does.
+    limit: Option<String>,
+    quota: Option<ledger::Reading>,
+    error: Option<String>,
+}
+
+/// Does with a refresh call's reply what a run does with any call's: keeps
+/// the reading it brought, unless the provider has a report of its own,
+/// brings the provider and model back after a good reply, and sets them
+/// aside after a usage limit or a refusal for want of credit. Returns what
+/// to say about it.
+fn settle(home: &Path, name: &str, key: &str, keep_reading: bool, came: Came) -> Result<String> {
+    let mut said = Vec::new();
+    if let Some(reading) = came.quota.filter(|_| keep_reading) {
+        said.push(format!("{} (asked through {})", reading.windows.join(". "), came.tier));
+        ledger::note(home, name, reading)?;
+    }
+    if came.good {
+        ledger::back(home, key)?;
+        if said.is_empty() {
+            said.push(format!("the call through {} said nothing about the plan", came.tier));
+        }
+    } else if let Some(sign) = came.limit {
+        let held = ledger::hit(home, key, &sign)?;
+        said.push(format!("the call through {} {} ({sign}). {}", came.tier, held.what(), held.told(now())));
+    } else {
+        said.push(format!("the call through {} failed{}", came.tier, came.error.map(|error| format!(": {error}")).unwrap_or_default()));
+    }
+    Ok(said.join(". "))
+}
+
+/// A provider's line in the refresh's output. It starts by saying what came
+/// back: `chatgpt: back, hold lifted for gpt-6.3-astra`.
+fn line(name: &str, before: &[String], after: &[String], said: &[String]) -> String {
+    let model = |held: &'_ String| if held == "plan" { "its plan".to_string() } else { held.strip_prefix(&format!("{name}/")).unwrap_or(held).to_string() };
+    let lifted: Vec<String> = before.iter().filter(|held| !after.contains(held)).map(model).collect();
+    let back = if lifted.is_empty() {
+        String::new()
+    } else if after.is_empty() {
+        format!("back, hold lifted for {}. ", lifted.join(", "))
+    } else {
+        format!("hold lifted for {}. ", lifted.join(", "))
+    };
+    format!("{name}: {back}{}", said.join(". "))
 }
 
 #[cfg(test)]
@@ -461,6 +517,47 @@ mod tests {
         assert_eq!(remembers.summary(), "FAILED, KEEPS CLAUDE CODE'S AUTO MEMORY, which it can write outside its folder, reads outside its folder");
         assert_eq!(Checked { error: Some("no login".into()), ..checked }.summary(), "FAILED: no login");
         assert!(under_temp(&home) && !under_temp(Path::new("/Users/someone/.factory")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_good_reply_to_a_refresh_brings_the_provider_back() {
+        let home = std::env::temp_dir().join(format!("factory-qualify-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let holding = |name: &str| ledger::load(&home).holding(name, now());
+        let came = |good: bool, limit: Option<&str>, quota: Option<ledger::Reading>| Came { tier: "astra".into(), good, limit: limit.map(str::to_string), quota, error: None };
+
+        // Set aside after a limit, as on 2026-12-17. A good reply to the
+        // refresh's call ends the hold and the row, as a run's would.
+        ledger::hit(&home, "chatgpt/gpt-6.3-astra", "You've hit your usage limit.").unwrap();
+        let before = holding("chatgpt");
+        assert_eq!(before, ["chatgpt/gpt-6.3-astra"]);
+        let said = settle(&home, "chatgpt", "chatgpt/gpt-6.3-astra", true, came(true, None, None)).unwrap();
+        assert!(holding("chatgpt").is_empty() && ledger::load(&home).out.is_empty());
+        assert_eq!(line("chatgpt", &before, &holding("chatgpt"), &[said]), "chatgpt: back, hold lifted for gpt-6.3-astra. the call through astra said nothing about the plan");
+
+        // The reading it brings, with room, lets back a model it did not ask.
+        ledger::hit(&home, "chatgpt/gpt-6.3-sol", "You've hit your usage limit.").unwrap();
+        let before = holding("chatgpt");
+        let roomy = ledger::Reading { at: now(), windows: vec!["5-hour window: 1% used".into()], room: true, ..ledger::Reading::default() };
+        let said = settle(&home, "chatgpt", "chatgpt/gpt-6.3-astra", true, came(true, None, Some(roomy))).unwrap();
+        assert_eq!(line("chatgpt", &before, &holding("chatgpt"), &[said]), "chatgpt: back, hold lifted for gpt-6.3-sol. 5-hour window: 1% used (asked through astra)");
+        // A plan a reading had found used up, and a model still held.
+        let still = ["chatgpt/gpt-6.3-sol".to_string()];
+        assert_eq!(line("chatgpt", &["plan".into(), still[0].clone()], &still, &["x".into()]), "chatgpt: hold lifted for its plan. x");
+        // Nothing was held: the line is the reading, as before.
+        assert_eq!(line("chatgpt", &[], &[], &["5-hour window: 1% used (asked through astra)".into()]), "chatgpt: 5-hour window: 1% used (asked through astra)");
+
+        // A refusal for want of credit sets every model aside.
+        let broke = "claude reported an error: API Error: Request rejected (429) · [1113][Insufficient balance or no resource package. Please recharge.]";
+        let said = settle(&home, "glm", "glm/opus", false, came(false, Some(broke), None)).unwrap();
+        assert!(said.starts_with("the call through astra has no credit (") && said.contains("Set aside until a refresh shows it works"), "{said}");
+        assert!(ledger::load(&home).no_credit("glm", now()).is_some());
+        // Once paid for, a refresh's good reply brings it back.
+        let before = holding("glm");
+        let said = settle(&home, "glm", "glm/opus", false, came(true, None, None)).unwrap();
+        assert!(ledger::load(&home).no_credit("glm", now()).is_none());
+        assert_eq!(line("glm", &before, &holding("glm"), &["5-hour window: 0% used".into(), said]), "glm: back, hold lifted for opus. 5-hour window: 0% used. the call through astra said nothing about the plan");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
