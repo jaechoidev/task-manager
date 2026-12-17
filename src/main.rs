@@ -495,7 +495,7 @@ enum PlanCommand {
         /// Plan files, or directories holding them
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Show detail only for plans changed since this commit. Every plan is still checked, but a missing device label fails only these. An empty SHA counts no plan as changed
+        /// Show detail only for plans changed since this commit. Every plan is still checked, but a missing device label, or a fix plan's issue that isn't size:S, fails only these. A plan file deleted or renamed since then fails. An empty SHA counts no plan as changed
         #[arg(long, value_name = "SHA")]
         changed_since: Option<String>,
         #[arg(long, value_enum, default_value_t = Format::Text)]
@@ -518,7 +518,7 @@ enum PlanCommand {
         /// owner/name. Defaults to GITHUB_REPOSITORY, then the current checkout
         #[arg(long)]
         repo: Option<String>,
-        /// Only create issues for plans changed since this commit, and fail on a missing device label only in these. An empty SHA goes over every plan and counts none as changed
+        /// Only create issues for plans changed since this commit, and fail on a missing device label, or a fix plan's issue that isn't size:S, only in these. An empty SHA goes over every plan and counts none as changed
         #[arg(long, value_name = "SHA")]
         changed_since: Option<String>,
         /// Show what would be created without writing anything
@@ -617,6 +617,31 @@ fn changed_plans(sha: &str, set: &PlanSet) -> Option<BTreeSet<String>> {
     )
 }
 
+/// Plan files in the directories `paths` names that were deleted or renamed
+/// since `sha`, as errors. A SHA that names no commit has nothing to compare
+/// against. A diff that can't be made is an error too, so the check is never
+/// skipped by accident.
+fn removed_plans(sha: &str, paths: &[PathBuf]) -> Vec<plan::validate::Diag> {
+    if names_no_commit(sha) {
+        return Vec::new();
+    }
+    let fail = |message: String| vec![plan::validate::Diag { subject: format!("--changed-since {sha}"), message }];
+    let Some(root) = git(&["rev-parse", "--show-toplevel"]) else {
+        return fail("not in a git checkout, so deleted plans can't be listed".into());
+    };
+    let Some(diff) = git(&["diff", "--name-status", "-M", "--diff-filter=DR", sha, "HEAD"]) else {
+        return fail(format!("could not diff against {sha}, so deleted plans can't be listed"));
+    };
+    let absolute = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = absolute(Path::new(&root));
+    let dirs: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).map(|p| absolute(p)).collect();
+    plan::validate::removed_plans(&diff, |old| {
+        let path = root.join(old);
+        let yaml = matches!(path.extension().and_then(|e| e.to_str()), Some("yaml" | "yml"));
+        yaml && path.parent().is_some_and(|parent| dirs.contains(&absolute(parent)))
+    })
+}
+
 /// What plan checking reads, and which plans it treats as changed: those
 /// `only` holds, or every plan when it is None, as without `--changed-since`.
 /// A value that names no commit, as plan-create's manual run passes to go
@@ -635,7 +660,12 @@ fn run() -> Result<bool> {
         Top::Plan { command: PlanCommand::Validate { paths, changed_since, format, flows_dir, factory_file, out } } => {
             let set = plan::model::load(&paths)?;
             let only = changed_since.as_deref().and_then(|sha| changed_plans(sha, &set));
-            let report = plan::validate::validate(&set, &plan_options(flows_dir, &factory_file, changed_since.as_deref(), &only)?);
+            let mut report = plan::validate::validate(&set, &plan_options(flows_dir, &factory_file, changed_since.as_deref(), &only)?);
+            let removed = changed_since.as_deref().map(|sha| removed_plans(sha, &paths)).unwrap_or_default();
+            if !removed.is_empty() {
+                report.ok = false;
+                report.file_errors.extend(removed);
+            }
             let rendered = match format {
                 Format::Text => plan::render::text(&report, only.as_ref()),
                 Format::Markdown => plan::render::markdown(&report, only.as_ref()),

@@ -28,9 +28,11 @@ The thinking about what to build happens before this skill. For a feature, that 
 - **One issue is one change that can be tested and merged on its own.** Steps that can't land alone are acceptance criteria inside one issue. Prefer `size:S`. Those take about five minutes each.
 - **Acceptance criteria are what a flow can check on screen.** A different agent turns each one into a Maestro flow before development, and the flow must fail on the app as it is. Write visible facts: exact text, counts, what a tap changes. Not taste ("looks clean"), not layout ("under the title"), which a flow can't check. A criterion with no UI, like storage, is checked by unit tests and says so.
 - **Each criterion has one of the four shapes in [Acceptance criteria](#acceptance-criteria)** and names an accessibility ID or the exact text on screen.
+- **An animated or gesture-driven screen needs a time.** When an issue changes one (a moving view behind other UI, a live material or glass effect, an edge swipe), a criterion says how quickly it must settle or respond, so a flow or unit test can check it: "After a pour, the app shall let the user tap Undo within 1 s". Maestro waits up to 3 s after each step for animations to end, so a screen that never settles makes any flow with a time window fail at random. On 2026-12-17, BLNK-Tracker-Water #98's live glass over the moving jar did exactly that. When the change makes an existing flow's check false, see [Existing flows](#existing-flows).
 - **`accessibility_ids` lists every ID the flows will use.** Development implements exactly those. Format from `AGENTS.md`: `<feature>.<screen>.<element>`, lowercase, words joined by `-`. Reuse an existing ID when the element exists already. When the card has a Design section, use its A items as they are. An ID the plan needs and the card lacks goes into the card first, as a new A item the person signs.
 - **`flows`:** `{file: name.yaml, new: true}` for a flow this issue adds. Name it after the plan ID and the issue key, joined by `_`, with every `-` turned into `_`: key `grid` in plan `0.2.0-albums` gives `0.2.0_albums_grid.yaml`.
 - **Scope is every path development may change.** A change outside it fails the issue. When a change touches a model and a screen, list both folders. Never `.claude/`, `.github/`, `factory.yaml` or `.maestro/`: the validator refuses the first three, and flows are written by the acceptance step.
+- **Scope covers the code behind every criterion.** For each criterion, above all one that keeps behaviour ("still", "keep", "never"), find the files that carry it on `origin/dev`, for example with `git grep` for the API or setting involved. Put them in the issue's scope, or move the criterion to its own issue with that scope, which the first one `depends_on` when the order matters. Otherwise the reviewer can block the issue on code it may not touch. On 2026-12-17, BLNK-Tracker-Water #101's "Reminders and Apple Health still ask for permission only after a tap in the list" depended on `Shared/Health/HealthSync.swift`, outside its scope. #101 stopped after its fix rounds, and the fix became a separate plan, `0.3.0-fixes-2`.
 - **When the repo has `Tests/`, each source folder brings its test folder.** For every `Sources/<area>/` in an issue's scope, also list `Tests/<area>/`, even if that folder doesn't exist yet. `Sources/Model/` goes with `Tests/Model/`. Without it, development can't add or update a test, so an issue that changes tested behaviour on purpose fails. Test folders mirror source folders, so this adds no new overlap and no new `depends_on`.
 - **Two issues whose scopes overlap need `depends_on`** on one of them, or the validator refuses the plan. Issues with separate scopes run side by side.
 - **Labels:** `needs-sim` for anything with a flow, `needs-research` when it needs an API or library the agents may not know, `priority:high` or `priority:low` only when the order matters, and `device:<name>` as [Devices](#devices) says.
@@ -123,7 +125,7 @@ A plan is named after the release it ships in, version first, so a release's pla
 | `docs/0.2.0.md` | none | The release: what goes in, its parts and its decisions |
 | `plans/0.2.0-<name>.md` | `plans/0.2.0-<name>.yaml` | One part of the release, such as `0.2.0-albums`. The file is its intent card |
 | `docs/0.2.0-check.md` | none | The person's check of the release on a device, before the tag |
-| none | `plans/0.2.0-fixes.yaml` | Fixes the check found, shipped in the same release. Fixes need no card |
+| none | `plans/0.2.0-fixes.yaml` | Fixes the check found, shipped in the same release. See [Fix plans](#fix-plans) |
 | none | `plans/0.2.1-fixes.yaml` | A fix after the tag is the next patch release |
 
 - A card lives in `plans/`, next to its plan and under the same name, because only plan files and promotions reach `main`. It merges in the plan's pull request, and unlike the plan it can be changed later, as the `factory-interview` skill says.
@@ -177,6 +179,24 @@ Then switch the checkout back to the branch it was on.
 ## After the pull request
 
 - The `plan-validate` check comments the batches it will run. Read it, and tell the person the pull request link and the batches. If `factory` couldn't run here, this comment is the first validation: fix what it reports before anything else.
-- **The person merges it.** `main` needs an approval the owner may bypass, and merging is how they approve the work. Merge it yourself only when the person says so in this conversation, for this pull request, then `gh pr merge <number> --merge --admin --match-head-commit <sha>`.
+- **The person merges it.** `main` needs the owner's review, which the owner may bypass, and merging is how they approve the work. Merge it yourself only when the person says so in this conversation, for this pull request, then `gh pr merge <number> --merge --admin --match-head-commit <sha>`. A fix plan's pull request is the one exception: see [Fix plans](#fix-plans).
 - After the merge, `plan-create` comments the issue numbers on the pull request. Tell the person, and that labelling them `today` starts the work. Don't label them yourself unless asked.
 - Once the card is on `main`, the branch `card/<plan-id>` is no longer needed. Ask before deleting it.
+
+## Fix plans
+
+A plan whose ID has `-fixes`, as in `0.3.0-fixes`, `0.3.0-fixes-2` or `0.3.0-fixes-amend`, is a fix plan. `main`'s CODEOWNERS gives `plans/*-fixes*.yaml` no owner, so its pull request needs no approval. Every other file still needs the owner's.
+
+- **Every issue is `size:S`.** The validator refuses any other issue in a fix plan. A fix that needs more goes in a plan with another name, which the person merges.
+- **It needs no card.** Its pull request holds the plan file and nothing else. Any other file in it needs the owner's review again.
+- **Merge it yourself only when both hold:** the person said in this conversation to file this fix, and the `plan-validate` check passed on the pull request's head commit. Read the commit, check, then merge it as a merge commit:
+
+  ```bash
+  gh pr view <number> --json headRefOid --jq .headRefOid
+  gh pr checks <number>
+  gh pr merge <number> --merge --match-head-commit <sha>
+  ```
+
+  If GitHub refuses it for a missing review, this repository's `main` still needs 1 approval for everything. Tell the person, who merges it, and that `factory repo init` on the owner's machine sets up fix plans.
+- **Then tell the person the new issue numbers,** once `plan-create` has commented them on the pull request.
+- **Adding `today` still needs the person's word,** as for any plan.

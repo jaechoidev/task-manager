@@ -1,8 +1,8 @@
 //! Decides whether a set of plan files is acceptable. No LLM, no network.
 //!
 //! Checks: required fields, unique keys, references, cycles, unordered scope
-//! overlap, flow files, labels, the milestone and `from:` numbers. Then it
-//! computes the parallel batches.
+//! overlap, flow files, labels, fix plans' sizes, the milestone and `from:`
+//! numbers. Then it computes the parallel batches.
 
 use super::model::{is_key, is_plan_id, Dep, PlanSet};
 use crate::engine::workflow::{device_list, DeviceInfo, DEVICE_LABEL};
@@ -101,6 +101,13 @@ const PEOPLES_PATHS: &[(&str, &str)] = &[
     (".github/", "it holds the workflows that check and review every pull request"),
     ("factory.yaml", "it holds the workflow that judges every issue"),
 ];
+
+/// What a fix plan's ID holds, as in `0.3.0-fixes` or `0.3.0-fixes-2`.
+/// `main`'s CODEOWNERS leaves `plans/*-fixes*.yaml` without an owner, so a
+/// fix plan merges once this check passes, with no review. Each of its
+/// issues must be `size:S`, so the name can't carry larger work.
+pub const FIX_PLAN: &str = "-fixes";
+const SMALL: &str = "size:S";
 
 /// A scope path split into components, plus the text as written.
 struct ScopePath {
@@ -289,6 +296,15 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
             }
             if sizes > 1 {
                 err(&subject, "more than one size label".into());
+            }
+            // Like a missing device label, only a warning in a plan merged before.
+            if id.contains(FIX_PLAN) && !issue.labels.iter().any(|label| label == SMALL) {
+                let message = format!("is in a fix plan, which merges without the owner's review, so it must be labelled {SMALL}");
+                if changed {
+                    err(&subject, message);
+                } else {
+                    warnings.push(Diag { subject: subject.clone(), message });
+                }
             }
             let unlabelled = !issue.labels.iter().any(|label| label.starts_with(DEVICE_LABEL));
             let device = match device_of(&issue.labels, devices) {
@@ -555,6 +571,30 @@ pub fn validate(set: &PlanSet, opts: &Options) -> Report {
 
     let ok = file_errors.is_empty() && reports.iter().all(|r| r.errors.is_empty());
     Report { ok, file_errors, plans: reports }
+}
+
+/// The plan files a `git diff --name-status -M --diff-filter=DR` deleted or
+/// renamed, as errors. `is_plan` says whether a path, relative to the
+/// repository's root, is a plan file. A merged plan stays as it is: its
+/// issues link to it. And a fix plan's pull request, which merges with no
+/// review, must not take a plan away.
+pub fn removed_plans(name_status: &str, is_plan: impl Fn(&str) -> bool) -> Vec<Diag> {
+    name_status
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (status, old) = (fields.next()?, fields.next()?);
+            if !is_plan(old) {
+                return None;
+            }
+            let message = match (status.chars().next()?, fields.next()) {
+                ('D', _) => "is deleted, but a merged plan stays: its issues link to it".to_string(),
+                ('R', Some(new)) => format!("is renamed to {new}, but a merged plan keeps its name: its issues link to it"),
+                _ => return None,
+            };
+            Some(Diag { subject: old.to_string(), message })
+        })
+        .collect()
 }
 
 /// The device an issue's labels pick, as an index into `devices`, which is
@@ -1069,6 +1109,67 @@ issues:
         let error = format!("{:#}", Options::read(flows.clone(), &root.join("factory.yaml")).err().expect("an error"));
         assert!(error.contains("a maestro device needs simulator"), "{error}");
         assert!(Options::read(flows, &root.join(".maestro")).is_err());
+    }
+
+    #[test]
+    fn a_fix_plan_holds_only_small_issues() {
+        let plan = |id: &str| {
+            format!(
+                "plan: {id}\ntitle: Fixes\nissues:\n  - {{key: a, title: A, scope: [a/], accept: [x], labels: [\"size:M\", needs-sim]}}\n  - {{key: b, title: B, scope: [b/], accept: [x]}}\n  - {{key: c, title: C, scope: [c/], accept: [x], labels: [\"size:S\"]}}\n"
+            )
+        };
+        for id in ["0.3.0-fixes", "0.3.0-fixes-2", "0.3.0-fixes-amend"] {
+            let text = plan(id);
+            assert_eq!(
+                messages(&check(&[(id, &text)])),
+                vec![
+                    format!("{id}/a: is in a fix plan, which merges without the owner's review, so it must be labelled size:S"),
+                    format!("{id}/b: is in a fix plan, which merges without the owner's review, so it must be labelled size:S"),
+                ]
+            );
+        }
+        // Only size:S issues pass.
+        let small = "plan: 0.3.0-fixes\ntitle: Fixes\nissues:\n  - {key: c, title: C, scope: [c/], accept: [x], labels: [\"size:S\", needs-sim]}\n";
+        let report = check(&[("0.3.0-fixes", small)]);
+        assert!(report.ok, "{:?}", messages(&report));
+        // Any other plan may hold larger work, older names like fixes-v1 too.
+        for id in ["0.3.0-water", "fixes-v1"] {
+            let text = plan(id);
+            let report = check(&[(id, &text)]);
+            assert!(report.ok, "{id}: {:?}", messages(&report));
+        }
+    }
+
+    #[test]
+    fn a_large_issue_in_a_fix_plan_merged_before_only_warns() {
+        let old = "plan: 0.2.0-fixes\ntitle: Old\nissues:\n  - {key: a, title: A, scope: [a/], accept: [x], labels: [\"size:M\"]}\n";
+        let new = "plan: 0.3.0-water\ntitle: New\nissues:\n  - {key: b, title: B, scope: [b/], accept: [x]}\n";
+        let mut opts = Options { flows_dir: PathBuf::from("/nonexistent"), devices: Vec::new(), changed: None };
+        opts.changed = Some(BTreeSet::from(["plans/0.3.0-water.yaml".to_string()]));
+        let report = validate(&set(&[("0.2.0-fixes", old), ("0.3.0-water", new)]), &opts);
+        assert!(report.ok, "{:?}", messages(&report));
+        assert_eq!(
+            warnings(&report),
+            vec!["0.2.0-fixes/a: is in a fix plan, which merges without the owner's review, so it must be labelled size:S"]
+        );
+        // Changed, the same plan fails.
+        opts.changed = Some(BTreeSet::from(["plans/0.2.0-fixes.yaml".to_string()]));
+        assert!(!validate(&set(&[("0.2.0-fixes", old), ("0.3.0-water", new)]), &opts).ok);
+    }
+
+    #[test]
+    fn a_deleted_or_renamed_plan_is_an_error() {
+        let diff = "D\tplans/0.2.0-fixes.yaml\nR100\tplans/0.2.0-water.yaml\tplans/0.2.0-drinks.yaml\nD\tplans/0.2.0-water.md\nD\tSources/Old.swift\n";
+        let is_plan = |path: &str| path.starts_with("plans/") && path.ends_with(".yaml");
+        let found: Vec<String> = removed_plans(diff, is_plan).iter().map(|d| format!("{}: {}", d.subject, d.message)).collect();
+        assert_eq!(
+            found,
+            vec![
+                "plans/0.2.0-fixes.yaml: is deleted, but a merged plan stays: its issues link to it",
+                "plans/0.2.0-water.yaml: is renamed to plans/0.2.0-drinks.yaml, but a merged plan keeps its name: its issues link to it",
+            ]
+        );
+        assert!(removed_plans("", is_plan).is_empty());
     }
 
     #[test]

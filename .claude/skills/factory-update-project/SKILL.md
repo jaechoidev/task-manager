@@ -76,6 +76,8 @@ factory repo init <owner>/<name> --collaborator <login>
 
 Repeat `--collaborator` for each login. Name any other collaborator (admin, maintain, triage, read) in the report, and leave them as they are.
 
+The first `repo init` after factory learned fix plans opens a `chore/codeowners` pull request into `main`, and says so. Until it merges, `main` keeps needing 1 approval for everything, and the preflight fails on CODEOWNERS and the review ruleset. Report the pull request. Never merge it: the person does, then this skill runs again, and `repo init` switches `main`'s review rule.
+
 ## 6. Sync the template's files
 
 The template is the one GitHub recorded when the project was made:

@@ -43,9 +43,9 @@ factory remote check [<host>]
 
 | Command | Does | Exit code |
 | --- | --- | --- |
-| `repo init` | Creates a private repo from a template, then sets branches, rulesets, collaborators, labels and Actions permissions, and writes the [skills](#skills) to the default branch. Ends with a preflight. Safe to rerun | 1 when the preflight fails |
-| `repo preflight` | Reads every setting back from GitHub, and warns when the default branch's skills differ from this program's. Changes nothing. Run it as the repository's owner: some settings are shown only to an admin, so an agent account can't check its own repos | 1 when a setting is wrong, 2 when the account isn't an admin |
-| `plan validate` | Checks plan files and prints the parallel batches. No network | 1 when a plan is invalid |
+| `repo init` | Creates a private repo from a template, then sets branches, CODEOWNERS on `main`, rulesets, collaborators, labels and Actions permissions, and writes the [skills](#skills) to the default branch. See [How a plan reaches `main`](#how-a-plan-reaches-main). Ends with a preflight. Safe to rerun | 1 when the preflight fails |
+| `repo preflight` | Reads every setting back from GitHub, CODEOWNERS on `main` and the lines GitHub skips in it included, and warns when the default branch's skills differ from this program's. Changes nothing. Run it as the repository's owner: some settings are shown only to an admin, so an agent account can't check its own repos | 1 when a setting is wrong, 2 when the account isn't an admin |
+| `plan validate` | Checks plan files and prints the parallel batches. With `--changed-since`, a plan file deleted or renamed since that commit fails too. No network | 1 when a plan is invalid |
 | `plan create` | Creates issues, parent links and blocked-by links from valid plans. Safe to rerun | 1 when a plan is invalid |
 | `run` | Takes one issue through acceptance flows, develop, verify and review, opens a pull request, waits for GitHub on the same commit and merges. `--no-merge` leaves the merge to a person, `--no-pr` stops before pushing | 1 when the issue ends blocked |
 | `queue` | Runs every ready issue labelled `today`, most urgent first, up to `--parallel` at once | 1 when an issue ended blocked |
@@ -79,7 +79,31 @@ All GitHub access goes through `gh api`, so `gh` must be installed and logged in
 
 The format, the rules for splitting work and the list of checks are in [docs/plan-format.md](docs/plan-format.md). In a project whose `factory.yaml` lists two or more devices, every issue needs one `device:` label: see [Devices](#devices).
 
+A plan whose ID has `-fixes`, as in `0.3.0-fixes`, is a fix plan. Each of its issues must be labelled `size:S`, because a fix plan merges with no review: see [How a plan reaches `main`](#how-a-plan-reaches-main). In a plan merged before, that is only a warning. With `--changed-since`, a plan file that was deleted or renamed fails the check: a merged plan stays, since its issues link to it.
+
 A plan may name the milestone it targets in `milestone:`, and each entry may name the person-made issues it came from in `from:`, as in `from: [12, 15]`. `plan create` puts every issue it makes in that milestone, creating the milestone when needed, and writes "From #12, #15" in the body. It closes each issue named in `from:` once every entry that names it has an issue, with a comment naming the new issues. It never closes a factory issue. The engine copies an issue's milestone to its pull request, and a split plan keeps the split issue's milestone. The [`factory-collect`](#skills) skill writes these plans from a milestone's open issues.
+
+### How a plan reaches `main`
+
+Every plan merges into `main` through a pull request. `repo init` sets two rulesets there. One refuses force pushes and deletion and requires the `plan-validate` check, with no bypass, so not even the owner merges a plan that fails it. The other is the review rule:
+
+- **The owner reviews every file but fix plans.** `repo init` writes `.github/CODEOWNERS` to `main`, since a pull request reads code owners from its base branch:
+
+  ```
+  # Everything on main needs the owner's review, except fix plans.
+  * @<owner>
+  /plans/*-fixes*.yaml
+  ```
+
+  The last matching line wins, and the last line names no owner, so it takes fix plans back out. The ruleset "main: pull request, code owner review" asks for 0 approvals and the code owner's review. A pull request that changes only fix plans merges once `plan-validate` passes. Any other change needs the owner, who may bypass the review.
+- **A fix plan holds only `size:S` issues,** so the name can't carry larger work, and no pull request may delete or rename a merged plan. A split the judgment proposes is never named as a fix plan. Its issues still run only once a person labels them `today`.
+- **The ruleset doesn't ask for the last push to be approved.** GitHub asks for an approval of the latest push whenever that is on, even at 0 approvals. A new push still dismisses earlier approvals.
+- **Until CODEOWNERS is on `main`,** the review rule is "main: pull request with 1 approval": every pull request needs an approval, which the owner may bypass. Without code owners, code owner review would ask for nothing at all. So `repo init` switches the rule only once CODEOWNERS reads back from `main` as written, and GitHub skips none of its lines. It renames the one ruleset, so `main` never has both.
+  - A new repository gets CODEOWNERS on `main` before any ruleset, so it starts with the new rule.
+  - An existing one gets a `chore/codeowners` pull request into `main`. `repo init` never merges it. The owner merges it first, as a merge commit, then runs `repo init` again, which switches the rule. Until both are done, the preflight fails.
+- **An organization's repository keeps 1 approval** and gets no CODEOWNERS. An organization can't be a code owner, and GitHub would skip the line, leaving every file without one.
+
+A live repository changes only when its owner runs `factory repo init <owner>/<name>` on their own machine, for example through the [`factory-update-project`](#skills) skill. Updating the engine changes no repository's settings.
 
 ## Issue bodies
 
@@ -316,7 +340,7 @@ limits:
 | --- | --- |
 | `retry` | Throws the attempt away and starts the issue over from nothing, with the same agents |
 | `switch-vendor` | Starts over with the vendors swapped, so a different model develops and the other one reviews. On a machine that lists who may develop, the family that failed is ruled out instead |
-| `split` | Writes the proposed smaller issues as a plan file and opens a pull request for it into `main`. Nothing is created until a person merges that pull request |
+| `split` | Writes the proposed smaller issues as a plan file and opens a pull request for it into `main`. Nothing is created until a person merges that pull request. Its name never makes it a fix plan: `-fixes` in the plan's ID becomes `-fix` |
 | `research` | Starts over with a research step first, on the question the judgment asked. Needs a research step in the workflow |
 | `escalate` | Labels the issue `blocked` and leaves it for a person |
 
@@ -993,7 +1017,7 @@ A project run by factory carries skills for the Claude Code sessions people work
 | --- | --- |
 | `factory-interview` | Interviewing the person about a feature, one question at a time, and writing its intent card, `plans/<plan-id>.md`: examples, goals, anti-goals and the decisions the person signed. The draft is saved to a `card/<plan-id>` branch after each section. Starts by sorting the roadmap's Inbox, and marks the feature `carded` once its card is signed |
 | `factory-roadmap` | `plans/ROADMAP.md`, the one list of what the project is for: making it from the tags, plans, cards and issues, an Inbox where bugs and feedback land in the words they came in, sorting that Inbox with the person, and marking a version's features `shipped` once its tag exists. Every change is a pull request into `main` that the person merges |
-| `factory-plan` | Turning a signed intent card, or a feature discussion, spec or document, into a plan file and its pull request into `main`, in the milestone the person picks. Checks that every goal and example of the card is served by an issue. Says what to do when a run shows a plan was wrong: amend the card, then write an amend plan |
+| `factory-plan` | Turning a signed intent card, or a feature discussion, spec or document, into a plan file and its pull request into `main`, in the milestone the person picks. Checks that every goal and example of the card is served by an issue. Says what to do when a run shows a plan was wrong: amend the card, then write an amend plan. The person merges a plan's pull request, except a fix plan's: one of `size:S` issues with no card, which the skill merges once the person said to file the fix and `plan-validate` passed. Labelling its issues `today` stays the person's word |
 | `factory-collect` | Gathering the open issues people filed in one milestone into a plan, and labelling them `collected` once its pull request is open |
 | `factory-status` | What runs, what is blocked and why, and a retry or a drop when the person asks, through the API |
 | `factory-promote` | The promote pull request, whose merge stays the person's, then the release's tag and GitHub release, and its features marked `shipped` on the roadmap |
@@ -1003,7 +1027,7 @@ Their text is in [skills/](skills/) and is built into the program, so a project'
 - **The engine's own agents never see them.** Every agent call runs with skills turned off (`--disable-slash-commands`), and so does the GitHub review in the template's `review.yml`.
 - **No issue can change them.** The validator refuses a scope under `.claude/`, and under `.github/`.
 
-Four more live in this repository's [.claude/skills/](.claude/skills/), for sessions started in it: `factory-new-project` makes a repository and its app skeleton, `factory-register-project` registers it on the machine that runs the engine, and `factory-update-engine` updates that machine and every project's skills. `factory-update-project` brings one project or all of them up to date on the owner's machine: settings and labels through `repo init`, and the template's later changes to their files in a pull request, merged in three ways so each project's own edits stay.
+Four more live in this repository's [.claude/skills/](.claude/skills/), for sessions started in it: `factory-new-project` makes a repository and its app skeleton, `factory-register-project` registers it on the machine that runs the engine, and `factory-update-engine` updates that machine and every project's skills. `factory-update-project` brings one project or all of them up to date on the owner's machine: settings and labels through `repo init`, and the template's later changes to their files in a pull request, merged in three ways so each project's own edits stay. When `repo init` opens the `chore/codeowners` pull request, the person merges it, and the skill runs again to switch `main`'s review rule.
 
 ## Build and test
 
@@ -1023,7 +1047,7 @@ cargo install --path .
 | `src/plan/validate.rs` | Every check, and the batch computation |
 | `src/plan/render.rs` | Text, markdown and JSON reports |
 | `src/plan/create.rs` | Issue bodies, creation and links, behind a `Github` trait |
-| `src/repo.rs` | `repo init` and the preflight |
+| `src/repo.rs` | `repo init`, CODEOWNERS and `main`'s review rule, and the preflight |
 | `src/skills.rs` | The skills a project carries, built in from `skills/`, and how they are compared and committed |
 | `skills/` | The project skills' text. Changing one here and running `factory skills update` is how projects get the change |
 | `.claude/skills/` | This repository's own skills: making a project, registering it on the engine's machine, updating the engine, updating projects |
@@ -1050,6 +1074,7 @@ cargo install --path .
 | `src/engine/github.rs` | Checks, the review verdict and the merge, each tied to one commit |
 | `src/engine/network.rs` | Which failures are the network's, and waiting them out in the steps that talk to GitHub |
 | `tests/fix_loop.rs` | The real engine run against stand-ins for `gh`, `codex` and `claude` |
+| `tests/plan_validate.rs` | `plan validate --changed-since` in a real git checkout, as `plan-validate` runs it |
 | `src/engine/flows.rs` | What the engine checks in a flow file without running it |
 | `src/engine/workflow.rs` | `factory.yaml` and `module.yaml` loading and checks, and the device profiles |
 | `src/engine/agent.rs` | Headless calls to `codex exec` and `claude -p` |

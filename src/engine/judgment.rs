@@ -119,6 +119,17 @@ pub fn settle(reply: Result<Decision, String>, menu: Menu) -> (Action, String) {
     }
 }
 
+/// The ID of the plan that splits `issue_number` of plan `plan`. A split is
+/// the judgment's proposal, which a person merges. So its name never makes
+/// it a fix plan, which would merge with no review: `-fixes` becomes `-fix`.
+pub fn split_plan_id(plan: &str, issue_number: u64) -> String {
+    let mut base = plan.to_string();
+    while base.contains(crate::plan::validate::FIX_PLAN) {
+        base = base.replace(crate::plan::validate::FIX_PLAN, "-fix");
+    }
+    format!("{base}-split-{issue_number}")
+}
+
 /// The plan file for a split, in the format `plan validate` checks. The
 /// split issues stay in the milestone of the issue they replace, and carry
 /// its `device:` label when it has one.
@@ -233,6 +244,14 @@ mod tests {
         assert_eq!(OPEN.describe(), "Available now: `retry`, `switch-vendor`, `split`, `escalate`. Not available: `research` (this repository's workflow has no research step).");
         assert!(SPENT.describe().starts_with("Available now: `split`, `escalate`. Not available: `retry`"));
         assert!(Menu { attempts_left: 2, research: true }.describe().ends_with("`research`, `split`, `escalate`."));
+    }
+
+    #[test]
+    fn a_split_is_never_named_as_a_fix_plan() {
+        assert_eq!(split_plan_id("todo-v1", 7), "todo-v1-split-7");
+        assert_eq!(split_plan_id("0.3.0-fixes", 98), "0.3.0-fix-split-98");
+        assert_eq!(split_plan_id("0.3.0-fixes-amend", 98), "0.3.0-fix-amend-split-98");
+        assert!(!split_plan_id("a--fixeses", 1).contains("-fixes"));
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub fn markdown(report: &Report, only: Option<&BTreeSet<String>>) -> String {
     let _ = writeln!(out, "## Plan validation {verdict}\n");
 
     if !report.file_errors.is_empty() {
-        out.push_str("**Files that could not be read**\n\n");
+        out.push_str("**Files**\n\n");
         for diag in &report.file_errors {
             let _ = writeln!(out, "- `{}`: {}", diag.subject, diag.message);
         }
