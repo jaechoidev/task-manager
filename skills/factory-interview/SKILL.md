@@ -63,7 +63,11 @@ Go through the sections in this order:
 1. **Examples.** At least three "when this, the person does that, the screen shows this" cases, and at least one counterexample: something that must not happen.
 2. **Boundaries.** What this change will not do, and the anti-goals: outcomes that are never acceptable even when a goal is met. Bring the anti-goals of earlier cards that still apply.
 3. **Decisions.** Every fork the examples exposed. Edge cases are where they hide: the limit, the empty state, deleting something that is in use, each device, what happens to old data.
+
+   **A decision about standard platform behaviour names the component.** A push, a sheet, a list with swipe actions, tabs, an edge swipe or a system picker: the decision says which platform component gives it, as in "the list is pushed with SwiftUI's `NavigationStack`", not only how it looks. A decision that names only the look leaves the developer to build it by hand. On 2026-12-17, card 0.3.0-list's D4 said the list slides in "the way iOS pushes a screen", both attempts of BLNK-Tracker-Water #101 hand-built the slide, and each review found new defects that the system's push doesn't have. When you don't know the component, say so and make it an open question.
 4. **Design.** Ask for the Figma frame of each screen or state the examples touch, and write its link down. With a Figma tool connected, read the frame and name its elements from it. Then list the accessibility ID of every element an example taps or reads, in the format `AGENTS.md` gives, reusing the ID of an element that exists already. When there is no design, say so in the card and name the IDs from the examples. A screen nobody has designed is an open question, not something to invent.
+
+   **Check that each ID can live on its element.** A control the system draws, such as a navigation bar's Back, a swipe action, a tab bar item, an alert's button or a system picker's row, takes no custom ID the usual way. A custom control that carries one replaces the system's and what it does: hiding the system Back also turns off its edge swipe. For an A item on such a control, write how flows find it instead, usually by its text, or make the custom control a decision the person signs. Card 0.3.0-list's A10 put `days.sheet.back` on the list's system Back.
 5. **Open questions.** Anything still unknown. One that blocks the plan becomes a spike issue in the plan.
 
 When a topic turns out to be its own feature, say so and move it to its own card. Leave a line under "Not doing" that names it.
@@ -126,12 +130,15 @@ Rules for the items:
 - **An ID never changes and is never reused.** No renumbering, even when an item is dropped or the order looks odd.
 - **A dropped item is struck through with its date, never deleted:** `- ~~D4: A new drink goes first~~ (dropped 2026-12-20: replaced by D9)`. Plans and comments that name D4 still find it.
 - **Only what the person said is theirs.** A decision they made reads `approved by <person> on <date>`. A choice you filled in is a decision too, with its own D number from the start, and reads `proposed, not signed`.
+- **A design choice you make on your own starts with `My call:`.** That is anything the person never brought up: a control, a feature, a timer, a default, a behaviour. It is always a D item, never folded into an example or a goal, and reads `proposed, not signed` like any choice you fill in: `- D6: My call: a small "Undo" shows next to the total for 4 seconds after a drop`. Say which anti-goal or example it touches. BLNK-Tracker-Water's first design added that Undo as "My call" though its anti-goals allowed nothing on the home screen beyond the jar and the total. Nobody confirmed it, and its 4-second window later failed flows at random.
 - **Observed items stay observed** until the person makes one a decision. Then add the decision and point at it: `- O1: ... (signed as D7)`.
 - **Accessibility IDs are part of what is signed.** Flows find elements by them, so the plan's criteria and its `accessibility_ids` use exactly the A items.
 
 ## 6. Sign
 
-Read the person every line that says `proposed, not signed`, in one message, and ask whether they hold. For each one they accept, change it to `approved by <person> on <date>`. Strike through each one they reject, and add the decision they give in its place under a new number.
+First ask about each `My call:` line on its own, one at a time: what it adds, which example or anti-goal it touches, and whether to keep it or drop it. Strike through each one they drop. A kept one reads `approved by <person> on <date>` and keeps its `My call:`.
+
+Then read the person every other line that says `proposed, not signed`, in one message, and ask whether they hold. For each one they accept, change it to `approved by <person> on <date>`. Strike through each one they reject, and add the decision they give in its place under a new number.
 
 The card is signed when no line says `proposed, not signed` and every open question is either answered or marked as a spike. Change the status line to `Status: signed by <person> on <date>`, and set the feature's row in `plans/ROADMAP.md` to `carded` with the card's path, adding the row if it has none. Save both files once more as in step 4, adding `plans/ROADMAP.md` to the `git add` and the `git commit`. Tell the person what is in the card: how many examples, the anti-goals, and the decisions.
 

@@ -39,7 +39,7 @@ The thinking about what to build happens before this skill. For a feature, that 
 - Plan ID: `<version>-<name>`, the file `plans/<plan-id>.yaml`, unused so far. See [Naming](#naming).
 - **An open question the card marks `spike: yes` gets its own issue,** labelled `needs-research`, that the issues waiting on the answer `depends_on`.
 
-Show the person the plan in the conversation and change it until they are happy with it, before any pull request. Say which choices in it are yours and not in the card, such as exact button text.
+Show the person the plan in the conversation and change it until they are happy with it, before any pull request. Say which choices in it are yours and not in the card, such as exact button text. A control, a feature or a behaviour nobody asked for is not yours to add in the plan: it goes into the card first, as a `My call:` decision the person keeps or drops, as the `factory-interview` skill says.
 
 ## Acceptance criteria
 
@@ -134,6 +134,55 @@ A plan is named after the release it ships in, version first, so a release's pla
 - Plans that already merged keep their names. They can't change, and their issues link to them.
 - Once `v0.2.0` is tagged (`git ls-remote --tags origin v0.2.0` answers), new work goes in a later version, never in `0.2.0`.
 
+## Check the plan against the code
+
+Required before every plan's pull request, a fix plan's included. Most plans that later needed the person went wrong in their words, and review found it only after several development rounds: a criterion wider than the issue meant, a decision that described a look but not the component, an ID on a control the system draws, a feature nobody asked for. A fresh reader with the plan, the card, the code and a short list finds most of these before anything runs.
+
+Run it once `factory plan validate` and the coverage check pass, with the plan and the card in the working tree on `plan/<plan-id>` and `origin/dev` just fetched, as [Opening the pull request](#opening-the-pull-request) says.
+
+1. **Start one fresh reviewer** that hasn't seen this conversation, since a planner reads its own words as it meant them. Use a subagent on this session's model, with the prompt below as its whole task. When this session can't start subagents, save the prompt to a file and run `claude -p` from the root of this checkout:
+
+   ```bash
+   claude -p --model opus --disable-slash-commands --allowedTools Read Grep Glob "Bash(git show:*)" "Bash(git grep:*)" "Bash(git ls-tree:*)" "Bash(git log:*)" "Bash(gh issue view:*)" < "$TMPDIR/plan-check-<plan-id>.md"
+   ```
+
+   It takes a few minutes, and a plan with twenty issues about fifteen, so run it in the background and wait for its report.
+
+2. **The prompt** is this text with `<plan-id>` filled in. Add nothing to it: no summary of this conversation, and no hint of what you expect it to find.
+
+   ```text
+   Check a factory plan before its pull request opens. Change no file.
+
+   A merged plan can't change. After the merge, an agent develops each issue, a reviewer reads the issue's criteria word for word and blocks it until each one holds, and Maestro flows check what is on screen. Wording that says more, or less, than the issue means costs development rounds and then the person's time. Find it now.
+
+   Read:
+   - The plan: plans/<plan-id>.yaml in this checkout.
+   - The intent: the card plans/<plan-id>.md in this checkout, when it exists. Its items are what the person signed: examples (E), counterexamples (X), goals (G), not doing (N), anti-goals (AG), decisions (D), design (F, A), observed (O). The `# refs:` comment on each issue's key line names the items it serves. Without a card, the intent is the plan's summary, each issue's title and summary, and the GitHub issues its `from:` names (`gh issue view <n> --comments`).
+   - The code on origin/dev, where development starts. The working tree is main, which lags behind dev, so read no source, test or flow from it. Use `git ls-tree -r --name-only origin/dev`, `git grep -n '<pattern>' origin/dev -- <path>` and `git show origin/dev:<path>`, for AGENTS.md and the flows in .maestro/ too.
+
+   Check each issue, and the card items it names, against this list:
+
+   1. Wider than the intent. Absolute words (never, always, every, all, any, only, exactly, equals) and phrases that reach past the issue's problem, such as other devices, every test, or code the issue doesn't touch. Read each criterion literally and ask what else it rules in or out. Then look on origin/dev for code outside the issue's scope that the words also cover, such as the app's startup, the unit test host, widgets or another platform: review blocks the issue on any of it that breaks the words, though the issue may not touch it. If a reviewer could use it to ask for work the issue isn't about, give narrower words that keep the intent. Example: a fix for a Health prompt that followed a synced setting said "keep this device's opt-in on this device only". Review read "only" as ruling out a backup restored onto another device, asked for the Keychain, and spent three rounds there without changing the fix.
+   2. A look without its mechanism. A decision or criterion that describes standard platform behaviour by how it looks (a push, a sheet, a list with swipe actions, tabs, an edge swipe, a system picker) and doesn't name the component that gives it. The developer builds the look by hand, and each review finds a new defect. Example: "the list slides in from the right, the way iOS pushes a screen" never named NavigationStack, and two attempts hand-built the slide.
+   3. An accessibility ID on a control the system draws: a navigation bar's Back, a swipe action, a tab bar item, an alert's button, a system picker's row. It takes no custom ID the usual way, so the developer replaces the system's control and loses what it does, such as the edge swipe back. Say how a flow can find it instead, such as by its text, or that the person has to decide. Example: the ID days.sheet.back on the list's Back.
+   4. Something nobody asked for. A control, feature, timer or behaviour that no example, goal or signed decision asks for, a `My call:` the person hasn't approved, or anything that cuts across an anti-goal. Example: an "Undo" shown for 4 seconds next to the total, the planner's own call, though the anti-goals allowed nothing on the home screen beyond the jar and the total.
+   5. A criterion a flow can't check. One with no "(unit test)" and no named reviewer or person check, which a Maestro flow can't check on screen: a race, storage, layout, a time window shorter than the screen takes to settle (Maestro waits up to 3 s after each step for animations to end), or a fact that already holds on the app as it is, so a new flow can't fail before development. Example: a flow had to tap Undo within its 4 seconds, and once the jar's glass kept the screen animating it failed 3 runs in 5.
+   6. An existing flow or test the plan makes false. Read each flow in .maestro/ on origin/dev, and the unit tests in the folders the plan touches. No agent may edit .maestro/, and every flow runs after each issue, so a step the change makes false fails every run until a setup pull request into dev changes it, which the plan's summary must name. Example: "tapping the total opens nothing" made six flows false that opened Days by tapping the total.
+   7. Scope that misses files the change needs. For each criterion, above all one that keeps behaviour ("still", "keep", "never"), find the code on origin/dev that carries it and check that the issue's scope holds it. Otherwise review blocks the issue on code it may not touch. Example: "Reminders and Apple Health still ask for permission only after a tap in the list" lived in Shared/Health/HealthSync.swift, outside the issue's scope.
+
+   For each finding, write:
+   - Item <number>, <issue key or card ID>: "<the exact words>"
+     Problem: what development or review will do with them, naming the file on origin/dev when the code shows it.
+     Fix: the narrower words, the component, the scope or setup pull request, or the question for the person.
+     Weight: blocking, when it will likely cost a development round or can't pass, or minor, when it is only worth tightening.
+
+   Report only what this list covers, and only where you can say what would go wrong. Leave out style, issue size and what `factory plan validate` checks. A plan with nothing to fix is a good result. End with one line for each item that found nothing: "<number>: nothing found".
+   ```
+
+3. **Act on every finding.** Fix the plan yourself when the finding is about its wording, scope or flows and the card stays as signed. Ask the person when it touches what they decided: a card line, a `My call:`, or what an issue is for. A signed card line changes only with their word, keeps its ID, and reads `approved by <person> on <date>` with today's date. A finding you think is wrong goes to the person too, with your reason. Drop none silently.
+4. **Check again** with a new reviewer when the fixes added or split an issue or changed a decision. After two rounds, tell the person what is left and let them decide.
+5. **Tell the person** what the reviewer found and what changed, and add a "Plan check" part to the pull request's body: one line per finding and what was done about it.
+
 ## Opening the pull request
 
 Ask before this step, since it opens a pull request on GitHub.
@@ -155,7 +204,7 @@ Then check the plan. Fix every error before going on:
 factory plan validate plans/
 ```
 
-Run the coverage check from [From a card](#from-a-card) too.
+Run the coverage check from [From a card](#from-a-card) too. Then check the plan against the code, as [Check the plan against the code](#check-the-plan-against-the-code) says. Commit nothing until every finding is fixed or answered, and show the person what the fixes changed.
 
 An "unknown field" error on `milestone` or `from` means the `factory` here is older than this skill. Stop, say so to the person, and never remove those fields.
 
@@ -189,6 +238,7 @@ A plan whose ID has `-fixes`, as in `0.3.0-fixes`, `0.3.0-fixes-2` or `0.3.0-fix
 
 - **Every issue is `size:S`.** The validator refuses any other issue in a fix plan. A fix that needs more goes in a plan with another name, which the person merges.
 - **It needs no card.** Its pull request holds the plan file and nothing else. Any other file in it needs the owner's review again.
+- **It gets the same check against the code**, and needs it most, since nobody reviews its pull request. BLNK-Tracker-Water's #115 and #125 were fix plans whose criteria were wider than the fix.
 - **Merge it yourself only when both hold:** the person said in this conversation to file this fix, and the `plan-validate` check passed on the pull request's head commit. Read the commit, check, then merge it as a merge commit:
 
   ```bash

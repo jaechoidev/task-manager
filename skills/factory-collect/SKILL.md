@@ -108,6 +108,8 @@ factory plan validate plans/
 
 An "unknown field" error on `milestone` or `from` means the `factory` here is older than this skill. Stop, say so to the person, and never remove those fields.
 
+Then check the plan against the code, as `factory-plan`'s "Check the plan against the code" says. The reviewer reads the collected issues through each entry's `from:`. Commit nothing until every finding is fixed or answered.
+
 ```bash
 git add plans/<plan-id>.yaml
 git commit -m "plan: add <plan-id>"
