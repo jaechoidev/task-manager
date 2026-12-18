@@ -551,6 +551,7 @@ if grep -q "^You decide what happens next" "$STUB_DIR/claude.prompt.$n"; then
     retry-keep) reply '{"action":"retry","reason":"The developer went down a wrong path.","split":[],"keep_flows":true}' ;;
     switch-keep) reply '{"action":"switch-vendor","reason":"The same developer failed the same way.","split":[],"keep_flows":true}' ;;
     retry-flows) reply '{"action":"retry","reason":"The flow taps an element the criteria never name.","split":[],"keep_flows":false}' ;;
+    retry-ids) reply '{"action":"retry","reason":"The writer found the Days title by id. Find system-drawn elements by their text.","split":[],"keep_flows":false}' ;;
     research) reply '{"action":"research","reason":"Find out which marker verify wants.","split":[]}' ;;
     extend) reply '{"action":"extend","reason":"One small layout fix is left, and verify passes.","split":[],"keep_flows":true}' ;;
     ship) reply '{"action":"ship-with-follow-up","reason":"Only a small regression is left, safer to fix after this lands.","split":[],"keep_flows":true}' ;;
@@ -608,11 +609,17 @@ if grep -q "Rule on that request" "$STUB_DIR/claude.prompt.$n"; then
 fi
 if grep -q "You are the acceptance writer" "$STUB_DIR/claude.prompt.$n"; then
   echo acceptance >> "$STUB_DIR/claude.roles"
+  a=$(grep -c '^acceptance$' "$STUB_DIR/claude.roles")
+  cp "$STUB_DIR/claude.prompt.$n" "$STUB_DIR/acceptance.prompt.$a"
   mkdir -p .maestro
+  # With STUB_ACCEPTANCE=title-by-id-first, its first flows find a system
+  # title by an ID nobody listed, as on BLNK-Tracker-Water #150.
+  id=a.b
+  if [ "$STUB_ACCEPTANCE" = title-by-id-first ] && [ "$a" = 1 ]; then id='^Days$'; fi
   # With STUB_NEW_FLOWS, as `a b c`, it writes each of those flows, not a alone.
   written=""
   for stem in ${STUB_NEW_FLOWS:-a}; do
-    printf '%s\n' 'appId: com.example.trial' '---' '- launchApp' '- tapOn:' '    id: "a.b"' > ".maestro/$stem.yaml"
+    printf '%s\n' 'appId: com.example.trial' '---' '- launchApp' '- tapOn:' "    id: \"$id\"" > ".maestro/$stem.yaml"
     written="$written${written:+,}\".maestro/$stem.yaml\""
   done
   reply "{\"summary\":\"taps the element\",\"flows\":[$written],\"added_ids\":[],\"notes\":\"the element must be tappable\"}"
@@ -3372,6 +3379,79 @@ fn an_interrupted_attempt_still_reuses_the_kept_flows_when_it_picks_up() {
 }
 
 #[test]
+fn the_next_attempt_is_told_where_the_last_one_stopped_and_the_judgments_reason() {
+    // As BLNK-Tracker-Water #150: the first flows find a system title by an
+    // ID nobody listed, the flow-ids gate stops the attempt before anyone
+    // develops, and the judgment retries with a reason. The second attempt
+    // is cut off as its developer is about to start, and picks up.
+    let trial = Trial::build("last-attempt", &kept_flows_workflow(false), ISSUE_WITH_FLOW);
+    let mark = trial.dir.join("stub/crash");
+    fs::write(&mark, "not yet").unwrap();
+    let env = [
+        ("STUB_ACCEPTANCE", "title-by-id-first"),
+        ("STUB_DEV", "adds-its-id"),
+        ("STUB_REVIEW", "approve"),
+        ("STUB_JUDGE", "retry-ids"),
+        ("STUB_JUDGE_ARMS_CRASH", "1"),
+        ("FACTORY_TEST_CRASH_AT", "develop"),
+        ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap()),
+    ];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    assert!(text.contains("judgment: retry. The writer found the Days title by id."), "{text}");
+    // Nobody developed, so there was no developer to switch.
+    let judged = trial.stub("judge.prompt.1");
+    assert!(judged.contains("stopped at the `acceptance` step:\n\nflow-ids gate: flows use IDs that are neither listed for this issue nor in the code: ^Days$"), "{judged}");
+    assert!(judged.contains("Available now: `retry`, `split`, `escalate`. Not available: `switch-vendor` (nobody has developed in this attempt yet)"), "{judged}");
+    // The first writer was told it is the first attempt. The second is told
+    // the gate's reason and the judgment's.
+    let first = trial.stub("acceptance.prompt.1");
+    assert!(first.contains("## What the last attempt ran into\n\nNone. This is the first attempt at this issue."), "{first}");
+    let told = "Attempt 1 stopped at the `acceptance` step:\n\nflow-ids gate: flows use IDs that are neither listed for this issue nor in the code: ^Days$\n\nThe judgment chose `retry`: The writer found the Days title by id. Find system-drawn elements by their text.";
+    let second = trial.stub("acceptance.prompt.2");
+    assert!(second.contains(&format!("## What the last attempt ran into\n\n{told}")), "{second}");
+    // The first attempt recorded how it ended, the second where the first stopped.
+    let runs: Vec<PathBuf> = {
+        let mut runs: Vec<PathBuf> = fs::read_dir(trial.dir.join("home/runs/o__r/issue-7")).unwrap().flatten().map(|run| run.path()).collect();
+        runs.sort();
+        runs
+    };
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let saved = |run: &Path| serde_json::from_str::<serde_json::Value>(&fs::read_to_string(run.join("progress.json")).unwrap()).unwrap();
+    assert_eq!(saved(&runs[0])["ended"]["action"], "retry");
+    assert_eq!(saved(&runs[1])["last_attempt"]["step"], "acceptance");
+
+    // The run picks up at develop, and the developer is told it too.
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'develop'"), "{text}");
+    let developer = trial.stub("codex.prompt.1");
+    assert!(developer.contains(&format!("## What the last attempt ran into\n\n{told}")), "{developer}");
+    assert_eq!(trial.stub("claude.roles"), "acceptance\njudgment\nacceptance\nreview");
+}
+
+#[test]
+fn a_persons_retry_tells_the_agents_where_the_last_run_stopped_and_why() {
+    // The judgment leaves the issue for a person, who retries it.
+    let trial = Trial::build("retry-told", &kept_flows_workflow(false), ISSUE_WITH_FLOW);
+    let env = [("STUB_ACCEPTANCE", "title-by-id-first"), ("STUB_DEV", "adds-its-id"), ("STUB_REVIEW", "approve")];
+    let (output, text) = trial.factory(&[], &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("judgment: escalate. A person should look."), "{text}");
+    let first = fs::read_dir(trial.dir.join("home/runs/o__r/issue-7")).unwrap().flatten().next().unwrap().file_name().to_string_lossy().to_string();
+
+    let (output, text) = trial.cli(&["retry", "7"], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("retry: the agents are told where run {first} stopped, at `acceptance`, and the judgment's `escalate` and its reason")), "{text}");
+    let second = trial.stub("acceptance.prompt.2");
+    assert!(
+        second.contains("## What the last attempt ran into\n\nThe run before this one stopped at the `acceptance` step:\n\nflow-ids gate: flows use IDs that are neither listed for this issue nor in the code: ^Days$\n\nThe judgment chose `escalate`: A person should look.\n\nA person then started the issue over."),
+        "{second}"
+    );
+    assert!(trial.stub("codex.prompt.1").contains("The judgment chose `escalate`: A person should look."));
+}
+
+#[test]
 fn kept_flows_never_leave_the_next_developer_in_the_writers_family() {
     // Without a providers file, switch-vendor swaps the vendors: Claude, who
     // wrote the flows, would develop next. So they are written again, by Codex.
@@ -3668,6 +3748,8 @@ fn a_judgment_gives_nearly_done_work_one_more_round_and_it_merges() {
     // A row for what the engine did, and the grant in progress.json.
     assert!(trial.log().contains("\"step\":\"extend\"") && trial.log().contains("\"verdict\":\"granted\""), "{}", trial.log());
     assert_eq!(progress(&trial)["extended"], 1);
+    // The same attempt goes on, so nothing says a last attempt stopped.
+    assert!(progress(&trial)["last_attempt"].is_null() && progress(&trial)["ended"].is_null(), "{}", progress(&trial));
     let pr = trial.json("pr.json")["body"].as_str().unwrap().to_string();
     assert!(pr.contains("## Fix rounds\n\n1. `review` failed"), "{pr}");
     assert!(!pr.contains("Shipped with follow-ups"), "{pr}");

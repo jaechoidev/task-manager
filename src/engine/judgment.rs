@@ -4,7 +4,9 @@
 //! No menu item skips a gate. `retry` and `switch-vendor` start the issue
 //! over, through every check again. Only the acceptance flows may carry over,
 //! when `keep_flows` says they were not the problem, and the engine has the
-//! last word on that. `split` only proposes a plan for a person to approve.
+//! last word on that. `switch-vendor` changes the developer, so it is offered
+//! only once someone has developed. `split` only proposes a plan for a person
+//! to approve.
 //! `extend` and `ship-with-follow-up` finish work that is nearly done, and
 //! the engine offers them only when what it recorded says so. Anything else,
 //! and anything malformed, is `escalate`.
@@ -176,6 +178,17 @@ pub fn offers(standing: &Standing, allowed: Finishing) -> (Offer, Offer) {
     (extend, ship)
 }
 
+/// Whether `switch-vendor` is on the menu. It changes who develops, so it
+/// needs a developer in this attempt. Before that there is no one to change,
+/// and the next attempt would get the same agents, as a `retry` does.
+pub fn switch_vendor(developed: bool) -> Offer {
+    if developed {
+        Offer::Yes
+    } else {
+        Offer::No("nobody has developed in this attempt yet".to_string())
+    }
+}
+
 /// What may be chosen right now.
 #[derive(Debug, Clone)]
 pub struct Menu {
@@ -185,6 +198,7 @@ pub struct Menu {
     pub research: bool,
     pub extend: Offer,
     pub ship: Offer,
+    pub switch_vendor: Offer,
 }
 
 impl Menu {
@@ -199,7 +213,11 @@ impl Menu {
             available.push("`ship-with-follow-up`");
         }
         if self.attempts_left > 0 {
-            available.extend(["`retry`", "`switch-vendor`"]);
+            available.push("`retry`");
+            match &self.switch_vendor {
+                Offer::Yes => available.push("`switch-vendor`"),
+                Offer::No(why) => unavailable.push(format!("`switch-vendor` ({why})")),
+            }
             if self.research {
                 available.push("`research`");
             }
@@ -249,7 +267,10 @@ pub fn settle(reply: Result<Decision, String>, menu: &Menu) -> (Action, String) 
         },
         "retry" | "switch-vendor" | "research" if menu.attempts_left == 0 => overruled("this issue has no new attempts left"),
         "retry" => (Action::Retry, reason),
-        "switch-vendor" => (Action::SwitchVendor, reason),
+        "switch-vendor" => match &menu.switch_vendor {
+            Offer::Yes => (Action::SwitchVendor, reason),
+            Offer::No(why) => overruled(why),
+        },
         "research" if !menu.research => overruled("the workflow has no research step"),
         "research" => (Action::Research, reason),
         "split" if decision.split.len() < 2 => overruled("a split needs at least two issues"),
@@ -345,9 +366,10 @@ mod tests {
     }
 
     /// A menu with nothing to finish: the attempt did not run out at review.
+    /// Someone developed in it.
     fn menu(attempts_left: u32, research: bool) -> Menu {
         let (extend, ship) = offers(&Standing::default(), Finishing::default());
-        Menu { attempts_left, research, extend, ship }
+        Menu { attempts_left, research, extend, ship, switch_vendor: Offer::Yes }
     }
 
     fn open() -> Menu {
@@ -397,6 +419,34 @@ mod tests {
     }
 
     #[test]
+    fn switch_vendor_is_offered_only_once_someone_has_developed() {
+        assert_eq!(switch_vendor(true), Offer::Yes);
+        assert_eq!(switch_vendor(false), Offer::No("nobody has developed in this attempt yet".into()));
+        // As BLNK-Tracker-Water #150: the flows failed a gate, so nobody
+        // developed, and a new writer needs `retry`, not a new developer.
+        let before = Menu { switch_vendor: switch_vendor(false), ..menu(1, true) };
+        assert_eq!(
+            before.describe(),
+            "Available now: `retry`, `research`, `split`, `escalate`. Not available: `switch-vendor` (nobody has developed in this attempt yet), and `extend` and `ship-with-follow-up` (the fix rounds did not run out at review)."
+        );
+        let (action, why) = settle(Ok(decision("switch-vendor", 0)), &before);
+        assert_eq!(action, Action::Escalate);
+        assert!(why.starts_with("The judgment chose `switch-vendor`, but nobody has developed in this attempt yet, so a person decides."), "{why}");
+        assert_eq!(settle(Ok(decision("retry", 0)), &before).0, Action::Retry);
+        // With no attempts left, the one reason covers it.
+        let spent = Menu { switch_vendor: switch_vendor(false), ..menu(0, true) };
+        assert!(spent.describe().starts_with("Available now: `split`, `escalate`. Not available: `retry`, `switch-vendor` and `research` (this issue has used every new attempt it is allowed), and `extend`"), "{}", spent.describe());
+        assert!(settle(Ok(decision("switch-vendor", 0)), &spent).1.contains("no new attempts left"));
+        // Once someone developed, it is there.
+        let after = Menu { switch_vendor: switch_vendor(true), ..menu(1, true) };
+        assert_eq!(settle(Ok(decision("switch-vendor", 0)), &after).0, Action::SwitchVendor);
+        assert!(after.describe().starts_with("Available now: `retry`, `switch-vendor`, `research`,"), "{}", after.describe());
+        // The built-in prompt says what it changes.
+        let prompt = crate::engine::workflow::builtin("judgment/stuck", "prompt.md").unwrap();
+        assert!(prompt.contains("- `switch-vendor`: start again from nothing with a developer from another vendor"), "{prompt}");
+    }
+
+    #[test]
     fn nearly_done_work_is_offered_both_ways_to_finish() {
         assert_eq!(offers(&nearly_done(), Finishing::default()), (Offer::Yes, Offer::Yes));
         // Two items are still few enough, for both.
@@ -404,7 +454,7 @@ mod tests {
         assert_eq!(offers(&two, Finishing::default()), (Offer::Yes, Offer::Yes));
         // No attempts left takes nothing away: neither starts the issue over.
         let (extend, ship) = offers(&nearly_done(), Finishing::default());
-        let menu = Menu { attempts_left: 0, research: false, extend, ship };
+        let menu = Menu { attempts_left: 0, research: false, extend, ship, switch_vendor: Offer::Yes };
         assert_eq!(settle(Ok(decision("extend", 0)), &menu).0, Action::Extend);
         assert_eq!(settle(Ok(decision("ship-with-follow-up", 0)), &menu).0, Action::ShipWithFollowUp);
         assert!(menu.describe().starts_with("Available now: `extend`, `ship-with-follow-up`, `split`, `escalate`. Not available: `retry`"), "{}", menu.describe());
@@ -431,7 +481,7 @@ mod tests {
         assert_eq!(extend, Offer::No("this attempt has had its extra round already".into()));
         // Shipping is still open once the extra round was used.
         assert_eq!(ship, Offer::Yes);
-        let menu = Menu { attempts_left: 1, research: false, extend, ship };
+        let menu = Menu { attempts_left: 1, research: false, extend, ship, switch_vendor: Offer::Yes };
         let (action, why) = settle(Ok(decision("extend", 0)), &menu);
         assert_eq!(action, Action::Escalate);
         assert!(why.starts_with("The judgment chose `extend`, but this attempt has had its extra round already, so a person decides."), "{why}");
@@ -454,7 +504,7 @@ mod tests {
         assert_eq!((extend, ship), (Offer::Yes, Offer::No("the review marks an acceptance criterion unmet".into())));
         let (extend, ship) = offers(&Standing { blocking: 0, regressions: 0, ..nearly_done() }, Finishing::default());
         assert_eq!((extend, ship), (Offer::Yes, Offer::No("the review left no blocking item to file".into())));
-        let menu = Menu { attempts_left: 1, research: false, extend: Offer::Yes, ship: Offer::No("the review marks an acceptance criterion unmet".into()) };
+        let menu = Menu { attempts_left: 1, research: false, extend: Offer::Yes, ship: Offer::No("the review marks an acceptance criterion unmet".into()), switch_vendor: Offer::Yes };
         let (action, why) = settle(Ok(decision("ship-with-follow-up", 0)), &menu);
         assert_eq!(action, Action::Escalate);
         assert!(why.contains("but the review marks an acceptance criterion unmet, so a person decides"), "{why}");
@@ -493,7 +543,7 @@ mod tests {
         assert!(menu(2, true).describe().starts_with("Available now: `retry`, `switch-vendor`, `research`, `split`, `escalate`."));
         // Each says why when the reasons differ.
         let (extend, ship) = offers(&Standing { regressions: 0, extended: 1, ..nearly_done() }, Finishing::default());
-        let menu = Menu { attempts_left: 1, research: true, extend, ship };
+        let menu = Menu { attempts_left: 1, research: true, extend, ship, switch_vendor: Offer::Yes };
         assert_eq!(
             menu.describe(),
             "Available now: `retry`, `switch-vendor`, `research`, `split`, `escalate`. Not available: `extend` (this attempt has had its extra round already), and `ship-with-follow-up` (a blocking item is tied to a criterion or an anti-goal, not only to a regression)."

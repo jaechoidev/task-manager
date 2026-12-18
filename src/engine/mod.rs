@@ -176,6 +176,91 @@ impl KeptFlows {
     }
 }
 
+/// Where an attempt stopped, and what the judgment made of it. The next
+/// attempt's research, acceptance and develop prompts are told this, so its
+/// agents don't run into the same thing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LastAttempt {
+    /// The attempt, counted in its run.
+    attempt: u32,
+    /// The run it was in, when a person's retry carried it over from the
+    /// issue's latest run. None for an attempt of the same run.
+    #[serde(default)]
+    run: Option<String>,
+    /// The step it stopped at.
+    step: String,
+    /// Why, in short.
+    failure: String,
+    /// The action the judgment chose, and its reason. None when no
+    /// judgment ran.
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl LastAttempt {
+    /// How attempt `attempt` stopped at `step`, and the judgment's action
+    /// and reason when one ran.
+    fn new(attempt: u32, step: &str, failure: &str, judged: Option<(&str, &str)>) -> LastAttempt {
+        LastAttempt {
+            attempt,
+            run: None,
+            step: step.to_string(),
+            failure: brief(failure, BRIEF_FAILURE),
+            action: judged.map(|(action, _)| action.to_string()),
+            reason: judged.map(|(_, reason)| brief(reason, BRIEF_REASON)),
+        }
+    }
+}
+
+/// How much of a failure, and of a judgment's reason, the next attempt is
+/// told. Enough for a gate's reason and a judgment's few sentences, not a
+/// whole log.
+const BRIEF_FAILURE: usize = 600;
+const BRIEF_REASON: usize = 2000;
+
+/// `text`, trimmed, cut after `max` characters.
+fn brief(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str("...");
+    out
+}
+
+/// The `{{last_attempt}}` of a prompt: where the attempt before this one
+/// stopped and why, or that there was none.
+fn last_attempt_text(last: Option<&LastAttempt>) -> String {
+    let Some(last) = last else {
+        return "None. This is the first attempt at this issue.".to_string();
+    };
+    let which = match &last.run {
+        Some(_) => "The run before this one".to_string(),
+        None => format!("Attempt {}", last.attempt),
+    };
+    let mut out = format!("{which} stopped at the `{}` step:\n\n{}", last.step, last.failure.trim());
+    if let (Some(action), Some(reason)) = (&last.action, &last.reason) {
+        out.push_str(&format!("\n\nThe judgment chose `{action}`: {}", reason.trim()));
+    }
+    if last.run.is_some() {
+        out.push_str("\n\nA person then started the issue over.");
+    }
+    out.push_str("\n\nDon't repeat what stopped it.");
+    out
+}
+
+/// How the issue's latest run, `run_id`, ended, from its files in `runs`.
+/// None when it recorded no ending, as a run stopped by hand or one from
+/// before endings were recorded.
+fn ended_in(runs: &Path, run_id: &str) -> Option<LastAttempt> {
+    let text = std::fs::read_to_string(runs.join(run_id).join("progress.json")).ok()?;
+    let ended = serde_json::from_str::<Progress>(&text).ok()?.ended?;
+    Some(LastAttempt { run: Some(run_id.to_string()), ..ended })
+}
+
 /// How an attempt ended, as far as its acceptance flows go.
 struct Ending<'a> {
     /// The step it stopped at.
@@ -553,6 +638,14 @@ struct Progress {
     /// What a judgment's `ship-with-follow-up` shipped the issue with.
     #[serde(default)]
     shipped: Option<follow_ups::Shipping>,
+    /// Where the attempt before this one stopped, and the judgment's reason.
+    /// Its prompts are told it.
+    #[serde(default)]
+    last_attempt: Option<LastAttempt>,
+    /// Where this attempt stopped, and the judgment's reason, once it
+    /// stopped for good. A person's retry tells the run after it.
+    #[serde(default)]
+    ended: Option<LastAttempt>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -742,6 +835,9 @@ struct Run<'a> {
     /// The review's blocking items the issue ships with, filed as follow-ups,
     /// once a judgment chose `ship-with-follow-up`.
     shipped: Option<follow_ups::Shipping>,
+    /// Where the attempt before this one stopped, and the judgment's reason,
+    /// for the research, acceptance and develop prompts.
+    last_attempt: Option<LastAttempt>,
 }
 
 /// How merging the base branch in went.
@@ -1120,6 +1216,8 @@ impl Run<'_> {
             verified: self.verified.clone(),
             extended: self.extended,
             shipped: self.shipped.clone(),
+            last_attempt: self.last_attempt.clone(),
+            ended: None,
         };
         self.write_progress(&progress)
     }
@@ -1132,6 +1230,20 @@ impl Run<'_> {
         std::fs::write(&partial, serde_json::to_string_pretty(progress)?)?;
         std::fs::rename(&partial, &file)?;
         Ok(())
+    }
+
+    /// Adds where this attempt stopped to what was saved before its last
+    /// step, for a person's retry to tell the run after it. A failure only
+    /// means that retry is told nothing.
+    fn save_ending(&self, ended: &LastAttempt) {
+        let file = self.run_dir.join("progress.json");
+        let saved = std::fs::read_to_string(&file)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| serde_json::from_str::<Progress>(&text).map_err(anyhow::Error::from))
+            .and_then(|progress| self.write_progress(&Progress { ended: Some(ended.clone()), ..progress }));
+        if let Err(e) = saved {
+            eprintln!("warning: a retry won't be told where this attempt stopped: {e:#}");
+        }
     }
 
     /// Adds the conflict round to what was saved before the step that is
@@ -1186,6 +1298,7 @@ impl Run<'_> {
         self.verified = progress.verified;
         self.extended = progress.extended;
         self.shipped = progress.shipped;
+        self.last_attempt = progress.last_attempt;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
 
@@ -1479,6 +1592,8 @@ impl Run<'_> {
                     None => "None.".to_string(),
                 },
             ),
+            // Holds a failure and the judgment's words, so after the rest.
+            ("last_attempt", last_attempt_text(self.last_attempt.as_ref())),
         ]
     }
 
@@ -3587,12 +3702,22 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     // before this run's own row replaces that run's.
     let mut kept_flows: Option<KeptFlows> = None;
     let mut flows_refused: Option<String> = None;
-    if opts.retry && has_acceptance && issue.marker.flows.iter().any(|flow| flow.new) {
+    // Where the attempt before stopped, for the next attempt's prompts. A
+    // person's retry takes it from the issue's latest run.
+    let mut last_attempt: Option<LastAttempt> = None;
+    if opts.retry {
         let latest = store.issue(&repo, issue.number)?.map(|row| row.run_id);
-        let plan = retry_flows(&repo_dir, &runs, issue.number, latest.as_deref(), opts.fresh, &|| Ok(issue.marker.clone()));
-        println!("  retry: {}", plan.said);
-        kept_flows = plan.kept;
-        flows_refused = plan.refused;
+        if has_acceptance && issue.marker.flows.iter().any(|flow| flow.new) {
+            let plan = retry_flows(&repo_dir, &runs, issue.number, latest.as_deref(), opts.fresh, &|| Ok(issue.marker.clone()));
+            println!("  retry: {}", plan.said);
+            kept_flows = plan.kept;
+            flows_refused = plan.refused;
+        }
+        last_attempt = latest.as_deref().and_then(|run_id| ended_in(&runs, run_id));
+        if let Some(last) = &last_attempt {
+            let judged = last.action.as_deref().map(|action| format!(", and the judgment's `{action}` and its reason")).unwrap_or_default();
+            println!("  retry: the agents are told where run {} stopped, at `{}`{judged}", last.run.as_deref().unwrap_or("?"), last.step);
+        }
     }
     // One pass through this loop is one attempt at the issue. A judgment may
     // ask for another, which starts from nothing, except for the acceptance
@@ -3737,6 +3862,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         verified: None,
         extended: 0,
         shipped: None,
+        last_attempt: last_attempt.clone(),
     };
 
     let mut start = match interrupted {
@@ -3833,7 +3959,13 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         // else ends with a person.
         if let Some(judge) = &judgment {
             let (extend, ship) = judgment::offers(&run.standing(review_ran_out), finishing);
-            let menu = judgment::Menu { attempts_left: judgments.saturating_sub(attempt - 1), research: can_research, extend, ship };
+            let menu = judgment::Menu {
+                attempts_left: judgments.saturating_sub(attempt - 1),
+                research: can_research,
+                extend,
+                ship,
+                switch_vendor: judgment::switch_vendor(run.dev_family.is_some()),
+            };
             let mut notes = earlier.clone();
             let mut decided = (judgment::Action::Escalate, String::new(), false);
             for round in 0..2 {
@@ -3893,10 +4025,15 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                 _ => {}
             }
             println!("  judgment: {}. {}", action.name(), first_line(&reason));
+            // This attempt is over. Where it stopped, and why the judgment
+            // chose what it did, goes to the next one, or to a person's retry.
+            let ended = LastAttempt::new(attempt, &step, &failure, Some((action.name(), &reason)));
+            run.save_ending(&ended);
             if matches!(action, judgment::Action::Retry | judgment::Action::SwitchVendor | judgment::Action::Research) {
                 if action == judgment::Action::Research {
                     research_question = Some(reason.clone());
                 }
+                last_attempt = Some(ended);
                 earlier.push(format!("Attempt {attempt} stopped at `{step}`: {} The judgment chose `{}`: {}", first_line(&failure), action.name(), first_line(&reason)));
                 if action == judgment::Action::SwitchVendor {
                     let listed = provider_set.as_ref().is_some_and(|set| set.roles.contains_key("develop"));
@@ -3937,6 +4074,8 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                 continue 'attempts;
             }
             failure = format!("{failure}\n\nJudgment: {}. {reason}", action.name());
+        } else {
+            run.save_ending(&LastAttempt::new(attempt, &step, &failure, None));
         }
         store.set_stage(&repo, issue.number, &step, "failed", Some(&failure))?;
         label(&repo, issue.number, Some("blocked"), Some("in-progress"));
@@ -4401,6 +4540,71 @@ mod tests {
         assert_eq!((progress.verified.as_deref(), progress.extended), (Some("402908d260"), 1));
         let shipped = progress.shipped.unwrap();
         assert_eq!((shipped.commit.as_str(), shipped.items[0].issue.as_ref().map(|(n, _)| *n)), ("402908d260", Some(124)));
+    }
+
+    /// As BLNK-Tracker-Water #150's first attempt ended.
+    fn flow_ids_gate() -> LastAttempt {
+        LastAttempt::new(
+            1,
+            "acceptance",
+            "flow-ids gate: flows use IDs that are neither listed for this issue nor in the code: ^Days$, ^BackButton$",
+            Some(("retry", "The writer found the Days title by id. Find system-drawn elements by their text.")),
+        )
+    }
+
+    #[test]
+    fn research_acceptance_and_develop_are_told_where_the_last_attempt_stopped() {
+        let told = last_attempt_text(Some(&flow_ids_gate()));
+        assert_eq!(
+            told,
+            "Attempt 1 stopped at the `acceptance` step:\n\nflow-ids gate: flows use IDs that are neither listed for this issue nor in the code: ^Days$, ^BackButton$\n\nThe judgment chose `retry`: The writer found the Days title by id. Find system-drawn elements by their text.\n\nDon't repeat what stopped it."
+        );
+        for module in ["agent/research", "agent/acceptance", "agent/dev"] {
+            let template = workflow::builtin(module, "prompt.md").unwrap();
+            let prompt = render(&template, &[("last_attempt", &told)]);
+            assert!(prompt.contains(&format!("## What the last attempt ran into\n\n{told}\n")), "{module}: {prompt}");
+            let first = render(&template, &[("last_attempt", &last_attempt_text(None))]);
+            assert!(first.contains("## What the last attempt ran into\n\nNone. This is the first attempt at this issue.\n"), "{module}: {first}");
+        }
+        // A person's retry says it came from the run before, and a run with no
+        // judgment says only where it stopped.
+        let retried = LastAttempt { run: Some("20261218T000501Z".into()), action: None, reason: None, ..flow_ids_gate() };
+        let told = last_attempt_text(Some(&retried));
+        assert!(told.starts_with("The run before this one stopped at the `acceptance` step:"), "{told}");
+        assert!(told.ends_with("^BackButton$\n\nA person then started the issue over.\n\nDon't repeat what stopped it."), "{told}");
+        // A long log is cut, a judgment's few sentences are not.
+        let long = LastAttempt::new(2, "verify", &"x".repeat(5000), Some(("retry", "Short.")));
+        assert_eq!(long.failure.chars().count(), BRIEF_FAILURE + 3);
+        assert_eq!(long.reason.as_deref(), Some("Short."));
+    }
+
+    #[test]
+    fn the_acceptance_writer_finds_system_elements_by_text() {
+        let brief = workflow::builtin("agent/acceptance", "prompt.md").unwrap();
+        assert!(!brief.contains("Use `text` only to check content the flow typed itself"), "{brief}");
+        assert!(brief.contains("Find the app's own elements by `id`"), "{brief}");
+        assert!(brief.contains("Find elements the system draws by their exact visible `text`, anchored, such as `text: \"^Days$\"`"), "{brief}");
+        // The flow-ids gate reads only `id`, so such a flow passes it.
+        let flow = flows::read("appId: a.b\n---\n- launchApp\n- tapOn:\n    text: \"^Days$\"\n- assertVisible:\n    id: \"days.sheet.root\"\n- tapOn: \"^Back$\"\n").unwrap();
+        assert_eq!(flow.ids, vec!["days.sheet.root"]);
+    }
+
+    #[test]
+    fn a_progress_file_from_before_endings_still_resumes() {
+        let mut value = json!({
+            "names": ["acceptance", "develop"], "index": 1, "used": {"local": 0, "github": 0, "syncs": 0}, "feedback": null,
+            "base_sha": "8efbfacbea", "expected": "6044dddd8c", "head_sha": null, "acceptance": null, "red": null,
+            "ids": [], "fixes": [], "pr": null, "merged": false, "dev": null, "dev_vendor": null, "dev_subject": null,
+            "first_subject": null, "dev_session": null, "earlier_review": null, "ruling": null, "verify": null, "review": null
+        });
+        let progress: Progress = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!((progress.last_attempt, progress.ended), (None, None));
+        // What this version writes comes back whole.
+        value["last_attempt"] = serde_json::to_value(flow_ids_gate()).unwrap();
+        value["ended"] = serde_json::to_value(LastAttempt { attempt: 2, ..flow_ids_gate() }).unwrap();
+        let progress: Progress = serde_json::from_value(value).unwrap();
+        assert_eq!(progress.last_attempt, Some(flow_ids_gate()));
+        assert_eq!(progress.ended.map(|ended| ended.attempt), Some(2));
     }
 
     const MARKED: &str = r#"<!-- factory:issue {"v":1,"plan":"trial","key":"a","scope":["Sources/"],"accept":["The element can be tapped"],"flows":[{"file":"a.yaml","new":true}],"accessibility_ids":["a.b"]} -->"#;
