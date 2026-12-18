@@ -446,6 +446,17 @@ case "$STUB_DEV" in
     else
       echo "// round $n" >> Sources/A.swift
     fi ;;
+  slow-self-checks)
+    # Two self-checks that each take STUB_CHECK_SLEEP seconds, and
+    # STUB_OWN_WORK seconds of its own work after each. Together they take
+    # longer than the call's limit, its own work much less.
+    printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+    if [ "$n" = 1 ]; then
+      for _ in 1 2; do
+        mcp-call "$STUB_DIR/codex.argv.$n" '{"flows":[]}' >> "$STUB_DIR/checks"
+        sleep "$STUB_OWN_WORK"
+      done
+    fi ;;
   self-checks-past-the-cap)
     # Asks four times in one call, each time through a server of its own.
     printf 'let a = 1\n// FIXED\n' > Sources/A.swift
@@ -588,10 +599,29 @@ if grep -q "^You write the summary" "$STUB_DIR/claude.prompt.$n"; then
   fi
   exit 0
 fi
+if grep -q "^Your call reached its time limit" "$STUB_DIR/claude.prompt.$n"; then
+  # A developer cut off at its limit, told to hand over in its own session.
+  # With STUB_CUT=always it works past this limit too.
+  echo hand-over >> "$STUB_DIR/claude.roles"
+  if [ "$STUB_CUT" = always ]; then sleep 600; exit 1; fi
+  printf 'let a = 1\n// FIXED\n' > Sources/A.swift
+  reply '{"summary":"the hang is fixed","commit_subject":"feat(a): handed over after the cutoff","files_changed":["Sources/A.swift"],"verify_ran":"not_run","notes":"the last self-check did not finish","flow_change_request":null}'
+  exit 0
+fi
 if grep -q "^You are the developer\|^Your work on issue" "$STUB_DIR/claude.prompt.$n"; then
   # The vendors were swapped: Claude develops, and gets it right. A fix
   # round's prompt opens differently, and it may reach a new developer.
   echo develop >> "$STUB_DIR/claude.roles"
+  if [ -n "$STUB_CUT" ] && [ "$(grep -c '^develop$' "$STUB_DIR/claude.roles")" = 1 ]; then
+    # With STUB_CUT, the first develop call works past its limit, as on
+    # BLNK-Tracker-Water #150. A self-check's answer in its stream holds a
+    # Maestro log with an error and the time 17:55:29.429.
+    echo "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"is_error\":false,\"content\":\"180:17:55:29.429 [ WARN] xcuitest: [Failed] error: main thread busy for 30.0s\"}]},\"session_id\":\"stub-claude-$n\"}"
+    mkdir -p Sources
+    echo "// half done" > Sources/A.swift
+    sleep 600
+    exit 1
+  fi
   mkdir -p Sources
   printf 'let id = "a.b"\nlet a = 1\n// FIXED\n' > Sources/A.swift
   reply '{"summary":"claude did it","commit_subject":"feat(a): by the other vendor","files_changed":["Sources/A.swift"],"verify_ran":"not_run","notes":"","flow_change_request":null}'
@@ -682,6 +712,9 @@ fi
 # Each call leaves its arguments as one line of verify.args, and the
 # simulator slots it holds as one line of verify.slots.
 echo "$*" >> "$STUB_DIR/verify.args"
+# With STUB_CHECK_SLEEP, a run of no flows, as a self-check asks for, takes
+# that many seconds.
+if [ "$1" = "--only" ] && [ $# -eq 1 ] && [ -n "$STUB_CHECK_SLEEP" ]; then sleep "$STUB_CHECK_SLEEP"; fi
 echo "$FACTORY_SLOT_SIMULATORS" >> "$STUB_DIR/verify.slots"
 # Whether the engine offered its flows runner, one line per call.
 echo "${FACTORY_FLOWS_RUNNER:+runner}" >> "$STUB_DIR/verify.runner"
@@ -2087,6 +2120,37 @@ fn a_self_check_runs_only_a_change_the_engine_would_accept() {
     // Only the step's own verify and the full run ran verify.sh.
     assert_eq!(stub_lines(&trial, "verify.args"), ["--only .maestro/a.yaml", ""], "{text}");
     assert!(!trial.log().contains("\"step\":\"self-check\""));
+}
+
+/// The rows of `requests.jsonl` for one step, in order.
+fn rows_of(trial: &Trial, step: &str) -> Vec<serde_json::Value> {
+    trial.log().lines().map(|line| serde_json::from_str(line).unwrap()).filter(|row: &serde_json::Value| row["step"] == step).collect()
+}
+
+#[test]
+fn time_spent_on_self_checks_is_added_to_the_call_s_limit() {
+    let trial = full_run_trial("self-check-time");
+    // A minute is 200 ms here: the call may take 6 s of its own, and a
+    // self-check 4 s. The developer's two checks take 2.5 s each, and its
+    // own work 1 s after each, so 7 s in all and 2 s of its own.
+    let env = [("STUB_DEV", "slow-self-checks"), ("STUB_REVIEW", "approve"), ("FACTORY_TEST_MINUTE_MS", "200"), ("STUB_CHECK_SLEEP", "2.5"), ("STUB_OWN_WORK", "1")];
+    let (output, text) = trial.run_with(&env);
+    assert!(output.status.success(), "{text}");
+    // Both checks ran and passed, and the call handed over: it was not cut off.
+    let answers = checks(&trial);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(answers.iter().all(|answer| answer_text(answer).contains("passed")), "{answers:?}");
+    assert!(text.contains("develop: replied in") && !text.contains("cut off") && !text.contains("timed out"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "{text}");
+    assert_eq!(trial.commits(), vec!["feat(a): attempt 1"]);
+    // The log says each time the limit moved.
+    let moved: Vec<&str> = text.lines().filter(|line| line.contains("develop: self-checks took")).collect();
+    assert_eq!(moved.len(), 2, "{text}");
+    assert!(moved.iter().all(|line| line.contains("so the call's limit moves from 6 s to")), "{moved:?}");
+    // The call ran past its own limit, on the time its checks added.
+    let develop = rows_of(&trial, "develop");
+    assert_eq!(develop.len(), 1, "{develop:?}");
+    assert!(develop[0]["duration_ms"].as_u64().unwrap() > 6_000 && develop[0]["timed_out"] == false, "{develop:?}");
 }
 
 #[test]
@@ -4369,6 +4433,68 @@ fn a_claude_developer_s_plugins_load_in_every_call_of_its_session() {
     assert_eq!(loaded, [("develop", sp_only.clone()), ("review", serde_json::Value::Null), ("develop", sp_only)], "{log}");
     let (_, status) = trial.cli(&["status"], &[]);
     assert!(status.contains("develop [claude, with plugins sp] attempt 1") && status.contains("review [glm] attempt 1"), "{status}");
+}
+
+/// A trial whose developer is Claude, `develop` names its list. Claude's
+/// family can't review, so GLM does. A minute is 200 ms here, so a call is
+/// cut off after 6 s, and its hand-over after 2 s.
+fn cut_off_trial(name: &str, develop: &str) -> Trial {
+    Trial::new(name, 1).with_providers(&format!("  develop: {develop}\n  review: [{{ use: glm, tier: high }}]\n"), ALL_PASSED)
+}
+
+/// Who is set aside in the trial's `availability.json`.
+fn set_aside(trial: &Trial) -> serde_json::Value {
+    let known: serde_json::Value = serde_json::from_str(&fs::read_to_string(trial.dir.join("home/availability.json")).unwrap_or_default()).unwrap_or_default();
+    known["out"].clone()
+}
+
+#[test]
+fn a_developer_cut_off_at_its_limit_hands_over_in_its_own_session() {
+    let trial = cut_off_trial("cut-off", "[{ use: claude, tier: high, plugins: [sp] }]");
+    let sp = plugin_folder(&trial, "sp");
+    let file = trial.dir.join("home/providers.yaml");
+    fs::write(&file, format!("plugins:\n  sp: {}\n{}", sp.display(), fs::read_to_string(&file).unwrap())).unwrap();
+    let env = [("STUB_CUT", "once"), ("STUB_REVIEW", "approve"), ("FACTORY_TEST_MINUTE_MS", "200")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("develop: cut off at its limit (timed out after 6 s)"), "{text}");
+    assert!(text.contains("develop: claude high (opus, anthropic) call, with plugins sp, attempt 1, continuing its session to hand over what it has"), "{text}");
+    assert!(text.contains("develop: handed over in"), "{text}");
+    // The same developer, model and plugins, in the session it was cut off
+    // in, told only to hand over. Then GLM reviewed.
+    assert_eq!(trial.who(), ["claude default opus", "claude default opus", "claude glm glm-big"], "{text}");
+    assert_eq!(trial.stub("claude.roles"), "develop\nhand-over\nreview");
+    let resumed = trial.stub("claude.args.2");
+    assert!(resumed.contains("--resume stub-claude-1") && resumed.contains(&format!("--plugin-dir {}", sp.display())) && resumed.contains("--model opus"), "{resumed}");
+    assert!(!resumed.contains("--mcp-config"), "{resumed}");
+    let prompt = trial.stub("claude.prompt.2");
+    assert!(prompt.starts_with("Your call reached its time limit") && prompt.contains("hand over what you have") && !prompt.contains("You are the developer"), "{prompt}");
+    // What it handed over is what was committed, verified and reviewed.
+    assert_eq!(trial.commits(), vec!["feat(a): handed over after the cutoff"]);
+    // Two rows: the cut-off call, then the hand-over.
+    let develop: Vec<(String, bool, String)> = rows_of(&trial, "develop").iter().map(|row| (row["verdict"].as_str().unwrap().to_string(), row["timed_out"].as_bool().unwrap(), row["session_id"].as_str().unwrap_or("").to_string())).collect();
+    assert_eq!(develop, [("invalid".to_string(), true, "stub-claude-1".to_string()), ("replied".to_string(), false, "stub-claude-2".to_string())]);
+    assert!(!text.contains("hit a usage limit") && set_aside(&trial).as_object().is_none_or(|out| out.is_empty()), "{text}");
+}
+
+#[test]
+fn a_cut_off_call_never_sets_its_provider_aside() {
+    // As on BLNK-Tracker-Water #150: the developer's stream holds a Maestro
+    // log with an error and the time 17:55:29.429 when it is cut off. GLM is
+    // next in the list. This time the hand-over is cut off too.
+    let trial = cut_off_trial("cut-off-twice", "[{ use: claude, tier: high }, { use: glm, tier: high }]");
+    let env = [("STUB_CUT", "always"), ("STUB_REVIEW", "approve"), ("FACTORY_TEST_MINUTE_MS", "200")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("develop: cut off at its limit (timed out after 6 s)"), "{text}");
+    assert!(text.contains("develop: unusable reply (timed out after 2 s)"), "{text}");
+    assert!(text.contains("Its session, continued to hand over, gave no usable reply either: timed out after 2 s"), "{text}");
+    // Nobody was set aside, and nobody else took over: a timeout is no limit.
+    assert!(!text.contains("hit a usage limit") && !text.contains("Set aside"), "{text}");
+    assert_eq!(set_aside(&trial).as_object().map_or(0, |out| out.len()), 0, "{}", set_aside(&trial));
+    assert_eq!(trial.who(), ["claude default opus", "claude default opus"], "{text}");
+    let verdicts: Vec<String> = rows_of(&trial, "develop").iter().map(|row| row["verdict"].as_str().unwrap().to_string()).collect();
+    assert_eq!(verdicts, ["invalid", "invalid"]);
 }
 
 #[test]

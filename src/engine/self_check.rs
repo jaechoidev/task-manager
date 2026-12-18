@@ -31,13 +31,19 @@
 //! allows that edit and verify would run it as well. In a conflict round with
 //! the base branch the conflicted files may change, wherever they are, and
 //! nothing else may.
+//!
+//! The time a call waits on its self-checks is not its own: the engine works
+//! and the agent waits. So the clock of the call's limit stops from the
+//! moment the engine takes a request until it answers, up to `most_added`
+//! in all. The agent gets its whole limit for its own work.
 
 use super::agent;
 use super::lock;
 use super::proc;
 use super::providers::{Candidate, Cli};
+use super::util;
 use super::workflow::{Role, Step};
-use super::{first_line, git, last_line, outside_scope, seconds, slot_env, tail, Evidence, Run, COULD_NOT_RUN};
+use super::{first_line, git, last_line, minutes, outside_scope, seconds, slot_env, tail, Evidence, Run, COULD_NOT_RUN};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -54,6 +60,19 @@ pub const MAX_SELF_CHECKS_PER_CALL: u32 = 3;
 /// How long a self-check waits for a free simulator. After that it answers
 /// that none is free, and the call goes on.
 const SLOT_WAIT: Duration = Duration::from_secs(120);
+
+/// A self-check's own limit: its step's `timeout_minutes`, or 20.
+fn check_timeout(check: &Step) -> Duration {
+    minutes(check.def.timeout_minutes.unwrap_or(20))
+}
+
+/// The most a call's self-checks may add to its limit: each check it may
+/// have, with its wait for a simulator, at the check's own limit. So a call
+/// that uses all its checks to the full still gets its whole limit for its
+/// own work, and no call runs forever.
+pub fn most_added(check: &Step) -> Duration {
+    (check_timeout(check) + SLOT_WAIT) * MAX_SELF_CHECKS_PER_CALL
+}
 
 /// How often the engine looks for a request, and the server for an answer.
 const POLL: Duration = Duration::from_millis(250);
@@ -78,7 +97,9 @@ pub struct Server {
     pub program: PathBuf,
     /// The folder requests and answers go through.
     pub dir: PathBuf,
-    /// How long the server waits for an answer: as long as the call may run.
+    /// How long the server waits for an answer: as long as the call may run,
+    /// with all that its self-checks may add to its limit. So the server
+    /// never gives up on a check while the call may still wait for it.
     pub wait: Duration,
 }
 
@@ -247,6 +268,18 @@ impl Tally {
     }
 }
 
+/// The line the log gets when a call's limit moved: what its self-checks
+/// took so far, and the limit now. `base` is the call's own limit.
+fn extended(base: Duration, added: Duration, most: Duration) -> String {
+    let span = util::span;
+    let line = format!("self-checks took {} so far, so the call's limit moves from {} to {}", span(added), span(base), span(base + added));
+    if added >= most {
+        format!("{line}, the most it may run")
+    } else {
+        line
+    }
+}
+
 /// What the agent is told it has left after check `n`.
 fn left(n: u32) -> String {
     match MAX_SELF_CHECKS_PER_CALL.saturating_sub(n) {
@@ -400,7 +433,7 @@ impl Run<'_> {
             std::fs::remove_dir_all(&dir).with_context(|| format!("clearing {}", dir.display()))?;
         }
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        Ok(Some((Server { program, dir, wait: timeout }, check)))
+        Ok(Some((Server { program, dir, wait: timeout + most_added(check) }, check)))
     }
 
     /// What the developer's prompt says about the self-check: how to ask,
@@ -433,7 +466,8 @@ impl Run<'_> {
     /// Makes the developer's call and serves the self-checks it asks for
     /// while it runs. The call runs in a thread of its own. This one looks
     /// for requests and runs each check, one at a time, and stops a check
-    /// the moment the call ends.
+    /// the moment the call ends. While a request waits for its answer, the
+    /// clock of the call's limit stops, through the call's `extra`.
     pub(super) fn call_with_self_checks(&self, name: &str, call: &agent::Call, check: &Step) -> Result<agent::Reply> {
         let server = call.self_check.ok_or_else(|| anyhow!("the {name} call was given no self-check"))?;
         std::thread::scope(|scope| {
@@ -444,12 +478,22 @@ impl Run<'_> {
             while !ended() {
                 for (id, request) in requests(&server.dir, &seen) {
                     seen.insert(id.clone());
+                    if let Some(extra) = call.extra {
+                        extra.wait();
+                    }
                     let reply = match request {
                         Ok(request) => self.self_check(name, call.stem, check, &mut tally, &request, &ended),
                         Err(why) => Answer::refused(format!("The engine could not read the request: {why}. {HAND_OVER}")),
                     };
                     if let Err(e) = answer(&server.dir, &id, &reply) {
                         println!("  {name}: could not answer a self-check: {e:#}");
+                    }
+                    if let Some(extra) = call.extra {
+                        let (this, all) = extra.done();
+                        // A request answered at once moves nothing worth a line.
+                        if this >= Duration::from_secs(1) && !ended() {
+                            println!("  {name}: {}", extended(call.timeout, all, extra.most()));
+                        }
                     }
                 }
                 std::thread::sleep(POLL);
@@ -508,7 +552,7 @@ impl Run<'_> {
         let command = template.replace("{{new_flows}}", &quoted(&self.flow_paths(true))).replace("{{issue_flows}}", &quoted(&flows));
         let stdout = self.run_dir.join(format!("{stem}.self-check-{n}.stdout.log"));
         let stderr = self.run_dir.join(format!("{stem}.self-check-{n}.stderr.log"));
-        let timeout = Duration::from_secs(check.def.timeout_minutes.unwrap_or(20) * 60);
+        let timeout = check_timeout(check);
         let outcome = proc::run_until(
             &proc::Spec {
                 program: "/bin/sh",
@@ -549,12 +593,9 @@ impl Run<'_> {
         }
         mark("fail")?;
         if outcome.timed_out {
-            let minutes = timeout.as_secs() / 60;
-            println!("  {name}: self-check {of} timed out after {minutes} min");
-            return Ok(Answer::ran(format!(
-                "Self-check {of} timed out after {minutes} minutes: `{command}` was stopped. A hang is rarely something a change fixes. {}",
-                left(n)
-            )));
+            let limit = util::span(timeout);
+            println!("  {name}: self-check {of} timed out after {limit}");
+            return Ok(Answer::ran(format!("Self-check {of} timed out after {limit}: `{command}` was stopped. A hang is rarely something a change fixes. {}", left(n))));
         }
         if outcome.exit_code == Some(COULD_NOT_RUN) {
             let why = last_line(&[&stdout, &stderr]);
@@ -685,6 +726,28 @@ mod tests {
         let refused = tally.next().unwrap_err();
         assert!(refused.contains("cap is reached") && refused.contains("all 3 self-checks"), "{refused}");
         assert_eq!((left(1), left(2), left(3)), ("You have 2 self-checks left in this call.".to_string(), "You have 1 self-check left in this call.".to_string(), "That was the last self-check of this call.".to_string()));
+    }
+
+    /// The workflow's check of the issue's flows, as the built-in module
+    /// defines it, with this limit.
+    fn verify_flows(minutes: Option<u64>) -> Step {
+        let text = crate::engine::workflow::builtin("check/verify-flows", "module.yaml").unwrap();
+        let mut def: crate::engine::workflow::ModuleDef = crate::yaml::from_str(&text).unwrap();
+        def.timeout_minutes = minutes;
+        Step { name: "verify".into(), module: "check/verify-flows".into(), def, vendor: None, model: None, prompt: None, schema: None, fix_prompt: None, conflict_prompt: None, ruling_prompt: None, ruling_schema: None }
+    }
+
+    #[test]
+    fn a_call_s_self_checks_add_at_most_three_checks_and_their_waits() {
+        let minutes = |count: u64| Duration::from_secs(count * 60);
+        // The built-in check has 20 minutes, and each waits at most 2 for a
+        // simulator: a 30-minute developer call may run 96 minutes in all.
+        assert_eq!(most_added(&verify_flows(Some(20))), minutes(66));
+        assert_eq!(most_added(&verify_flows(None)), minutes(66));
+        assert_eq!(most_added(&verify_flows(Some(40))), minutes(126));
+        // The log line for each move, and for the last one there can be.
+        assert_eq!(extended(minutes(30), minutes(22), minutes(66)), "self-checks took 22 minutes so far, so the call's limit moves from 30 minutes to 52 minutes");
+        assert_eq!(extended(minutes(30), minutes(66), minutes(66)), "self-checks took 66 minutes so far, so the call's limit moves from 30 minutes to 96 minutes, the most it may run");
     }
 
     #[test]
