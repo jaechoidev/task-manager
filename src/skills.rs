@@ -292,6 +292,37 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_reviewer_checks_every_plan_against_the_code_before_its_pull_request() {
+        let text = |name: &str| {
+            BUNDLED
+                .iter()
+                .find(|(path, _)| *path == format!(".claude/skills/{name}/SKILL.md"))
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{name} is not bundled"))
+        };
+        let plan = text("factory-plan");
+        let check = plan.find("## Check the plan against the code").expect("factory-plan must have the plan check");
+        let open = plan.find("## Opening the pull request").expect("factory-plan must open a pull request");
+        assert!(check < open, "the check comes before the pull request");
+        // Its reviewer reads dev, not the working tree, and has the whole list.
+        let section = &plan[check..open];
+        for word in ["subagent", "claude -p --model opus", "origin/dev", "```text", "`<plan-id>` filled in"] {
+            assert!(section.contains(word), "the plan check must keep {word}");
+        }
+        for item in ["1. Wider than the intent.", "2. A look without its mechanism.", "3. An accessibility ID on a control the system draws", "4. Something nobody asked for.", "5. A criterion a flow can't check.", "6. An existing flow or test the plan makes false.", "7. Scope that misses files the change needs."] {
+            assert!(section.contains(item), "the plan check must keep {item}");
+        }
+        // The pull request waits for it, and a collected plan gets it too.
+        assert!(plan[open..].contains("[Check the plan against the code](#check-the-plan-against-the-code)"), "opening the pull request must run the check");
+        assert!(text("factory-collect").contains("\"Check the plan against the code\""), "factory-collect must run the plan check");
+        // The interview names components, checks IDs, and has the person keep or drop each of its own calls.
+        let interview = text("factory-interview");
+        for word in ["names the component", "Check that each ID can live on its element", "`My call:`"] {
+            assert!(interview.contains(word), "factory-interview must keep {word}");
+        }
+    }
+
+    #[test]
     fn a_blob_sha_is_the_one_git_gives() {
         // `printf 'hello\n' | git hash-object --stdin`
         assert_eq!(blob_sha("hello\n").unwrap(), "ce013625030ba8dba906f756967f9e9ca394464a");
