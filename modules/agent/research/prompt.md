@@ -14,6 +14,10 @@ Read AGENTS.md first.
 
 {{scope}}
 
+## What the last attempt ran into
+
+{{last_attempt}}
+
 # What to find out
 
 {{question}}

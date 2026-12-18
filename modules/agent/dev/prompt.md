@@ -30,6 +30,10 @@ Each ID must appear in the code as a string literal, exactly as written, for exa
 
 {{research}}
 
+## What the last attempt ran into
+
+{{last_attempt}}
+
 ## Acceptance flows
 
 {{flows}}

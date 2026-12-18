@@ -32,11 +32,15 @@ The plan names these IDs for the elements this issue adds:
 
 - Use these IDs, exactly as written, for those elements.
 - You may also use any ID that is already in the app's source code.
-- If a flow needs an element that has no ID yet, choose one that follows the naming rule in AGENTS.md and list it in `added_ids`. The developer must then implement it. Add as few as you can.
+- If a flow needs an element the app draws that has no ID yet, choose one that follows the naming rule in AGENTS.md and list it in `added_ids`. The developer must then implement it. Add as few as you can.
 
 ## Research
 
 {{research}}
+
+## What the last attempt ran into
+
+{{last_attempt}}
 
 ## Where the developer may work
 
@@ -47,7 +51,9 @@ The feature does not exist yet. Read the current code to see what the screens lo
 # How to write the flows
 
 - Start every flow with `launchApp` and `clearState: true`, so a flow never depends on an earlier run.
-- Find elements by `id`. Use `text` only to check content the flow typed itself.
+- Find the app's own elements by `id`, using only the IDs listed for this issue, IDs already in the app's source code, or IDs you list in `added_ids`. Write each as a literal string, such as `id: "home.screen.title"`: never a regular expression, never a variable such as `${maestro.copiedText}`.
+- Find elements the system draws by their exact visible `text`, anchored, such as `text: "^Days$"`. They can't carry the app's IDs. These are navigation titles, the system Back button, alerts and their buttons, tab bar items, swipe action buttons and picker rows.
+- Find content the flow typed itself by `text` too.
 - Cover every acceptance criterion with at least one assertion. Say in a comment which criterion each part covers.
 - Each new flow must fail on the app as it is now. A flow that already passes tests nothing new, and the run fails.
 - Assert behavior, not layout or wording. Leave the developer free on anything the criteria do not fix.
