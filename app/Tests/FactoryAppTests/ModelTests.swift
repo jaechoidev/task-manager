@@ -267,7 +267,7 @@ final class ModelTests: XCTestCase {
         for verdict in ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed", "reused"] {
             XCTAssertEqual(verdictTone(verdict), .good, verdict)
         }
-        for verdict in ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split"] {
+        for verdict in ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split", "extend", "ship-with-follow-up", "granted", "shipped"] {
             XCTAssertEqual(verdictTone(verdict), .warn, verdict)
         }
         for verdict in ["fail", "failed", "invalid", "timeout", "no-verdict", "conflict", "refused", "changes", "reject", "escalate", "open-failed", "push-failed"] {

@@ -714,8 +714,10 @@ enum VerdictTone: Equatable {
 /// is an acceptance or red step that kept an earlier attempt's flows.
 let goodVerdicts: Set<String> = ["pass", "approve", "accept", "replied", "green", "merged", "merged-base", "pushed", "reused"]
 /// Neither a failure nor a plain pass: a step skipped or held by a usage
-/// limit, or a judgment that sends the issue on another way.
-let warnVerdicts: Set<String> = ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split"]
+/// limit, or a judgment that sends the issue on another way. `granted` is the
+/// extra round a judgment's `extend` gave, and `shipped` the issue it
+/// shipped with follow-ups.
+let warnVerdicts: Set<String> = ["skipped", "rate-limited", "retry", "switch-vendor", "research", "split", "extend", "ship-with-follow-up", "granted", "shipped"]
 
 /// Anything not known to be good or a warning is bad, so a verdict the
 /// engine adds later never shows as a pass by default.

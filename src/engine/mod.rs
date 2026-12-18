@@ -542,6 +542,17 @@ struct Progress {
     /// round merges the same commit in again and starts the round over.
     #[serde(default)]
     conflict: Option<Conflict>,
+    /// The commit the last check of the code passed on. None when the last
+    /// one failed, and from an engine before this field.
+    #[serde(default)]
+    verified: Option<String>,
+    /// Extra fix rounds a judgment's `extend` granted this attempt. A run cut
+    /// off after the grant keeps it.
+    #[serde(default)]
+    extended: u32,
+    /// What a judgment's `ship-with-follow-up` shipped the issue with.
+    #[serde(default)]
+    shipped: Option<follow_ups::Shipping>,
 }
 
 /// A run that stopped because everyone who may answer its next call is out
@@ -722,6 +733,15 @@ struct Run<'a> {
     /// while the developer resolves it. A self-check then allows changes to
     /// the conflicted files only.
     conflict_left: Option<String>,
+    /// The commit the last check of the code passed on, None when it failed.
+    /// What a judgment's `extend` and `ship-with-follow-up` need to match
+    /// the commit the review judged.
+    verified: Option<String>,
+    /// Extra fix rounds a judgment's `extend` granted this attempt.
+    extended: u32,
+    /// The review's blocking items the issue ships with, filed as follow-ups,
+    /// once a judgment chose `ship-with-follow-up`.
+    shipped: Option<follow_ups::Shipping>,
 }
 
 /// How merging the base branch in went.
@@ -1097,6 +1117,9 @@ impl Run<'_> {
             acceptance_step: self.acceptance_step.clone(),
             red_step: self.red_step.clone(),
             conflict: self.conflict.clone(),
+            verified: self.verified.clone(),
+            extended: self.extended,
+            shipped: self.shipped.clone(),
         };
         self.write_progress(&progress)
     }
@@ -1160,6 +1183,9 @@ impl Run<'_> {
         self.keep = progress.keep;
         self.red_stands = progress.red_stands;
         self.conflict = progress.conflict;
+        self.verified = progress.verified;
+        self.extended = progress.extended;
+        self.shipped = progress.shipped;
         Ok(Start { index: progress.index, used: progress.used, feedback: progress.feedback })
     }
 
@@ -1543,7 +1569,7 @@ impl Run<'_> {
             .collect();
         let fixes: Vec<String> = self.fixes.iter().map(|f| format!("`{}` failed: {} Fixed in \"{}\"", f.from, f.why, f.subject)).collect();
         let review = match &self.review {
-            Some((vendor, verdict)) => format!("{} by {vendor}: {}\n{}{}", verdict.verdict, verdict.summary.trim(), bullets(&verdict.lines(), false), self.follow_ups_note()),
+            Some((vendor, verdict)) => format!("{} by {vendor}: {}\n{}{}{}", verdict.verdict, verdict.summary.trim(), bullets(&verdict.lines(), false), self.follow_ups_note(), self.shipped_note()),
             None => "No review ran.".to_string(),
         };
         let mut values = self.issue_values();
@@ -2315,6 +2341,7 @@ impl Run<'_> {
             let state = if could_not_run { "couldn't run" } else { "failed" };
             if judges_code {
                 self.verify = Some(format!("{state} ({why})"));
+                self.verified = None;
             }
             println!("  {}: {state}, {why}", step.name);
             let logs = format!("Full logs: {} and {}", stdout.display(), stderr.display());
@@ -2357,6 +2384,7 @@ impl Run<'_> {
         }
         if judges_code {
             self.verify = Some(result);
+            self.verified = Some(self.expected.clone());
         }
         if full {
             self.carried.clear();
@@ -2462,10 +2490,13 @@ impl Run<'_> {
         // the base branch leaves that change as it was, so a change the
         // reviewer already approved isn't reviewed again.
         let patch = git::patch_id(&self.worktree, &diff)?;
+        // A change the judgment shipped with follow-ups counts as approved.
         let approved = self.review.as_ref().is_some_and(|(_, v)| v.verdict == "approve");
-        if approved && !patch.is_empty() && self.approved_patch.as_deref() == Some(patch.as_str()) {
+        let shipped = self.review.as_ref().is_some_and(|(_, v)| self.shipped_on(&v.head_sha));
+        if (approved || shipped) && !patch.is_empty() && self.approved_patch.as_deref() == Some(patch.as_str()) {
             let sha = self.review.as_ref().map(|(_, v)| v.head_sha.trim().to_string()).unwrap_or_default();
-            println!("  {}: skipped, this issue's own change is unchanged since `{}` was approved", step.name, &sha[..sha.len().min(10)]);
+            let how = if approved { "approved" } else { "shipped with follow-ups" };
+            println!("  {}: skipped, this issue's own change is unchanged since `{}` was {how}", step.name, &sha[..sha.len().min(10)]);
             self.note(step, "skipped")?;
             return Ok(Outcome::Pass);
         }
@@ -2640,6 +2671,102 @@ impl Run<'_> {
             self.base,
             bullets(&follow_ups::lines(&self.follow_ups), false)
         )
+    }
+
+    /// Whether the judgment shipped the commit a review named, as the
+    /// reviewer wrote its SHA.
+    fn shipped_on(&self, reviewed: &str) -> bool {
+        let reviewed = reviewed.trim();
+        reviewed.len() >= 7 && self.shipped.as_ref().is_some_and(|s| s.commit.starts_with(reviewed))
+    }
+
+    /// The items of the last review that block it, as it counted them.
+    fn blocking(&self) -> Vec<review_items::Item> {
+        match &self.review {
+            Some((_, verdict)) => verdict.items.iter().filter(|item| item.sort(&verdict.verdict).0 == ItemKind::Change).cloned().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Where this attempt stands for `extend` and `ship-with-follow-up`, from
+    /// what the engine recorded. `review_ran_out` says the fix rounds ran out
+    /// at the review step.
+    fn standing(&self, review_ran_out: bool) -> judgment::Standing {
+        let Some((_, verdict)) = &self.review else {
+            return judgment::Standing { extended: self.extended, ..Default::default() };
+        };
+        let reviewed = verdict.head_sha.trim();
+        let on = |sha: Option<&String>| reviewed.len() >= 7 && sha.is_some_and(|sha| sha.starts_with(reviewed));
+        let blocking = self.blocking();
+        judgment::Standing {
+            review_ran_out: review_ran_out && verdict.verdict == "changes",
+            // Verify passed on the commit the review judged, and nothing was
+            // committed since.
+            verified: on(self.verified.as_ref()) && on(self.head_sha.as_ref()),
+            blocking: blocking.len(),
+            regressions: blocking.iter().filter(|item| item.regression(&verdict.verdict)).count(),
+            unmet: verdict.criteria.iter().any(|criterion| review_items::unmet(criterion)),
+            extended: self.extended,
+        }
+    }
+
+    /// Files each blocking item of the last review as a follow-up issue, and
+    /// has the run go on as if the review approved. A failure to file never
+    /// fails the run: it is printed, and the pull request's body lists the
+    /// item for a person to file. An item filed before, by this run or an
+    /// earlier one, is not filed again.
+    fn ship(&mut self, reason: &str) -> Result<()> {
+        let started = Instant::now();
+        let name = "ship-with-follow-up";
+        let commit = self.head_sha.clone().ok_or_else(|| anyhow!("nothing was committed to ship"))?;
+        let mut shipping = self.shipped.take().unwrap_or_default();
+        shipping.commit = commit.clone();
+        shipping.reason = reason.trim().to_string();
+        let milestone = self.issue.milestone.as_ref().map(|m| m.number);
+        for item in self.blocking() {
+            let tie = match &item {
+                review_items::Item::Marked(marked) => marked.tie.clone(),
+                review_items::Item::Text(_) => String::new(),
+            };
+            let mut left = follow_ups::Shipped::new(item.text(), &tie, self.issue.number);
+            if let Some(number) = shipping.items.iter().find(|s| s.title == left.title).and_then(|s| s.issue.as_ref()).map(|(number, _)| *number) {
+                println!("  {name}: already filed as #{number}: {}", left.title);
+                continue;
+            }
+            let body = follow_ups::shipped_body(&left, self.issue.number, &self.base, &commit, &self.run_id);
+            match github::file_follow_up(&self.repo, &left.title, &body, &follow_ups::left_by(self.issue.number), milestone) {
+                Ok((number, url, existed)) => {
+                    println!("  {name}: {} as #{number}: {}", if existed { "already filed" } else { "filed" }, left.title);
+                    left.issue = Some((number, url));
+                }
+                Err(e) => {
+                    println!("  {name}: \"{}\" could not be filed, so the pull request's body lists it: {e:#}", left.title);
+                    left.error = Some(format!("{e:#}"));
+                }
+            }
+            match shipping.items.iter_mut().find(|s| s.title == left.title) {
+                Some(slot) => *slot = left,
+                None => shipping.items.push(left),
+            }
+        }
+        self.shipped = Some(shipping);
+        // As an approval: a clean merge of the base branch that leaves this
+        // change as it is needs no new review.
+        self.approved_patch = Some(self.own_patch()?);
+        self.engine_step(name, "shipped", started)
+    }
+
+    /// What a judgment shipped this attempt with, for an agent that reads
+    /// the run's record. Empty when it shipped with nothing.
+    fn shipped_note(&self) -> String {
+        match self.shipped.as_ref().filter(|s| !s.items.is_empty()) {
+            Some(shipping) => format!(
+                "\n\nA judgment shipped `{}` as if its review approved, with the review's blocking items filed as follow-up issues:\n{}",
+                &shipping.commit[..shipping.commit.len().min(10)],
+                bullets(&shipping.items.iter().map(follow_ups::shipped_line).collect::<Vec<_>>(), false)
+            ),
+            None => String::new(),
+        }
     }
 
     /// Takes in the base branch when it has moved since the branch last
@@ -3086,7 +3213,7 @@ impl Run<'_> {
     /// whether the judgment found the acceptance flows are not part of the
     /// problem.
     #[allow(clippy::too_many_arguments)]
-    fn judge(&mut self, index: usize, step: &Step, attempt: u32, failed: &str, failure: &str, earlier: &[String], menu: judgment::Menu) -> Result<(judgment::Action, String, bool)> {
+    fn judge(&mut self, index: usize, step: &Step, attempt: u32, failed: &str, failure: &str, earlier: &[String], menu: &judgment::Menu) -> Result<(judgment::Action, String, bool)> {
         let mut history: Vec<String> = self
             .store
             .steps(&self.repo, self.issue.number, &self.run_id)?
@@ -3101,12 +3228,13 @@ impl Run<'_> {
         history.extend(self.flaky.iter().cloned());
         let review = match &self.review {
             Some((vendor, verdict)) => format!(
-                "{} by {vendor}, on `{}`: {}\n{}{}",
+                "{} by {vendor}, on `{}`: {}\n{}{}{}",
                 verdict.verdict,
                 verdict.head_sha.trim(),
                 verdict.summary.trim(),
                 bullets(&verdict.lines(), false),
-                self.follow_ups_note()
+                self.follow_ups_note(),
+                self.shipped_note()
             ),
             None => "No review ran.".to_string(),
         };
@@ -3248,7 +3376,12 @@ impl Run<'_> {
         out.push_str("- Locked flows: the developer's change touches no file in `.maestro/`\n");
         out.push_str(&format!("- `./verify.sh`, run by the engine on this commit: {}\n", self.verify.as_deref().unwrap_or("not run")));
         if let Some((vendor, verdict)) = &self.review {
-            out.push_str(&format!("- Review ({vendor}): {} on `{}`\n", verdict.verdict, verdict.head_sha.trim()));
+            let shipped = match self.shipped.as_ref().filter(|_| self.shipped_on(&verdict.head_sha)) {
+                Some(shipping) if shipping.items.len() == 1 => ", shipped by the judgment with its 1 blocking item as a follow-up, see below".to_string(),
+                Some(shipping) => format!(", shipped by the judgment with its {} blocking items as follow-ups, see below", shipping.items.len()),
+                None => String::new(),
+            };
+            out.push_str(&format!("- Review ({vendor}): {} on `{}`{shipped}\n", verdict.verdict, verdict.head_sha.trim()));
             for criterion in verdict.criteria.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
                 out.push_str(&format!("  - {criterion}\n"));
             }
@@ -3267,6 +3400,7 @@ impl Run<'_> {
             }
         }
         out.push_str(&follow_ups::pr_section(&self.follow_ups, &self.base));
+        out.push_str(&follow_ups::shipped_section(self.shipped.as_ref()));
         if let Some(suggestions) = self.review.as_ref().map(|(_, verdict)| verdict.of(ItemKind::Suggestion)).filter(|list| !list.is_empty()) {
             out.push_str(&format!(
                 "\n## Suggestions\n\nThe review's notes beyond the acceptance criteria, for a person to weigh. None of them held this change back.\n\n{}\n",
@@ -3396,7 +3530,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     };
     let devices: Vec<String> = workflow.devices.iter().map(|device| device.info.name.clone()).collect();
     // The device's steps stand in for the workflow's.
-    let Workflow { steps: _, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, export: _, devices: _ } = workflow;
+    let Workflow { steps: _, mut on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, finishing, summary, export: _, devices: _ } = workflow;
     let workflow::Device { info: device, mut steps } = picked;
     println!("  device: {}", device_line(&device));
     let can_research = steps.iter().any(|s| s.def.role == Some(Role::Research));
@@ -3467,7 +3601,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     let mut earlier: Vec<String> = Vec::new();
     let mut research_question: Option<String> = None;
     let mut git_lock = Some(git_lock);
-    loop {
+    'attempts: loop {
     // An earlier run that was cut off, or stopped by hand, picks up where it
     // was. This process holds the issue's lock, so nothing else is running it.
     let interrupted = match store.issue(&repo, issue.number)? {
@@ -3600,9 +3734,12 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         red_step: red_index.map(|i| steps[i].name.clone()),
         conflict: None,
         conflict_left: None,
+        verified: None,
+        extended: 0,
+        shipped: None,
     };
 
-    let start = match interrupted {
+    let mut start = match interrupted {
         Some((_, _, progress, _)) => {
             let start = run.restore(progress)?;
             println!(
@@ -3614,8 +3751,16 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         }
         None => None,
     };
-    let limits = Limits { local: fix_rounds, github: github_fix_rounds, github_from };
-    let (end, used) = rounds::drive(&names, dev_index, &on_fail, limits, start, &mut |index, turn| {
+    // The workflow's review step: a judgment may give it one more round, or
+    // ship past it, when the rounds run out there.
+    let review_name = steps.iter().find(|s| s.def.role == Some(Role::Review)).map(|s| s.name.clone());
+    // One pass of this loop drives the steps to an end. A judgment's
+    // `extend` or `ship-with-follow-up` sends it round again, in the same
+    // attempt, from where the action says.
+    loop {
+    // The extra round a judgment granted raises the attempt's local budget.
+    let limits = Limits { local: fix_rounds + run.extended, github: github_fix_rounds, github_from };
+    let (end, used) = rounds::drive(&names, dev_index, &on_fail, limits, start.take(), &mut |index, turn| {
         let name = &names[index];
         run.round = turn.pass;
         run.save(&names, index, turn.used, turn.pending)?;
@@ -3665,24 +3810,34 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         }
     })?;
     let fix_rounds_used = used.local + used.github;
+    let review_ran_out = matches!(&end, End::OutOfRounds { step, github: false, .. } if review_name.as_ref() == Some(step));
+    // The step, what a person and the judgment read, and the failure as the
+    // step gave it, which an extra round passes on to the developer.
     let stopped = match end {
         End::Passed => None,
-        End::Blocked { step, reason } => Some((step, reason)),
+        End::Blocked { step, reason } => Some((step, reason.clone(), reason)),
         End::OutOfRounds { step, reason, limit, github } => {
             let kind = if github { "GitHub fix round" } else { "fix round" };
             let rounds = if limit == 1 { format!("1 {kind} was") } else { format!("{limit} {kind}s were") };
-            Some((step.clone(), format!("{rounds} used and '{step}' still fails. The last failure:\n{reason}")))
+            let extra = match (github, run.extended, limit) {
+                (false, 1.., 2..) => ", the last of them the judgment's extra round,",
+                (false, 1.., _) => ", the judgment's extra round,",
+                _ => "",
+            };
+            Some((step.clone(), format!("{rounds} used{extra} and '{step}' still fails. The last failure:\n{reason}"), reason))
         }
     };
-    if let Some((step, mut failure)) = stopped {
+    if let Some((step, mut failure, last)) = stopped {
         // A stuck issue goes to the judgment module, when the workflow has
-        // one. It may ask for a new attempt. Anything else ends with a person.
+        // one. It may ask for a new attempt, or finish this one. Anything
+        // else ends with a person.
         if let Some(judge) = &judgment {
-            let menu = judgment::Menu { attempts_left: judgments.saturating_sub(attempt - 1), research: can_research };
+            let (extend, ship) = judgment::offers(&run.standing(review_ran_out), finishing);
+            let menu = judgment::Menu { attempts_left: judgments.saturating_sub(attempt - 1), research: can_research, extend, ship };
             let mut notes = earlier.clone();
             let mut decided = (judgment::Action::Escalate, String::new(), false);
             for round in 0..2 {
-                let (action, reason, keep_flows) = run.judge(names.len(), judge, attempt, &step, &failure, &notes, menu)?;
+                let (action, reason, keep_flows) = run.judge(names.len(), judge, attempt, &step, &failure, &notes, &menu)?;
                 let judgment::Action::Split(list) = &action else {
                     decided = (action, reason, keep_flows);
                     break;
@@ -3702,6 +3857,41 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                 }
             }
             let (action, reason, keep_flows) = decided;
+            match action {
+                // One more fix round in this attempt: the developer continues
+                // its session with the review's items, then verify and review
+                // run again. If that fails too, the judgment runs again,
+                // without `extend`.
+                judgment::Action::Extend => {
+                    let items = match run.blocking().len() {
+                        1 => "1 item".to_string(),
+                        count => format!("{count} items"),
+                    };
+                    println!("  judgment: extend. one more round for the review's {items}. {}", first_line(&reason));
+                    earlier.push(format!("Attempt {attempt} used its fix rounds at `{step}`. The judgment chose `extend`, one more round: {}", first_line(&reason)));
+                    run.extended += 1;
+                    run.engine_step("extend", "granted", Instant::now())?;
+                    let round = used.local + 1;
+                    let limit = (fix_rounds + run.extended).max(round);
+                    start = Some(Start { index: dev_index, used: Used { local: round, ..used }, feedback: Some(Feedback { from: step, reason: last, round, limit }) });
+                    continue;
+                }
+                // Finish as if the review approved, with what it asked for
+                // filed as follow-ups. Every step after review still runs.
+                judgment::Action::ShipWithFollowUp => {
+                    let filed = match run.blocking().len() {
+                        1 => "the review's 1 item goes to a follow-up issue".to_string(),
+                        count => format!("the review's {count} items go to follow-up issues"),
+                    };
+                    println!("  judgment: ship-with-follow-up. {filed}, and the run goes on as if the review approved. {}", first_line(&reason));
+                    earlier.push(format!("Attempt {attempt} used its fix rounds at `{step}`. The judgment chose `ship-with-follow-up`: {}", first_line(&reason)));
+                    run.ship(&reason)?;
+                    let next = names.iter().position(|name| *name == step).map_or(names.len(), |i| i + 1);
+                    start = Some(Start { index: next, used, feedback: None });
+                    continue;
+                }
+                _ => {}
+            }
             println!("  judgment: {}. {}", action.name(), first_line(&reason));
             if matches!(action, judgment::Action::Retry | judgment::Action::SwitchVendor | judgment::Action::Research) {
                 if action == judgment::Action::Research {
@@ -3744,7 +3934,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
                     None => None,
                 };
                 attempt += 1;
-                continue;
+                continue 'attempts;
             }
             failure = format!("{failure}\n\nJudgment: {}. {reason}", action.name());
         }
@@ -3799,6 +3989,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
     }
     println!("MERGED into {base}: {url}");
     return Ok(true);
+    }
     }
 }
 
@@ -4184,6 +4375,32 @@ mod tests {
         assert_eq!(kept.source(), "attempt 1");
         assert_eq!((kept.attempt, kept.family.as_deref(), kept.red), (1, Some("anthropic"), Some(("aaa".to_string(), "passed (exit 0, 3 s)".to_string()))));
         assert!(progress.red_stands.unwrap().contains("same base"));
+    }
+
+    #[test]
+    fn a_progress_file_from_before_extend_and_ship_still_resumes() {
+        // As BLNK-Tracker-Water #101's second attempt left it: at review, with
+        // every fix round used.
+        let mut value = json!({
+            "names": ["develop", "verify", "review"], "index": 2, "used": {"local": 3, "github": 0, "syncs": 0}, "feedback": null,
+            "base_sha": "8efbfacbea", "expected": "402908d260", "head_sha": "402908d260", "acceptance": null, "red": null,
+            "ids": [], "fixes": [], "pr": null, "merged": false, "dev": null, "dev_vendor": "claude", "dev_subject": null,
+            "first_subject": null, "dev_session": null, "earlier_review": null, "ruling": null, "verify": "passed (exit 0, 197 s)", "review": null
+        });
+        let progress: Progress = serde_json::from_value(value.clone()).unwrap();
+        // Nothing was granted, and nothing says verify passed on a commit, so
+        // neither way to finish is offered on what it can't show.
+        assert_eq!((progress.verified, progress.extended), (None, 0));
+        assert!(progress.shipped.is_none());
+
+        // What this version writes comes back whole: a grant stays granted.
+        value["verified"] = json!("402908d260");
+        value["extended"] = json!(1);
+        value["shipped"] = json!({"commit": "402908d260", "reason": "A small regression.", "items": [{"title": "Regression from #101: Reserve space", "text": "Reserve space.", "tie": "regression: overlap", "issue": [124, "https://example.invalid/124"], "error": null}]});
+        let progress: Progress = serde_json::from_value(value).unwrap();
+        assert_eq!((progress.verified.as_deref(), progress.extended), (Some("402908d260"), 1));
+        let shipped = progress.shipped.unwrap();
+        assert_eq!((shipped.commit.as_str(), shipped.items[0].issue.as_ref().map(|(n, _)| *n)), ("402908d260", Some(124)));
     }
 
     const MARKED: &str = r#"<!-- factory:issue {"v":1,"plan":"trial","key":"a","scope":["Sources/"],"accept":["The element can be tapped"],"flows":[{"file":"a.yaml","new":true}],"accessibility_ids":["a.b"]} -->"#;

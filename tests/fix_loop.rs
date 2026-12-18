@@ -552,6 +552,8 @@ if grep -q "^You decide what happens next" "$STUB_DIR/claude.prompt.$n"; then
     switch-keep) reply '{"action":"switch-vendor","reason":"The same developer failed the same way.","split":[],"keep_flows":true}' ;;
     retry-flows) reply '{"action":"retry","reason":"The flow taps an element the criteria never name.","split":[],"keep_flows":false}' ;;
     research) reply '{"action":"research","reason":"Find out which marker verify wants.","split":[]}' ;;
+    extend) reply '{"action":"extend","reason":"One small layout fix is left, and verify passes.","split":[],"keep_flows":true}' ;;
+    ship) reply '{"action":"ship-with-follow-up","reason":"Only a small regression is left, safer to fix after this lands.","split":[],"keep_flows":true}' ;;
     switch) reply '{"action":"switch-vendor","reason":"The same developer failed the same way.","split":[]}' ;;
     dance) reply '{"action":"merge-anyway","reason":"It is close enough.","split":[]}' ;;
     split) reply "{\"action\":\"split\",\"reason\":\"It mixes two changes.\",\"split\":$good}" ;;
@@ -641,6 +643,17 @@ case "$STUB_REVIEW" in
     # The first review asks for a change and finds a follow-up. Every later one approves and finds it again.
     if [ "$n" = 1 ]; then verdict=changes; items='["Sources/A.swift: rename the constant"]'; fi
     extra=$(follow_up Shared/Health/HealthSync.swift) ;;
+  regression-first|regression-always)
+    # As #101's last review: one change, tied to a regression, in the first
+    # review or in every review.
+    if [ "$STUB_REVIEW" = regression-always ] || [ "$(grep -c '^review$' "$STUB_DIR/claude.roles")" = 1 ]; then
+      verdict=changes
+      items='[{"kind":"change","text":"Reserve space for the Back button in Sources/A.swift:3-5. The date overlaps it at large text sizes.","tie":"regression: the native title on dev reserved space for Back"},{"kind":"person_check","text":"A person should look at the header on an iPad.","tie":""}]'
+    fi ;;
+  criterion-always)
+    # As #101's first attempt: one change, tied to a criterion, in every review.
+    verdict=changes
+    items='[{"kind":"change","text":"Sources/A.swift: show the total when a day is tapped.","tie":"criterion 1: A.swift carries the marker"}]' ;;
   notes-only)
     # As #101's last reviews: changes, for a check only a person can do and
     # for things beyond the criteria, one of them marked as a change with no tie.
@@ -3612,6 +3625,189 @@ fn a_split_of_an_ipad_issue_keeps_its_device_label() {
     let origin = trial.dir.join("origin.git");
     let plan = trial.git(&origin, &["show", "plan/trial-split-7:plans/trial-split-7.yaml"]);
     assert_eq!(plan.matches("- device:ipad").count(), 2, "{plan}");
+}
+
+/// Develop, verify and review with no fix round, and a judgment. With
+/// `github`, the run goes on to GitHub and merges. `limits` goes under the
+/// `limits` block.
+fn finishing_workflow(github: bool, limits: &str) -> String {
+    let github = if github { "github:\n  review_check: review\n" } else { "" };
+    format!(
+        "workflow:\n  - develop: {{ module: agent/dev, vendor: codex }}\n  - verify:  {{ module: check/verify }}\n  - review:  {{ module: agent/review, vendor: claude }}\non_fail:\n  verify: develop\n  review: develop\n{github}judgment: {{ module: judgment/stuck, vendor: claude }}\nlimits:\n  fix_rounds: 0\n  github_fix_rounds: 0\n{limits}"
+    )
+}
+
+/// What the run's `progress.json` says.
+fn progress(trial: &Trial) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(run_folder(trial).join("progress.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn a_judgment_gives_nearly_done_work_one_more_round_and_it_merges() {
+    // As BLNK-Tracker-Water #101's second attempt: verify passes, and the
+    // review that used the last round leaves one change, tied to a regression.
+    let trial = Trial::build("j-extend", &finishing_workflow(true, ""), ISSUE_BODY);
+    let env = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "regression-first"), ("STUB_JUDGE", "extend"), ("STUB_GITHUB", "green")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("judgment: extend. one more round for the review's 1 item. One small layout fix is left, and verify passes."), "{text}");
+    assert!(text.contains("fix round 1 of 1: back to develop after review failed"), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // The judgment was offered both ways to finish.
+    let prompt = trial.stub("judge.prompt.1");
+    assert!(prompt.contains("Available now: `extend`, `ship-with-follow-up`, `retry`, `switch-vendor`, `split`, `escalate`."), "{prompt}");
+    // The developer continued its own session with the review's item, and
+    // verify and a fresh review judged the new commit.
+    assert_eq!(trial.stub("codex.count"), "2");
+    assert!(trial.stub("codex.args.2").starts_with("exec resume stub-session"), "{}", trial.stub("codex.args.2"));
+    let fix = trial.stub("codex.prompt.2");
+    assert!(fix.contains("fix round 1 of 1") && fix.contains("at the `review` step"), "{fix}");
+    assert!(fix.contains("R1: Reserve space for the Back button in Sources/A.swift:3-5."), "{fix}");
+    assert_eq!(trial.stub("claude.roles"), "review\njudgment\nreview");
+    assert_eq!(trial.log().matches("\"step\":\"verify\"").count(), 2);
+    // A row for what the engine did, and the grant in progress.json.
+    assert!(trial.log().contains("\"step\":\"extend\"") && trial.log().contains("\"verdict\":\"granted\""), "{}", trial.log());
+    assert_eq!(progress(&trial)["extended"], 1);
+    let pr = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(pr.contains("## Fix rounds\n\n1. `review` failed"), "{pr}");
+    assert!(!pr.contains("Shipped with follow-ups"), "{pr}");
+}
+
+#[test]
+fn an_extra_round_that_fails_too_goes_back_to_the_judgment_without_extend() {
+    let trial = Trial::build("j-extend-twice", &finishing_workflow(false, ""), ISSUE_BODY);
+    let env = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "regression-always"), ("STUB_JUDGE", "extend")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!((trial.stub("codex.count").as_str(), trial.stub("judge.count").as_str()), ("2", "2"));
+    // The second judgment knows the round was used, and may not grant another.
+    let second = trial.stub("judge.prompt.2");
+    assert!(second.contains("1 fix round was used, the judgment's extra round, and 'review' still fails"), "{second}");
+    assert!(second.contains("Attempt 1 used its fix rounds at `review`. The judgment chose `extend`, one more round"), "{second}");
+    assert!(second.contains("Available now: `ship-with-follow-up`, `retry`"), "{second}");
+    assert!(second.contains("`extend` (this attempt has had its extra round already)"), "{second}");
+    assert!(text.contains("The judgment chose `extend`, but this attempt has had its extra round already, so a person decides"), "{text}");
+    assert!(text.contains("FAILED at review, in attempt 1, after 1 fix round(s)"), "{text}");
+    assert_eq!(trial.log().matches("\"verdict\":\"granted\"").count(), 1);
+}
+
+#[test]
+fn an_extra_round_stays_granted_when_the_run_is_cut_off() {
+    let trial = Trial::build("j-extend-resume", &finishing_workflow(false, ""), ISSUE_BODY);
+    // The mark is there, so the first verify goes by. The judgment removes
+    // it, so the run is cut off at the verify of the extra round.
+    let mark = trial.dir.join("stub/crash");
+    fs::write(&mark, "").unwrap();
+    let env = [
+        ("STUB_DEV", "never-breaks"),
+        ("STUB_REVIEW", "regression-always"),
+        ("STUB_JUDGE", "extend"),
+        ("STUB_JUDGE_ARMS_CRASH", "1"),
+        ("FACTORY_TEST_CRASH_AT", "verify"),
+        ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap()),
+    ];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    assert_eq!(progress(&trial)["extended"], 1);
+
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("resuming run") && text.contains("at 'verify'"), "{text}");
+    // The extra round was not granted twice: the second judgment was told so.
+    assert_eq!((trial.stub("codex.count").as_str(), trial.stub("judge.count").as_str()), ("2", "2"));
+    assert!(trial.stub("judge.prompt.2").contains("`extend` (this attempt has had its extra round already)"), "{}", trial.stub("judge.prompt.2"));
+    assert!(text.contains("but this attempt has had its extra round already"), "{text}");
+}
+
+#[test]
+fn a_judgment_ships_a_regression_as_a_follow_up_and_the_issue_merges() {
+    let trial = Trial::build("j-ship", &finishing_workflow(true, ""), ISSUE_BODY);
+    in_milestone(&trial, serde_json::json!({ "number": 3, "title": "0.3.0" }));
+    let env = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "regression-always"), ("STUB_JUDGE", "ship"), ("STUB_GITHUB", "green")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("judgment: ship-with-follow-up. the review's 1 item goes to a follow-up issue, and the run goes on as if the review approved. Only a small regression is left"), "{text}");
+    let title = "Regression from #7: Reserve space for the Back button in Sources/A.swift:3-5";
+    assert!(text.contains(&format!("ship-with-follow-up: filed as #100: {title}")), "{text}");
+    assert!(text.contains("MERGED into dev"), "{text}");
+    // No fix round and no second review: every step after review still ran.
+    assert_eq!(trial.stub("codex.count"), "1");
+    assert_eq!(trial.stub("claude.roles"), "review\njudgment");
+    assert!(trial.dir.join("stub/merge-7.json").exists());
+
+    // One follow-up issue, in the issue's milestone, for the change only:
+    // the person check is not a blocking item.
+    assert_eq!(trial.issues_filed(), 1);
+    let filed = &trial.json("filed.json")[0];
+    assert_eq!(filed["title"], title);
+    assert_eq!(filed["labels"], serde_json::json!([{"name": "follow-up"}]));
+    assert_eq!(filed["milestone"], 3);
+    let body = filed["body"].as_str().unwrap();
+    assert!(body.contains("## What to change\n\nReserve space for the Back button in Sources/A.swift:3-5. The date overlaps it at large text sizes."), "{body}");
+    assert!(body.contains("## The regression\n\nregression: the native title on dev reserved space for Back"), "{body}");
+    assert!(body.contains("Left by #7, which shipped with it as a follow-up."), "{body}");
+    assert!(!body.contains("factory:issue"), "{body}");
+
+    // The pull request says what it shipped with, and links each.
+    let pr = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(pr.contains("- Review (claude): changes on `") && pr.contains("`, shipped by the judgment with its 1 blocking item as a follow-up, see below\n"), "{pr}");
+    assert!(pr.contains("\n## Shipped with follow-ups\n\nThe review of `"), "{pr}");
+    assert!(pr.contains("The judgment's reason: Only a small regression is left, safer to fix after this lands."), "{pr}");
+    assert!(pr.contains(&format!("- #100: {title} (regression: the native title on dev reserved space for Back)\n")), "{pr}");
+    let log = trial.log();
+    assert!(log.contains("\"step\":\"ship-with-follow-up\"") && log.contains("\"verdict\":\"shipped\""), "{log}");
+    assert_eq!(progress(&trial)["shipped"]["items"][0]["issue"][0], 100);
+}
+
+#[test]
+fn ship_is_refused_when_an_item_ties_to_a_criterion() {
+    let trial = Trial::build("j-ship-criterion", &finishing_workflow(false, ""), ISSUE_BODY);
+    let env = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "criterion-always"), ("STUB_JUDGE", "ship")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("The judgment chose `ship-with-follow-up`, but a blocking item is tied to a criterion or an anti-goal, not only to a regression, so a person decides"), "{text}");
+    // One more round was still on offer.
+    let prompt = trial.stub("judge.prompt.1");
+    assert!(prompt.contains("Available now: `extend`, `retry`, `switch-vendor`, `split`, `escalate`."), "{prompt}");
+    assert!(prompt.contains("`ship-with-follow-up` (a blocking item is tied to a criterion or an anti-goal, not only to a regression)"), "{prompt}");
+    assert_eq!(trial.issues_filed(), 0, "{}", trial.stub("gh.calls"));
+    assert!(!trial.log().contains("\"verdict\":\"shipped\""));
+}
+
+#[test]
+fn neither_is_offered_when_verify_did_not_pass_on_the_reviewed_commit() {
+    // A project's own review module that needs no verify log, so its review
+    // comes before verify and judges a commit verify never passed.
+    let workflow = "workflow:\n  - develop: { module: agent/dev, vendor: codex }\n  - review:  { module: agent/review, vendor: claude }\n  - verify:  { module: check/verify }\non_fail:\n  verify: develop\n  review: develop\njudgment: { module: judgment/stuck, vendor: claude }\nlimits:\n  fix_rounds: 0\n";
+    let trial = Trial::build("j-unverified", workflow, ISSUE_BODY);
+    let repo = trial.dir.join("repo");
+    fs::create_dir_all(repo.join("modules/agent/review")).unwrap();
+    let module = "name: review\nkind: agent\nrole: review\nneeds: [issue, worktree, head_sha]\nproduces: [verdict]\nprompt: prompt.md\noutput_schema: verdict.schema.json\naccess: read-only\ntimeout_minutes: 15\n";
+    fs::write(repo.join("modules/agent/review/module.yaml"), module).unwrap();
+    trial.git(&repo, &["add", "-A"]);
+    trial.git(&repo, &["commit", "--quiet", "-m", "review before verify"]);
+    trial.git(&repo, &["push", "--quiet", "origin", "dev"]);
+
+    let env = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "regression-always"), ("STUB_JUDGE", "extend")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let prompt = trial.stub("judge.prompt.1");
+    assert!(prompt.contains("`extend` and `ship-with-follow-up` (the last verify did not pass on the commit the review judged)"), "{prompt}");
+    assert!(text.contains("The judgment chose `extend`, but the last verify did not pass on the commit the review judged, so a person decides"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1");
+}
+
+#[test]
+fn a_project_can_turn_off_both_ways_to_finish() {
+    let trial = Trial::build("j-finish-off", &finishing_workflow(false, "  extend_rounds: 0\n  ship_with_follow_up: false\n"), ISSUE_BODY);
+    let env = [("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "regression-always"), ("STUB_JUDGE", "extend")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let prompt = trial.stub("judge.prompt.1");
+    assert!(prompt.contains("Available now: `retry`, `switch-vendor`, `split`, `escalate`."), "{prompt}");
+    assert!(prompt.contains("`extend` (this project's factory.yaml sets `limits.extend_rounds` to 0), and `ship-with-follow-up` (this project's factory.yaml sets `limits.ship_with_follow_up` to false)"), "{prompt}");
+    assert!(text.contains("The judgment chose `extend`, but this project's factory.yaml sets `limits.extend_rounds` to 0, so a person decides"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1");
 }
 
 #[test]

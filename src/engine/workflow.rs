@@ -3,7 +3,7 @@
 
 use super::capacity::MAX_SIMULATOR_STEPS;
 use super::github;
-use super::judgment::{DEFAULT_JUDGMENTS, MAX_JUDGMENTS};
+use super::judgment::{Finishing, DEFAULT_EXTEND_ROUNDS, DEFAULT_JUDGMENTS, MAX_EXTEND_ROUNDS, MAX_JUDGMENTS};
 use super::rounds::{DEFAULT_FIX_ROUNDS, DEFAULT_GITHUB_FIX_ROUNDS, MAX_FIX_ROUNDS};
 use anyhow::{bail, Result};
 use serde::Deserialize;
@@ -311,6 +311,11 @@ struct Limits {
     github_fix_rounds: Option<u32>,
     /// How often a judgment may start one issue over.
     judgments: Option<u32>,
+    /// How many extra fix rounds a judgment may grant one attempt with
+    /// `extend`: 0 or 1.
+    extend_rounds: Option<u32>,
+    /// Whether a judgment may finish an issue with `ship-with-follow-up`.
+    ship_with_follow_up: Option<bool>,
 }
 
 /// One device of the `devices` block, checked by `profiles`.
@@ -386,6 +391,8 @@ pub struct Workflow {
     /// the issue over.
     pub judgment: Option<Step>,
     pub judgments: u32,
+    /// What the judgment may do to finish an attempt that is nearly done.
+    pub finishing: Finishing,
     /// The module that writes the pull request's summary.
     pub summary: Option<Step>,
     /// Where the project's runs are also written. Absent, nowhere.
@@ -785,6 +792,11 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
     if judgments > MAX_JUDGMENTS {
         errors.push(format!("limits.judgments is {judgments}, and the most the engine allows is {MAX_JUDGMENTS}"));
     }
+    let extend_rounds = file.limits.extend_rounds.unwrap_or(DEFAULT_EXTEND_ROUNDS);
+    if extend_rounds > MAX_EXTEND_ROUNDS {
+        errors.push(format!("limits.extend_rounds is {extend_rounds}, and the most the engine allows is {MAX_EXTEND_ROUNDS}"));
+    }
+    let finishing = Finishing { extend_rounds, ship_with_follow_up: file.limits.ship_with_follow_up.unwrap_or(true) };
     let mut side = |block: &str, spec: &Option<StepSpec>, kind: Kind, role: Option<Role>| match spec {
         None => None,
         Some(spec) => match side_step(block, spec, kind, role, read) {
@@ -802,7 +814,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str, &str) -> Option<String>) -> Result<
     if !errors.is_empty() {
         bail!("factory.yaml is not valid:\n  - {}", errors.join("\n  - "));
     }
-    Ok(Workflow { steps, on_fail: file.on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, summary, export, devices })
+    Ok(Workflow { steps, on_fail: file.on_fail, fix_rounds, github_fix_rounds, github, judgment, judgments, finishing, summary, export, devices })
 }
 
 /// The export a `factory.yaml` text turns on, read without the modules its
@@ -1196,6 +1208,14 @@ on_fail:
         assert!(errors(&wrong_kind).contains("it is a agent module, not a judgment module"));
         let too_many = format!("{GOOD}limits:\n  judgments: 9\n");
         assert!(errors(&too_many).contains("limits.judgments is 9"));
+        // One extra round and shipping with follow-ups, unless the file says otherwise.
+        assert_eq!(parse(GOOD, &builtin).unwrap().finishing, Finishing { extend_rounds: 1, ship_with_follow_up: true });
+        let off = format!("{GOOD}limits:\n  extend_rounds: 0\n  ship_with_follow_up: false\n");
+        assert_eq!(parse(&off, &builtin).unwrap().finishing, Finishing { extend_rounds: 0, ship_with_follow_up: false });
+        let more = format!("{GOOD}limits:\n  extend_rounds: 2\n");
+        assert!(errors(&more).contains("limits.extend_rounds is 2, and the most the engine allows is 1"), "{}", errors(&more));
+        let unclear = format!("{GOOD}limits:\n  ship_with_follow_up: maybe\n");
+        assert!(parse(&unclear, &builtin).is_err());
         // A judgment is never a step of the sequence.
         let as_step = GOOD.replace("- verify:  { module: check/verify }", "- verify:  { module: judgment/stuck, vendor: claude }");
         assert!(errors(&as_step).contains("judgment modules are not supported"), "{}", errors(&as_step));
