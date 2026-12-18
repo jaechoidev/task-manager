@@ -101,6 +101,9 @@ pub struct Call<'a> {
     pub web: bool,
     /// The self-check server the agent may ask, for a developer's call.
     pub self_check: Option<&'a self_check::Server>,
+    /// Time added to `timeout` while the call runs: what it spends waiting
+    /// on its self-checks, which is not its own time.
+    pub extra: Option<&'a proc::Extra>,
 }
 
 /// Settings every Claude call runs with, whatever its tools.
@@ -231,7 +234,9 @@ pub fn call(call: &Call) -> Result<Reply> {
     let cli = call.runner.cli;
     let program = cli.program();
     let launch = launch(call, &schema_path, &output_path)?;
-    let outcome = proc::run(&proc::Spec {
+    let nothing_added = proc::Extra::default();
+    let extra = call.extra.unwrap_or(&nothing_added);
+    let spec = proc::Spec {
         program: &launch.program,
         args: launch.args,
         cwd: call.cwd,
@@ -241,7 +246,8 @@ pub fn call(call: &Call) -> Result<Reply> {
         timeout: call.timeout,
         env: launch.env,
         unset: launch.unset,
-    })?;
+    };
+    let outcome = proc::run_with(&spec, &|| false, extra)?;
 
     let mut stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
     if cli == Cli::Claude {
@@ -274,7 +280,7 @@ pub fn call(call: &Call) -> Result<Reply> {
         std::fs::write(&output_path, serde_json::to_string_pretty(value)?)?;
     }
     if outcome.timed_out {
-        error = Some(format!("timed out after {} minutes", call.timeout.as_secs() / 60));
+        error = Some(timed_out(call.timeout, extra.added()));
     } else if outcome.exit_code == Some(ENV_FILE_UNREADABLE) && call.runner.env_file.is_some() {
         error = Some("the env file could not be read".into());
     } else if !outcome.ok() {
@@ -286,6 +292,16 @@ pub fn call(call: &Call) -> Result<Reply> {
     }
 
     Ok(Reply { outcome, output, error, input_path, output_path, stdout_path, stderr_path, session_id, quota })
+}
+
+/// Why a call the engine stopped at its limit has no reply: its limit, and
+/// what its self-checks added to it.
+pub fn timed_out(limit: Duration, added: Duration) -> String {
+    if added.is_zero() {
+        format!("timed out after {}", util::span(limit))
+    } else {
+        format!("timed out after {}, {} of it spent on self-checks", util::span(limit + added), util::span(added))
+    }
 }
 
 /// A command line, ready to run.
@@ -436,8 +452,19 @@ fn limit_sign(text: &str) -> Option<String> {
 
 /// Why a reply with no usable output looks like a usage limit, if it does.
 /// A limit is a reason to wait, not a failure of the work.
+///
+/// Only the program's own word counts: its error, its stderr, and in its
+/// output its own limit, error and result events. Never the rest of its
+/// output, which carries the agent's work: a tool's result, a file it read,
+/// a test's log. That can say anything. On 2026-12-18 a self-check's answer
+/// held a Maestro log with the time `17:55:29.429`, and a call the engine
+/// had cut off was taken for a 429.
 pub fn rate_limited(reply: &Reply) -> Option<String> {
     if reply.output.is_some() && reply.error.is_none() {
+        return None;
+    }
+    // The engine ended it at its limit. That is a timeout, whatever it printed.
+    if reply.outcome.timed_out {
         return None;
     }
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
@@ -447,19 +474,40 @@ pub fn rate_limited(reply: &Reply) -> Option<String> {
         let window = info.get("rateLimitType").and_then(Value::as_str).unwrap_or("usage");
         return Some(format!("claude: the {} limit is reached", window.replace('_', " ")));
     }
-    // In stdout only lines that report an error count: a prompt echoed back
-    // or a file the agent printed could mention a limit for other reasons.
-    // Claude's stream has a line per message, and its own word on limits was
-    // read above, so of a stream only the result line counts.
-    let results: Vec<&str> = stdout.lines().filter(|line| is_claude_result(line)).collect();
-    let lines: Vec<&str> = if results.is_empty() { stdout.lines().collect() } else { results };
-    let stdout_errors: String = lines.into_iter().filter(|l| l.to_lowercase().contains("error")).collect::<Vec<_>>().join("\n");
     reply
         .error
         .as_deref()
         .and_then(limit_sign)
         .or_else(|| limit_sign(&read(&reply.stderr_path)))
-        .or_else(|| limit_sign(&stdout_errors))
+        .or_else(|| limit_sign(&own_word(&stdout)))
+}
+
+/// What a program said itself about a failure, in its output: the text of
+/// Claude's result when it reports an error, of Codex's error events and
+/// failed turns, and any line that is no event at all. Every other event is
+/// the agent's own work, or the work of a tool it used.
+fn own_word(stdout: &str) -> String {
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                // Not an event, so not something the agent did either.
+                return line.to_lowercase().contains("error").then(|| line.to_string());
+            };
+            match event.get("type").and_then(Value::as_str) {
+                Some("result") if event.get("is_error").and_then(Value::as_bool) == Some(true) => {
+                    let errors = event.get("errors").and_then(Value::as_array).map(|list| list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
+                    Some([text(event.get("result")), errors].into_iter().flatten().collect::<Vec<_>>().join("\n"))
+                }
+                Some("error") => text(event.get("message")),
+                Some("turn.failed") => text(event.pointer("/error/message")),
+                Some("item.completed") if event.pointer("/item/type").and_then(Value::as_str) == Some("error") => text(event.pointer("/item/message")),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn codex_args(call: &Call, schema: &Path, output: &Path) -> Vec<String> {
@@ -635,10 +683,6 @@ fn codex_limits(home: &Path, session: &str) -> Option<Value> {
     })
 }
 
-fn is_claude_result(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).is_ok_and(|value| value.get("type").and_then(Value::as_str) == Some("result"))
-}
-
 /// The `rate_limit_info` of the last limit event in Claude's stream.
 fn claude_limits(stdout: &str) -> Option<Value> {
     stdout
@@ -681,12 +725,24 @@ pub fn auto_memory(stdout: &str) -> Option<String> {
         .find_map(|event| event.get("memory_paths")?.get("auto")?.as_str().map(str::to_string))
 }
 
+/// The session Claude names in the event it prints as it starts.
+fn started_session(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .filter(|line| line.contains("session_id"))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event.get("type").and_then(Value::as_str) == Some("system") && event.get("subtype").and_then(Value::as_str) == Some("init"))
+        .and_then(|event| event.get("session_id").and_then(Value::as_str).map(str::to_string))
+}
+
 /// Claude prints a line per message. The last one of type `result` holds the
 /// schema-checked reply. A single result with nothing before it reads the same.
 fn read_claude(stdout: &str) -> (Option<Value>, Option<String>, Option<String>) {
     let found = stdout.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|value| value.get("type").and_then(Value::as_str) == Some("result"));
     let Some(result) = found.or_else(|| serde_json::from_str::<Value>(stdout.trim()).ok()) else {
-        return (None, None, Some("claude did not print a JSON result".into()));
+        // A call cut off before its result still has its session, named
+        // when it started, and so may be continued.
+        return (None, started_session(stdout), Some("claude did not print a JSON result".into()));
     };
     let session = result.get("session_id").and_then(Value::as_str).map(str::to_string);
     if result.get("is_error").and_then(Value::as_bool) == Some(true) {
@@ -732,6 +788,10 @@ mod tests {
         // A stream that was cut off before its result is not a reply.
         let cut = stream.lines().take(3).collect::<Vec<_>>().join("\n");
         assert_eq!(read_claude(&cut).2.as_deref(), Some("claude did not print a JSON result"));
+        // It still names its session, from the event it started with.
+        assert_eq!(read_claude(&cut).1.as_deref(), Some("s9"));
+        // Only that event names it.
+        assert_eq!(read_claude("{\"type\":\"assistant\",\"session_id\":\"other\"}\n{\"type\":\"user\",\"session_id\":\"other\"}\n").1, None);
         // No event, no reading. Text that only mentions one is not an event.
         assert_eq!(claude_limits("{\"type\":\"assistant\",\"message\":\"a rate_limit_event is printed\"}"), None);
     }
@@ -881,6 +941,67 @@ mod tests {
     }
 
     #[test]
+    fn only_the_program_s_own_word_is_a_usage_limit_and_a_cutoff_never_is() {
+        let dir = std::env::temp_dir().join(format!("factory-cutoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reply = |error: &str, stdout: &str, timed_out: bool| {
+            std::fs::write(dir.join("out"), stdout).unwrap();
+            std::fs::write(dir.join("err"), "").unwrap();
+            Reply {
+                outcome: Outcome { exit_code: if timed_out { None } else { Some(1) }, timed_out, duration: Duration::from_secs(1800) },
+                output: None,
+                error: Some(error.to_string()),
+                input_path: dir.join("in"),
+                output_path: dir.join("o"),
+                stdout_path: dir.join("out"),
+                stderr_path: dir.join("err"),
+                session_id: None,
+                quota: None,
+            }
+        };
+        // As on 2026-12-18: the call was cut off at its limit while a
+        // self-check's answer, a Maestro log, sat in its stream. The log has
+        // an error and a time ending in .429.
+        let init = "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-cut\"}";
+        let tool_result = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"is_error\":false,\"content\":\"180:17:55:29.429 [ WARN] xcuitest: [Failed] error: main thread busy, rate limit of retries reached\"}]}}";
+        let stream = format!("{init}\n{tool_result}\n");
+        let cut = timed_out(Duration::from_secs(1800), Duration::ZERO);
+        assert_eq!(cut, "timed out after 30 minutes");
+        assert_eq!(rate_limited(&reply(&cut, &stream, true)), None);
+        // The same line in a call that ended by itself is not a limit either:
+        // it is the work of a tool, not the program's word.
+        assert_eq!(rate_limited(&reply("claude did not print a JSON result", &stream, false)), None);
+        // Nor is a command's output in Codex's stream.
+        let command = "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"aggregated_output\":\"error: stream returned 429 Too Many Requests\"}}";
+        assert_eq!(rate_limited(&reply("codex wrote no final message", command, false)), None);
+        // Even Claude's own word on a used-up window does not make a cutoff a limit.
+        let used_up = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\"}}";
+        assert_eq!(rate_limited(&reply(&cut, &format!("{stream}{used_up}\n"), true)), None);
+
+        // A real limit still is one, in each of the program's own events.
+        assert_eq!(rate_limited(&reply("claude reported an error", &format!("{stream}{used_up}\n"), false)).as_deref(), Some("claude: the five hour limit is reached"));
+        let result = "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"s-cut\",\"result\":\"API Error: Rate limit reached\"}";
+        assert_eq!(rate_limited(&reply("claude exited with Some(1)", &format!("{stream}{result}\n"), false)).as_deref(), Some("API Error: Rate limit reached"));
+        let codex = [
+            "{\"type\":\"error\",\"message\":\"You've hit your usage limit. Try again at 3:10 PM.\"}",
+            "{\"type\":\"turn.failed\",\"error\":{\"message\":\"stream error: 429 Too Many Requests\"}}",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"message\":\"exceeded retry limit, last status: 429 Too Many Requests\"}}",
+        ];
+        for event in codex {
+            assert!(rate_limited(&reply("codex wrote no final message", &format!("{command}\n{event}\n"), false)).is_some(), "{event}");
+        }
+        // A result that is no error is the agent's last word, not the program's.
+        let fine = "{\"type\":\"result\",\"is_error\":false,\"result\":\"I added a rate limit to the client\"}";
+        assert_eq!(rate_limited(&reply("claude returned no structured output", fine, false)), None);
+
+        // The cut-off call keeps the session it started, so it can be continued.
+        assert_eq!(read_claude(&stream), (None, Some("s-cut".to_string()), Some("claude did not print a JSON result".to_string())));
+        // Its error says what its self-checks added to the limit.
+        assert_eq!(timed_out(Duration::from_secs(1800), Duration::from_secs(22 * 60 + 5)), "timed out after 52 minutes, 22 minutes of it spent on self-checks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sandbox_flags_follow_access() {
         let dir = std::env::temp_dir();
         let (codex_runner, claude_runner) = (Runner::of(Vendor::Codex, None), Runner::of(Vendor::Claude, None));
@@ -896,6 +1017,7 @@ mod tests {
             resume: None,
             web: false,
             self_check: None,
+            extra: None,
         };
         let codex = codex_args(&call, Path::new("schema.json"), Path::new("out.json")).join(" ");
         assert!(codex.contains("--sandbox workspace-write"), "{codex}");
@@ -931,7 +1053,7 @@ mod tests {
     }
 
     fn call_by<'a>(runner: &'a Runner, dir: &'a Path) -> Call<'a> {
-        Call { runner, access: Access::WorkspaceWrite, cwd: dir, prompt: "do it", schema: "{}", dir, stem: "t", timeout: Duration::from_secs(300), resume: None, web: false, self_check: None }
+        Call { runner, access: Access::WorkspaceWrite, cwd: dir, prompt: "do it", schema: "{}", dir, stem: "t", timeout: Duration::from_secs(300), resume: None, web: false, self_check: None, extra: None }
     }
 
     #[test]

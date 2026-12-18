@@ -155,6 +155,7 @@ fn ask(ask: &Ask) -> Result<Answer> {
         resume: None,
         web: false,
         self_check: None,
+        extra: None,
     })?;
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
     let stdout = read(&reply.stdout_path);
@@ -397,6 +398,7 @@ pub fn refresh(home: &Path, only: Option<&str>) -> Result<Vec<String>> {
             resume: None,
             web: false,
             self_check: None,
+            extra: None,
         })?;
         let came = Came { tier, good: reply.output.is_some() && reply.error.is_none(), limit: agent::rate_limited(&reply), quota: reply.quota, error: reply.error };
         let key = format!("{name}/{}", runner.model.as_deref().unwrap_or("default"));

@@ -2,6 +2,9 @@
 //!
 //! Each child gets its own process group, so a hung agent is killed together
 //! with everything it started.
+//!
+//! A child's limit can grow while it runs, by the time it spends waiting on
+//! something that is not its own work: see `Extra`.
 
 use anyhow::{Context, Result};
 use std::fs::File;
@@ -9,6 +12,7 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub struct Spec<'a> {
@@ -39,9 +43,82 @@ impl Outcome {
     }
 }
 
+/// Time added to a child's limit while it runs: the time it spends waiting
+/// on something that is not its own work, such as a check the engine runs
+/// for it. The clock of its limit stops while it waits. In all, at most
+/// `most` is added, so a child can't run forever.
+#[derive(Debug, Default)]
+pub struct Extra {
+    most: Duration,
+    waits: Mutex<Waits>,
+}
+
+#[derive(Debug, Default)]
+struct Waits {
+    /// The waits that ended, together.
+    ended: Duration,
+    /// When the wait under way began.
+    since: Option<Instant>,
+}
+
+impl Extra {
+    /// Adds at most `most` in all.
+    pub fn up_to(most: Duration) -> Extra {
+        Extra { most, waits: Mutex::default() }
+    }
+
+    pub fn most(&self) -> Duration {
+        self.most
+    }
+
+    /// The clock stops: from now, the time is added. A wait already under
+    /// way goes on as it was.
+    pub fn wait(&self) {
+        self.wait_at(Instant::now());
+    }
+
+    /// The clock runs again. Returns the time this wait added, and the time
+    /// added in all.
+    pub fn done(&self) -> (Duration, Duration) {
+        self.done_at(Instant::now())
+    }
+
+    /// The time added so far, the wait under way too, at most `most`.
+    pub fn added(&self) -> Duration {
+        self.added_at(Instant::now())
+    }
+
+    fn wait_at(&self, now: Instant) {
+        if let Ok(mut waits) = self.waits.lock() {
+            waits.since.get_or_insert(now);
+        }
+    }
+
+    fn done_at(&self, now: Instant) -> (Duration, Duration) {
+        // What the waits before this one added.
+        let mut before = Duration::ZERO;
+        if let Ok(mut waits) = self.waits.lock() {
+            before = waits.ended.min(self.most);
+            if let Some(since) = waits.since.take() {
+                waits.ended += now.saturating_duration_since(since);
+            }
+        }
+        let all = self.added_at(now);
+        (all.saturating_sub(before), all)
+    }
+
+    fn added_at(&self, now: Instant) -> Duration {
+        let Ok(waits) = self.waits.lock() else { return Duration::ZERO };
+        let under_way = waits.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        (waits.ended + under_way).min(self.most)
+    }
+}
+
 fn signal_group(pgid: u32, signal: &str) {
-    // `kill -TERM -- -<pgid>` signals every process in the group.
-    let _ = Command::new("/bin/kill").args([signal, "--", &format!("-{pgid}")]).status();
+    // `kill -TERM -- -<pgid>` signals every process in the group. The kill
+    // after the grace finds an empty group when everything ended on TERM,
+    // and says so: that is no news.
+    let _ = Command::new("/bin/kill").args([signal, "--", &format!("-{pgid}")]).stderr(Stdio::null()).status();
 }
 
 pub fn run(spec: &Spec) -> Result<Outcome> {
@@ -51,6 +128,12 @@ pub fn run(spec: &Spec) -> Result<Outcome> {
 /// As `run`, and the child is also ended, with all it started, once `stop`
 /// says so. Such a child ends without an exit code, and not timed out.
 pub fn run_until(spec: &Spec, stop: &dyn Fn() -> bool) -> Result<Outcome> {
+    run_with(spec, stop, &Extra::default())
+}
+
+/// As `run_until`, with `extra` added to the child's limit while it runs.
+/// The limit is `spec.timeout` and what `extra` has added at each moment.
+pub fn run_with(spec: &Spec, stop: &dyn Fn() -> bool, extra: &Extra) -> Result<Outcome> {
     let stdout = File::create(spec.stdout).with_context(|| format!("creating {}", spec.stdout.display()))?;
     let stderr = File::create(spec.stderr).with_context(|| format!("creating {}", spec.stderr.display()))?;
 
@@ -87,7 +170,7 @@ pub fn run_until(spec: &Spec, stop: &dyn Fn() -> bool) -> Result<Outcome> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let late = started.elapsed() >= spec.timeout;
+        let late = started.elapsed() >= spec.timeout + extra.added();
         if late || stop() {
             timed_out = late;
             signal_group(pgid, "-TERM");
@@ -161,6 +244,61 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let alive = Command::new("/bin/kill").args(["-0", &grandchild]).stderr(Stdio::null()).status().unwrap();
         assert!(!alive.success(), "process {grandchild} outlived its group");
+    }
+
+    #[test]
+    fn time_spent_waiting_is_added_to_the_limit_up_to_a_most() {
+        let secs = Duration::from_secs;
+        let start = Instant::now();
+        let at = |s: u64| start + secs(s);
+        let extra = Extra::up_to(secs(100));
+        assert_eq!((extra.most(), extra.added_at(at(0))), (secs(100), Duration::ZERO));
+        // A wait counts while it is under way, and stays counted once it ends.
+        extra.wait_at(at(10));
+        assert_eq!(extra.added_at(at(40)), secs(30));
+        assert_eq!(extra.done_at(at(50)), (secs(40), secs(40)));
+        // The clock runs again: nothing more is added.
+        assert_eq!(extra.added_at(at(55)), secs(40));
+        // A second wait adds to the first. Asking to wait while waiting
+        // starts nothing new.
+        extra.wait_at(at(60));
+        extra.wait_at(at(70));
+        assert_eq!(extra.done_at(at(80)), (secs(20), secs(60)));
+        // In all, never more than the most: this wait adds only what was left.
+        extra.wait_at(at(100));
+        assert_eq!(extra.added_at(at(200)), secs(100));
+        assert_eq!(extra.done_at(at(300)), (secs(40), secs(100)));
+        // Done with no wait under way adds nothing.
+        assert_eq!(extra.done_at(at(400)), (Duration::ZERO, secs(100)));
+        // Nothing to add, nothing added.
+        let none = Extra::default();
+        none.wait_at(at(0));
+        assert_eq!(none.added_at(at(50)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_child_s_limit_grows_while_it_waits_and_stops_at_the_most() {
+        let dir = std::env::temp_dir();
+        let out = dir.join(format!("factory-proc-{}-d.out", std::process::id()));
+        let err = dir.join(format!("factory-proc-{}-d.err", std::process::id()));
+        // A limit of 1 s, and a child that takes 2 s, 1.5 s of it waiting.
+        let extra = Extra::up_to(Duration::from_secs(10));
+        extra.wait();
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                extra.done();
+            });
+            run_with(&spec(&dir, &["-c", "sleep 2"], None, &out, &err, 1), &|| false, &extra).unwrap()
+        });
+        assert!(outcome.ok() && outcome.duration >= Duration::from_secs(2), "{outcome:?}");
+        // Without the wait, the same child is stopped at its limit.
+        assert!(run(&spec(&dir, &["-c", "sleep 2"], None, &out, &err, 1)).unwrap().timed_out);
+        // A child that waits past the most is stopped there.
+        let most = Extra::up_to(Duration::from_millis(500));
+        most.wait();
+        let outcome = run_with(&spec(&dir, &["-c", "sleep 30"], None, &out, &err, 1), &|| false, &most).unwrap();
+        assert!(outcome.timed_out && outcome.duration < Duration::from_secs(10), "{outcome:?}");
     }
 
     #[test]

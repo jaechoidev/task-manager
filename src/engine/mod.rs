@@ -681,6 +681,28 @@ fn park_after() -> u64 {
     std::env::var("FACTORY_PARK_AFTER_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(90)
 }
 
+/// `count` minutes, as a step's `timeout_minutes` names them. A debug build
+/// counts a minute as `FACTORY_TEST_MINUTE_MS` milliseconds when that is
+/// set, so a test can reach the limit of an agent call or a self-check. Not
+/// in release builds.
+fn minutes(count: u64) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("FACTORY_TEST_MINUTE_MS").ok().and_then(|value| value.parse::<u64>().ok()) {
+        return Duration::from_millis(count * ms);
+    }
+    Duration::from_secs(count * 60)
+}
+
+/// How long a developer cut off at its limit has to hand over what it has,
+/// in minutes. It is told to start nothing new, and gets no self-check.
+const HAND_OVER_MINUTES: u64 = 10;
+
+/// What a developer cut off at its limit is told when its session goes on,
+/// so that it hands over what it has.
+const CUT_OFF_PROMPT: &str = "Your call reached its time limit, and the engine stopped it. Your changes are still in the directory, as you left them.
+
+Stop working now and hand over what you have. Start nothing new: this call is short, and it has no self-check. Reply with the JSON object your task asks for. Say in `notes` what is done, what is not, and what you would do next. Set `verify_ran` to what your last finished self-check said, `passed` or `failed`, or to `not_run` if none finished. The engine runs verify after you hand over, and that run is the one that counts.";
+
 /// How many usage limits one call may meet before it gives up. Each one
 /// already sets the provider aside for longer, so this only stops a call
 /// that can never get through.
@@ -869,6 +891,20 @@ fn bullets(items: &[String], code: bool) -> String {
         .map(|item| if code { format!("- `{}`", item.trim()) } else { format!("- {}", item.trim()) })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A reply's files, for the steps table: its prompt, output, stdout and stderr.
+fn reply_files(reply: &agent::Reply) -> [Option<&Path>; 4] {
+    [Some(reply.input_path.as_path()), Some(reply.output_path.as_path()), Some(reply.stdout_path.as_path()), Some(reply.stderr_path.as_path())]
+}
+
+/// A reply's output read as `T`, or why it can't be.
+fn parsed<T: for<'de> Deserialize<'de>>(reply: &agent::Reply) -> std::result::Result<T, String> {
+    match (&reply.output, &reply.error) {
+        (Some(value), None) => serde_json::from_value::<T>(value.clone()).map_err(|e| format!("reply does not match the schema: {e}")),
+        (_, Some(error)) => Err(error.clone()),
+        (None, None) => Err("no reply".to_string()),
+    }
 }
 
 fn render(template: &str, values: &[(&str, &str)]) -> String {
@@ -1371,6 +1407,10 @@ impl Run<'_> {
     /// independent and in quota. One that hits a usage limit is set aside
     /// and the next takes over. When all are out, the call waits for the
     /// first to come back.
+    ///
+    /// A call cut off at its limit timed out: nobody is set aside, and
+    /// nobody else takes over. A developer's call that was cut off goes on
+    /// in its own session once, to hand over what it has. See `hand_over`.
     fn ask<T: for<'de> Deserialize<'de>>(&self, index: usize, step: &Step, ask: &Ask, verdict_of: fn(&T) -> String) -> Result<Answered<T>> {
         self.ask_of(index, step, ask, self.order(step)?, verdict_of)
     }
@@ -1379,9 +1419,7 @@ impl Run<'_> {
     /// to try.
     fn ask_of<T: for<'de> Deserialize<'de>>(&self, index: usize, step: &Step, ask: &Ask, order: Vec<Candidate>, verdict_of: fn(&T) -> String) -> Result<Answered<T>> {
         let name = ask.name;
-        let schema = ask.schema.unwrap_or("{}");
-        let access = step.def.access.unwrap_or(Access::ReadOnly);
-        let timeout = Duration::from_secs(step.def.timeout_minutes.unwrap_or(30) * 60);
+        let timeout = minutes(step.def.timeout_minutes.unwrap_or(30));
         let mut prompt = ask.prompt.to_string();
         let mut resume = ask.resume;
         let mut last_error = String::new();
@@ -1431,54 +1469,10 @@ impl Run<'_> {
             };
             let how = if continued.is_some() { ", continuing its session" } else { "" };
             println!("  {name}: {} call{}, attempt {attempt}{how}", by.label(), providers::with_plugins(&by.runner.plugin_names()));
-            let stem = format!("{:02}-{name}{}-{call_number}", index + 1, self.round_tag());
-            // A provider with a cap on this machine is a pool too. The slot is
-            // held only for the call, so a wait on a usage limit frees it.
-            let slot = match self.config.vendor_pool(&by.provider) {
-                Some(size) => Some(lock::acquire_slot(&self.home, &by.provider, size, Some(&self.holding(&format!("{name}, {}", by.model()))), &|| {
-                    println!("  {name}: waiting for a free {} call, all {size} in use", by.provider);
-                    let _ = self.store.set_stage(&self.repo, self.issue.number, name, "waiting", Some(&format!("a free {} call: all {size} are in use", by.provider)));
-                })?),
-                None => None,
-            };
-            self.store.set_stage(&self.repo, self.issue.number, name, "running", None)?;
-            // The developer may ask the engine to check its work during the call.
-            let checks = self.self_check_for(step, &by, &stem, timeout)?;
-            let call = agent::Call {
-                runner: &by.runner,
-                access,
-                cwd: &self.worktree,
-                prompt: &prompt,
-                schema,
-                dir: &self.run_dir,
-                stem: &stem,
-                timeout,
-                resume: continued,
-                web: step.def.web.unwrap_or(false),
-                self_check: checks.as_ref().map(|(server, _)| server),
-            };
-            let reply = match &checks {
-                Some((_, check)) => self.call_with_self_checks(name, &call, check)?,
-                None => agent::call(&call)?,
-            };
-            drop(slot);
-            // What the call said about its plan is kept for every run on
-            // this machine. Where the provider has a report of its own to
-            // ask for, that one stands.
-            if by.quota.is_none() {
-                if let Some(reading) = reply.quota.clone() {
-                    if let Some(until) = reading.out_until {
-                        println!("  {name}: {} reports its plan used up. Set aside until {}", by.provider, util::clock(until));
-                    }
-                    ledger::note(&self.home, &by.provider, reading)?;
-                }
-            }
-            let files = [
-                Some(reply.input_path.as_path()),
-                Some(reply.output_path.as_path()),
-                Some(reply.stdout_path.as_path()),
-                Some(reply.stderr_path.as_path()),
-            ];
+            let stem = self.stem(index, name, call_number);
+            let this = Ask { name, prompt: &prompt, schema: ask.schema, resume: continued };
+            let reply = self.call_once(step, &this, &by, &stem, timeout, true)?;
+            let files = reply_files(&reply);
             // A usage limit is a reason to use someone else or to wait, not
             // a failed attempt.
             if let Some(sign) = agent::rate_limited(&reply) {
@@ -1492,22 +1486,25 @@ impl Run<'_> {
                 attempt -= 1;
                 continue;
             }
-            let parsed = match (&reply.output, &reply.error) {
-                (Some(value), None) => serde_json::from_value::<T>(value.clone()).map_err(|e| format!("reply does not match the schema: {e}")),
-                (_, Some(error)) => Err(error.clone()),
-                (None, None) => Err("no reply".to_string()),
-            };
-            match parsed {
+            match parsed::<T>(&reply) {
                 Ok(found) => {
                     println!("  {name}: replied in {}", seconds(reply.outcome.duration));
                     ledger::back(&self.home, &by.limit_key())?;
                     let session = reply.session_id.clone();
-                    self.record(step, name, attempt, &verdict_of(&found), Evidence { outcome: Some(&reply.outcome), files, session: reply.session_id, by: Some(&by) })?;
+                    self.record(step, name, attempt, &verdict_of(&found), Evidence { outcome: Some(&reply.outcome), files, session: session.clone(), by: Some(&by) })?;
                     return Ok(Ok((found, session, by)));
                 }
                 Err(error) => {
-                    println!("  {name}: unusable reply ({error})");
-                    self.record(step, name, attempt, "invalid", Evidence { outcome: Some(&reply.outcome), files, session: reply.session_id, by: Some(&by) })?;
+                    // A developer cut off at its limit hands over what it
+                    // has, in its own session.
+                    let cut_session = reply.session_id.clone().filter(|_| reply.outcome.timed_out && step.def.role == Some(Role::Dev));
+                    let said = if cut_session.is_some() { "cut off at its limit" } else { "unusable reply" };
+                    println!("  {name}: {said} ({error})");
+                    self.record(step, name, attempt, "invalid", Evidence { outcome: Some(&reply.outcome), files, session: reply.session_id.clone(), by: Some(&by) })?;
+                    if let Some(session) = cut_session {
+                        let next = self.stem(index, name, call_number + 1);
+                        return self.hand_over(step, ask, by, &session, attempt, &next, &error, verdict_of);
+                    }
                     // A timeout or a crash is not a format problem. Don't repeat it.
                     if reply.outcome.timed_out {
                         return Ok(Err(error));
@@ -1525,6 +1522,102 @@ impl Run<'_> {
             }
         }
         Ok(Err(format!("two unusable replies in a row. Last problem: {last_error}")))
+    }
+
+    /// The file name prefix of a step's `call_number`th call, such as
+    /// `04-develop-1`.
+    fn stem(&self, index: usize, name: &str, call_number: u32) -> String {
+        format!("{:02}-{name}{}-{call_number}", index + 1, self.round_tag())
+    }
+
+    /// One call by `by`: holds a slot of its provider's pool for as long as
+    /// it runs, gives a developer its self-check when `checks` allows, and
+    /// keeps what the call said about the plan. The time the call waits on
+    /// its self-checks is added to `timeout`.
+    fn call_once(&self, step: &Step, ask: &Ask, by: &Candidate, stem: &str, timeout: Duration, checks: bool) -> Result<agent::Reply> {
+        let name = ask.name;
+        // A provider with a cap on this machine is a pool too. The slot is
+        // held only for the call, so a wait on a usage limit frees it.
+        let slot = match self.config.vendor_pool(&by.provider) {
+            Some(size) => Some(lock::acquire_slot(&self.home, &by.provider, size, Some(&self.holding(&format!("{name}, {}", by.model()))), &|| {
+                println!("  {name}: waiting for a free {} call, all {size} in use", by.provider);
+                let _ = self.store.set_stage(&self.repo, self.issue.number, name, "waiting", Some(&format!("a free {} call: all {size} are in use", by.provider)));
+            })?),
+            None => None,
+        };
+        self.store.set_stage(&self.repo, self.issue.number, name, "running", None)?;
+        // The developer may ask the engine to check its work during the call.
+        let checks = if checks { self.self_check_for(step, by, stem, timeout)? } else { None };
+        let extra = checks.as_ref().map(|(_, check)| proc::Extra::up_to(self_check::most_added(check)));
+        let call = agent::Call {
+            runner: &by.runner,
+            access: step.def.access.unwrap_or(Access::ReadOnly),
+            cwd: &self.worktree,
+            prompt: ask.prompt,
+            schema: ask.schema.unwrap_or("{}"),
+            dir: &self.run_dir,
+            stem,
+            timeout,
+            resume: ask.resume,
+            web: step.def.web.unwrap_or(false),
+            self_check: checks.as_ref().map(|(server, _)| server),
+            extra: extra.as_ref(),
+        };
+        let reply = match &checks {
+            Some((_, check)) => self.call_with_self_checks(name, &call, check)?,
+            None => agent::call(&call)?,
+        };
+        drop(slot);
+        // What the call said about its plan is kept for every run on
+        // this machine. Where the provider has a report of its own to
+        // ask for, that one stands.
+        if by.quota.is_none() {
+            if let Some(reading) = reply.quota.clone() {
+                if let Some(until) = reading.out_until {
+                    println!("  {name}: {} reports its plan used up. Set aside until {}", by.provider, util::clock(until));
+                }
+                ledger::note(&self.home, &by.provider, reading)?;
+            }
+        }
+        Ok(reply)
+    }
+
+    /// A developer's call, as `ask` made it, was cut off at its limit, in
+    /// session `session`. The same developer goes on in that session once,
+    /// with the same provider, model and plugins, and is told to hand over
+    /// what it has. It gets a short limit and no self-check. Only when that
+    /// fails too does the step fail, with why: `cut` is why the first call did.
+    #[allow(clippy::too_many_arguments)]
+    fn hand_over<T: for<'de> Deserialize<'de>>(&self, step: &Step, ask: &Ask, by: Candidate, session: &str, attempt: u32, stem: &str, cut: &str, verdict_of: fn(&T) -> String) -> Result<Answered<T>> {
+        let name = ask.name;
+        println!("  {name}: {} call{}, attempt {attempt}, continuing its session to hand over what it has", by.label(), providers::with_plugins(&by.runner.plugin_names()));
+        let finish = Ask { name, prompt: CUT_OFF_PROMPT, schema: ask.schema, resume: Some(session) };
+        let reply = self.call_once(step, &finish, &by, stem, minutes(HAND_OVER_MINUTES), false)?;
+        let files = reply_files(&reply);
+        let evidence = |id: Option<String>| Evidence { outcome: Some(&reply.outcome), files, session: id, by: Some(&by) };
+        // A limit met now is a limit, and is kept as one. The step does not
+        // move on to someone else: they could not continue this session.
+        if let Some(sign) = agent::rate_limited(&reply) {
+            self.record(step, name, attempt, "rate-limited", evidence(reply.session_id.clone()))?;
+            let held = ledger::hit(&self.home, &by.limit_key(), &sign)?;
+            println!("  {name}: {} {} ({sign}). {}", by.label(), held.what(), held.told(util::now_secs()));
+            return Ok(Err(format!("{cut}. Its session, continued to hand over, met a limit: {sign}")));
+        }
+        match parsed::<T>(&reply) {
+            Ok(found) => {
+                println!("  {name}: handed over in {}", seconds(reply.outcome.duration));
+                ledger::back(&self.home, &by.limit_key())?;
+                // Claude may name the continued session anew.
+                let continued = reply.session_id.clone().or_else(|| Some(session.to_string()));
+                self.record(step, name, attempt, &verdict_of(&found), evidence(continued.clone()))?;
+                Ok(Ok((found, continued, by)))
+            }
+            Err(error) => {
+                println!("  {name}: unusable reply ({error})");
+                self.record(step, name, attempt, "invalid", evidence(reply.session_id.clone()))?;
+                Ok(Err(format!("{cut}. Its session, continued to hand over, gave no usable reply either: {error}")))
+            }
+        }
     }
 
     /// The issue's flows as repo paths in its device's folder: those it

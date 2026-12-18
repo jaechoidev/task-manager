@@ -61,6 +61,16 @@ pub fn clock(secs: u64) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02} UTC")
 }
 
+/// A time limit or a time taken, for the log: `30 minutes`, or `45 s`
+/// under a minute. Whole minutes are counted down.
+pub fn span(duration: std::time::Duration) -> String {
+    match duration.as_secs() {
+        secs if secs < 60 => format!("{secs} s"),
+        60..120 => "1 minute".to_string(),
+        secs => format!("{} minutes", secs / 60),
+    }
+}
+
 /// `2026-11-24T09:15:02Z`
 pub fn now() -> String {
     stamp(now_secs())
@@ -86,7 +96,15 @@ pub fn sh_quote(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil, sh_quote};
+    use super::{civil, sh_quote, span};
+    use std::time::Duration;
+
+    #[test]
+    fn a_span_reads_in_minutes_from_a_minute_on() {
+        assert_eq!(span(Duration::from_millis(5_400)), "5 s");
+        assert_eq!(span(Duration::from_secs(90)), "1 minute");
+        assert_eq!(span(Duration::from_secs(30 * 60 + 59)), "30 minutes");
+    }
 
     #[test]
     fn sh_quote_keeps_a_value_whole_in_sh() {
