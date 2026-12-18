@@ -1,5 +1,7 @@
 While your work on issue #{{number}} waited to merge, `{{base}}` moved. The engine is merging `{{base}}` at `{{base_sha}}` into your branch, and the merge conflicts. You are still the developer for this issue, in the same directory. Resolve the conflicts, and do nothing else.
 
+{{plugin_briefs}}
+
 # The conflicts
 
 The merge is in progress. These files hold conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`):

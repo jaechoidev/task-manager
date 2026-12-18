@@ -501,10 +501,29 @@ type Answered<T> = Result<(T, Option<String>, Candidate), String>;
 struct Ask<'a> {
     /// The step's name in the log and in file names.
     name: &'a str,
-    prompt: &'a str,
+    prompt: Prompt<'a>,
     schema: Option<&'a str>,
     /// A session to continue.
     resume: Option<&'a str>,
+}
+
+/// What an agent call is told.
+enum Prompt<'a> {
+    /// The same, whoever answers.
+    Text(&'a str),
+    /// A developer's prompt, which shows the briefs of the plugins the call
+    /// that answers loads: see `plugin_briefs`.
+    ForPlugins(&'a dyn Fn(&[agent::Plugin]) -> String),
+}
+
+impl Prompt<'_> {
+    /// The prompt for a call that loads `plugins`.
+    fn for_call(&self, plugins: &[agent::Plugin]) -> String {
+        match self {
+            Prompt::Text(text) => text.to_string(),
+            Prompt::ForPlugins(render) => render(plugins),
+        }
+    }
 }
 
 /// A fix round that ended in a commit.
@@ -915,6 +934,29 @@ fn render(template: &str, values: &[(&str, &str)]) -> String {
         out = out.replace(&format!("{{{{{key}}}}}"), value);
     }
     out
+}
+
+/// The `{{plugin_briefs}}` of a developer's prompt: the briefs of the
+/// plugins its call loads, in the order they load, under a heading of
+/// their own. Empty when none of them has a brief.
+fn plugin_briefs(plugins: &[agent::Plugin]) -> String {
+    let briefs: Vec<&str> = plugins.iter().filter_map(|plugin| plugin.brief.as_deref()).map(str::trim).filter(|brief| !brief.is_empty()).collect();
+    if briefs.is_empty() {
+        return String::new();
+    }
+    format!("# Skills in this session\n\n{}", briefs.join("\n\n"))
+}
+
+/// A developer's prompt for a call that loads `plugins`: their briefs are
+/// filled in first, as they come from this machine's providers file, then
+/// `values` in order. With no brief, a line that holds only
+/// `{{plugin_briefs}}` goes, and the blank line after it.
+fn render_for(template: &str, plugins: &[agent::Plugin], values: &[(&str, String)]) -> String {
+    let briefs = plugin_briefs(plugins);
+    let template = if briefs.is_empty() { template.replace("{{plugin_briefs}}\n\n", "") } else { template.to_string() };
+    let mut pairs = vec![("plugin_briefs", briefs.as_str())];
+    pairs.extend(values.iter().map(|(key, value)| (*key, value.as_str())));
+    render(&template, &pairs)
 }
 
 /// Changed files that lie outside every scope path.
@@ -1420,7 +1462,8 @@ impl Run<'_> {
     fn ask_of<T: for<'de> Deserialize<'de>>(&self, index: usize, step: &Step, ask: &Ask, order: Vec<Candidate>, verdict_of: fn(&T) -> String) -> Result<Answered<T>> {
         let name = ask.name;
         let timeout = minutes(step.def.timeout_minutes.unwrap_or(30));
-        let mut prompt = ask.prompt.to_string();
+        // What a rejected reply adds to the prompt for the next attempt.
+        let mut rejected = String::new();
         let mut resume = ask.resume;
         let mut last_error = String::new();
         let mut limits_met = 0u32;
@@ -1469,8 +1512,11 @@ impl Run<'_> {
             };
             let how = if continued.is_some() { ", continuing its session" } else { "" };
             println!("  {name}: {} call{}, attempt {attempt}{how}", by.label(), providers::with_plugins(&by.runner.plugin_names()));
+            // Told about the plugins this call loads, which are those of
+            // the session it continues.
+            let prompt = format!("{}{rejected}", ask.prompt.for_call(&by.runner.plugins));
             let stem = self.stem(index, name, call_number);
-            let this = Ask { name, prompt: &prompt, schema: ask.schema, resume: continued };
+            let this = Ask { name, prompt: Prompt::Text(&prompt), schema: ask.schema, resume: continued };
             let reply = self.call_once(step, &this, &by, &stem, timeout, true)?;
             let files = reply_files(&reply);
             // A usage limit is a reason to use someone else or to wait, not
@@ -1515,7 +1561,7 @@ impl Run<'_> {
                         println!("  {name}: the session could not be continued, starting a new one");
                         resume = None;
                     } else {
-                        prompt = format!("{prompt}\n\n# Your previous reply was rejected\n\n{error}\n\nReply again with only the JSON object.");
+                        rejected = format!("{rejected}\n\n# Your previous reply was rejected\n\n{error}\n\nReply again with only the JSON object.");
                     }
                     last_error = error;
                 }
@@ -1549,11 +1595,12 @@ impl Run<'_> {
         // The developer may ask the engine to check its work during the call.
         let checks = if checks { self.self_check_for(step, by, stem, timeout)? } else { None };
         let extra = checks.as_ref().map(|(_, check)| proc::Extra::up_to(self_check::most_added(check)));
+        let prompt = ask.prompt.for_call(&by.runner.plugins);
         let call = agent::Call {
             runner: &by.runner,
             access: step.def.access.unwrap_or(Access::ReadOnly),
             cwd: &self.worktree,
-            prompt: ask.prompt,
+            prompt: &prompt,
             schema: ask.schema.unwrap_or("{}"),
             dir: &self.run_dir,
             stem,
@@ -1591,7 +1638,9 @@ impl Run<'_> {
     fn hand_over<T: for<'de> Deserialize<'de>>(&self, step: &Step, ask: &Ask, by: Candidate, session: &str, attempt: u32, stem: &str, cut: &str, verdict_of: fn(&T) -> String) -> Result<Answered<T>> {
         let name = ask.name;
         println!("  {name}: {} call{}, attempt {attempt}, continuing its session to hand over what it has", by.label(), providers::with_plugins(&by.runner.plugin_names()));
-        let finish = Ask { name, prompt: CUT_OFF_PROMPT, schema: ask.schema, resume: Some(session) };
+        // Only a short turn to hand over. The session already has its
+        // plugins' briefs from its earlier prompts.
+        let finish = Ask { name, prompt: Prompt::Text(CUT_OFF_PROMPT), schema: ask.schema, resume: Some(session) };
         let reply = self.call_once(step, &finish, &by, stem, minutes(HAND_OVER_MINUTES), false)?;
         let files = reply_files(&reply);
         let evidence = |id: Option<String>| Evidence { outcome: Some(&reply.outcome), files, session: id, by: Some(&by) };
@@ -1737,7 +1786,7 @@ impl Run<'_> {
         values.push(("question", question));
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let prompt = render(step.prompt.as_deref().unwrap_or(""), &pairs);
-        let ask = Ask { name: &step.name, prompt: &prompt, schema: step.schema.as_deref(), resume: None };
+        let ask = Ask { name: &step.name, prompt: Prompt::Text(&prompt), schema: step.schema.as_deref(), resume: None };
         let (report, _, by) = match self.ask::<ResearchReport>(index, step, &ask, |_| "replied".to_string())? {
             Ok(found) => found,
             Err(error) => return Ok(Outcome::Stop(error)),
@@ -1792,7 +1841,7 @@ impl Run<'_> {
         ]);
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let prompt = render(step.prompt.as_deref().unwrap_or(""), &pairs);
-        let ask = Ask { name: "summary", prompt: &prompt, schema: step.schema.as_deref(), resume: None };
+        let ask = Ask { name: "summary", prompt: Prompt::Text(&prompt), schema: step.schema.as_deref(), resume: None };
         match self.ask::<Summary>(index, step, &ask, |_| "replied".to_string())? {
             Ok((summary, _, _)) => {
                 std::fs::write(self.run_dir.join("summary.json"), serde_json::to_string_pretty(&summary)?)?;
@@ -1855,7 +1904,7 @@ impl Run<'_> {
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let prompt = render(step.prompt.as_deref().unwrap_or(""), &pairs);
 
-        let ask = Ask { name: &step.name, prompt: &prompt, schema: step.schema.as_deref(), resume: None };
+        let ask = Ask { name: &step.name, prompt: Prompt::Text(&prompt), schema: step.schema.as_deref(), resume: None };
         let (report, _, by) = match self.ask::<AcceptanceReport>(index, step, &ask, |_| "replied".to_string())? {
             Ok(found) => found,
             Err(error) => return Ok(Outcome::Stop(error)),
@@ -2088,11 +2137,11 @@ impl Run<'_> {
         // A flow change request turned down while the code went on. The
         // round after it says so once, so the developer doesn't ask again.
         let rejection = self.rejection.take();
-        let prompt = match feedback {
-            None => {
-                let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                render(step.prompt.as_deref().unwrap_or(""), &pairs)
-            }
+        let first = step.prompt.as_deref().unwrap_or("");
+        // The template, and what follows it unfilled in a fix round of a
+        // module with no fix prompt.
+        let (template, tail) = match feedback {
+            None => (first, String::new()),
             Some(feedback) => {
                 let state = match &self.head_sha {
                     Some(head) if *head == self.expected => format!("Your earlier work is committed as `{head}`. Build on it."),
@@ -2107,20 +2156,22 @@ impl Run<'_> {
                     // Untrusted text, such as a log, goes last.
                     ("feedback", with_rejection(&feedback.reason, rejection.as_deref())),
                 ]);
-                let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 match step.fix_prompt.as_deref() {
-                    Some(template) => render(template, &pairs),
-                    None => format!(
-                        "{}\n\n# Your earlier work did not pass, at the `{}` step\n\n{}\n\nFix it and reply again with the JSON object.",
-                        render(step.prompt.as_deref().unwrap_or(""), &pairs),
-                        feedback.from,
-                        with_rejection(&feedback.reason, rejection.as_deref())
+                    Some(template) => (template, String::new()),
+                    None => (
+                        first,
+                        format!(
+                            "\n\n# Your earlier work did not pass, at the `{}` step\n\n{}\n\nFix it and reply again with the JSON object.",
+                            feedback.from,
+                            with_rejection(&feedback.reason, rejection.as_deref())
+                        ),
                     ),
                 }
             }
         };
+        let prompt = |plugins: &[agent::Plugin]| format!("{}{tail}", render_for(template, plugins, &values));
         let resume = if feedback.is_some() { self.dev_session.clone() } else { None };
-        let ask = Ask { name: &step.name, prompt: &prompt, schema: step.schema.as_deref(), resume: resume.as_deref() };
+        let ask = Ask { name: &step.name, prompt: Prompt::ForPlugins(&prompt), schema: step.schema.as_deref(), resume: resume.as_deref() };
         let (report, session, by) = match self.ask::<DevReport>(index, step, &ask, |_| "replied".to_string())? {
             Ok(found) => found,
             Err(error) => return Ok(Outcome::Stop(error)),
@@ -2241,7 +2292,7 @@ impl Run<'_> {
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let prompt = render(step.ruling_prompt.as_deref().unwrap_or(""), &pairs);
 
-        let ask = Ask { name, prompt: &prompt, schema: step.ruling_schema.as_deref(), resume: None };
+        let ask = Ask { name, prompt: Prompt::Text(&prompt), schema: step.ruling_schema.as_deref(), resume: None };
         let (ruling, _, _) = match self.ask::<Ruling>(index, step, &ask, |r| r.decision.clone())? {
             Ok(found) => found,
             Err(error) => return Ok(Outcome::Stop(error)),
@@ -2739,7 +2790,7 @@ impl Run<'_> {
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let prompt = render(step.prompt.as_deref().unwrap_or(""), &pairs);
 
-        let ask = Ask { name: &step.name, prompt: &prompt, schema: step.schema.as_deref(), resume: None };
+        let ask = Ask { name: &step.name, prompt: Prompt::Text(&prompt), schema: step.schema.as_deref(), resume: None };
         let (verdict, _, by) = match self.ask::<Verdict>(index, step, &ask, |v| v.verdict.clone())? {
             Ok(found) => found,
             Err(error) => return Ok(Outcome::Stop(error)),
@@ -3140,10 +3191,9 @@ impl Run<'_> {
             ("conflicts", bullets(&conflict.files, true)),
             ("self_check", self.self_check_note()),
         ]);
-        let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let prompt = render(&template, &pairs);
+        let prompt = |plugins: &[agent::Plugin]| render_for(&template, plugins, &values);
         let session = self.dev_session.clone();
-        let ask = Ask { name: "conflict", prompt: &prompt, schema: step.schema.as_deref(), resume: session.as_deref() };
+        let ask = Ask { name: "conflict", prompt: Prompt::ForPlugins(&prompt), schema: step.schema.as_deref(), resume: session.as_deref() };
         let (report, session, by) = match self.ask_of::<DevReport>(index, &step, &ask, order, |_| "replied".to_string())? {
             Ok(found) => found,
             Err(error) => return self.unresolved(name, None, format!("the developer gave no usable answer: {error}")),
@@ -3461,7 +3511,7 @@ impl Run<'_> {
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let prompt = render(step.prompt.as_deref().unwrap_or(""), &pairs);
         self.store.set_stage(&self.repo, self.issue.number, "judgment", "running", None)?;
-        let ask = Ask { name: "judgment", prompt: &prompt, schema: step.schema.as_deref(), resume: None };
+        let ask = Ask { name: "judgment", prompt: Prompt::Text(&prompt), schema: step.schema.as_deref(), resume: None };
         let reply = self.ask::<judgment::Decision>(index, step, &ask, |d| d.action.clone())?.map(|(decision, _, _)| decision);
         let keep_flows = reply.as_ref().is_ok_and(|decision| decision.keep_flows);
         let (action, reason) = judgment::settle(reply, menu);
@@ -4669,6 +4719,34 @@ mod tests {
         let long = LastAttempt::new(2, "verify", &"x".repeat(5000), Some(("retry", "Short.")));
         assert_eq!(long.failure.chars().count(), BRIEF_FAILURE + 3);
         assert_eq!(long.reason.as_deref(), Some("Short."));
+    }
+
+    #[test]
+    fn the_developer_s_prompts_show_the_briefs_of_the_plugins_its_call_loads() {
+        let plugin = |name: &str, brief: Option<&str>| agent::Plugin { name: name.into(), dir: format!("/p/{name}").into(), brief: brief.map(str::to_string) };
+        let sp = plugin("sp", Some("Load `sp:debugging` with the Skill tool when a test fails.\n"));
+        let other = plugin("other", Some("  Use `other:plan` first.  "));
+        let plain = plugin("plain", None);
+        // A title that names the value is the issue's text, not a place for briefs.
+        let values = [("number", "7".to_string()), ("title", "Shows {{plugin_briefs}}".to_string()), ("conflicts", "- `a.swift`".to_string())];
+        // Each opens with its paragraphs, then the section, then its own first one.
+        for (file, opens, first) in [("prompt.md", "You are the developer", "# Issue #7: "), ("fix.md", "Your work on issue #7", "# What failed"), ("conflict.md", "While your work on issue #7", "# The conflicts")] {
+            let template = workflow::builtin("agent/dev", file).unwrap();
+            let shown = render_for(&template, &[sp.clone(), plain.clone(), other.clone()], &values);
+            let section = "# Skills in this session\n\nLoad `sp:debugging` with the Skill tool when a test fails.\n\nUse `other:plan` first.\n\n";
+            assert!(shown.starts_with(opens) && shown.contains(&format!(".\n\n{section}{first}")), "{file}: {shown}");
+            assert_eq!(shown.matches("# Skills in this session").count(), 1, "{file}");
+            // Without a brief there is no section, and no gap where it was.
+            let none = render_for(&template, &[], &values);
+            assert_eq!(render_for(&template, std::slice::from_ref(&plain), &values), none, "{file}");
+            assert!(!none.contains("Skills in this session") && !none.contains("\n\n\n"), "{file}: {none}");
+            assert!(none.contains(&format!(".\n\n{first}")), "{file}: {none}");
+            assert_eq!(none, shown.replace(section, ""), "{file}");
+            if file == "prompt.md" {
+                assert!(shown.contains("# Issue #7: Shows {{plugin_briefs}}\n") && none.contains("# Issue #7: Shows {{plugin_briefs}}\n"), "{shown}");
+            }
+        }
+        assert_eq!(plugin_briefs(&[plugin("blank", Some(" \n "))]), "");
     }
 
     #[test]
