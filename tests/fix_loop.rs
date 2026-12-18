@@ -4408,6 +4408,9 @@ fn a_claude_developer_s_plugins_load_in_every_call_of_its_session() {
     assert!(text.contains("develop: claude high (opus, anthropic) call, with plugins sp, attempt 1\n"), "{text}");
     let first = trial.stub("claude.args.1");
     assert!(first.contains(&format!("--plugin-dir {}", sp.display())) && !first.contains("--disable-slash-commands"), "{first}");
+    // A plugin written as its folder alone has no brief, so the prompt has no section for one.
+    let prompt = trial.stub("claude.prompt.1");
+    assert!(prompt.starts_with("You are the developer") && !prompt.contains("Skills in this session") && !prompt.contains("{{plugin_briefs}}"), "{prompt}");
     assert!(first.contains("\"deny\":[\"Skill(factory-x)\"]") && first.contains("\"skillOverrides\":{\"factory-x\":\"off\"}"), "{first}");
 
     // Meanwhile the entry is changed to another plugin. The session the
@@ -4495,6 +4498,48 @@ fn a_cut_off_call_never_sets_its_provider_aside() {
     assert_eq!(trial.who(), ["claude default opus", "claude default opus"], "{text}");
     let verdicts: Vec<String> = rows_of(&trial, "develop").iter().map(|row| row["verdict"].as_str().unwrap().to_string()).collect();
     assert_eq!(verdicts, ["invalid", "invalid"]);
+}
+
+#[test]
+fn a_resumed_developer_session_is_told_the_briefs_of_the_plugins_it_started_with() {
+    let roles = "  develop: [{ use: claude, tier: high, plugins: [sp] }]\n  review: [{ use: glm, tier: high, plugins: [sp] }]\n";
+    let trial = Trial::new("p-briefs", 1).with_providers(roles, ALL_PASSED);
+    let (sp, other) = (plugin_folder(&trial, "sp"), plugin_folder(&trial, "other"));
+    let file = trial.dir.join("home/providers.yaml");
+    let listed = fs::read_to_string(&file).unwrap();
+    let briefs = format!(
+        "plugins:\n  sp:\n    path: {}\n    brief: |\n      Load `sp:debugging` with the Skill tool when a test fails.\n      Load `sp:verify` before you hand over.\n  other:\n    path: {}\n    brief: Load `other:plan` first.\n",
+        sp.display(),
+        other.display()
+    );
+    fs::write(&file, format!("{briefs}{listed}")).unwrap();
+    let section = "# Skills in this session\n\nLoad `sp:debugging` with the Skill tool when a test fails.\nLoad `sp:verify` before you hand over.\n\n";
+
+    // The run is cut off before the first review, with the developer's session open.
+    let mark = trial.dir.join("stub/crash");
+    let cut = [("STUB_REVIEW", "changes-first-review"), ("FACTORY_TEST_CRASH_AT", "review"), ("FACTORY_TEST_CRASH_MARK", mark.to_str().unwrap())];
+    let (output, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(output.status.code(), Some(86), "the run should have been cut off: {text}");
+    let develop = trial.stub("claude.prompt.1");
+    assert!(develop.starts_with("You are the developer") && develop.contains(&format!("`.maestro/`.\n\n{section}# Issue #7: ")), "{develop}");
+    assert!(!develop.contains("other:plan"), "{develop}");
+
+    // Meanwhile the entry names another plugin, and sp's brief changes. The
+    // session goes on with the plugin it started with, and that brief.
+    let changed = fs::read_to_string(&file).unwrap().replace("develop: [{ use: claude, tier: high, plugins: [sp] }]", "develop: [{ use: claude, tier: high, plugins: [other] }]").replace("Load `sp:verify`", "Load `sp:changed`");
+    fs::write(&file, changed).unwrap();
+    let (_, text) = trial.factory(&["--no-pr"], &cut);
+    assert_eq!(trial.who(), ["claude default opus", "claude glm glm-big", "claude default opus"], "{text}");
+    assert!(text.contains("develop: claude high (opus, anthropic) call, with plugins sp, attempt 1, continuing its session"), "{text}");
+    let fix = trial.stub("claude.prompt.3");
+    assert!(fix.starts_with("Your work on issue #7 did not pass") && fix.contains(&format!("taken away from you.\n\n{section}# What failed")), "{fix}");
+    assert!(!fix.contains("other:plan") && !fix.contains("sp:changed"), "{fix}");
+    assert!(trial.stub("claude.args.3").contains("--resume stub-claude-1"));
+
+    // The reviewer loads sp too, but only the developer's prompts show a brief.
+    assert!(trial.stub("claude.args.2").contains(&format!("--plugin-dir {}", sp.display())));
+    let review = trial.stub("claude.prompt.2");
+    assert!(!review.contains("Skills in this session") && !review.contains("sp:"), "{review}");
 }
 
 #[test]

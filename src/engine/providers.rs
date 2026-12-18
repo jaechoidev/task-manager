@@ -11,14 +11,16 @@
 //!
 //! A role's entry run by the Claude program may also name plugins, folders
 //! listed under `plugins:` that each call of that entry loads. Codex takes
-//! its plugins from its own account, so its entries can't name any.
+//! its plugins from its own account, so its entries can't name any. A
+//! plugin may carry a brief, which the developer's prompts show to a call
+//! that loads it.
 
 use super::agent::{Plugin, Runner};
 use super::ledger::{self, Ledger};
 use super::qualify::{self, Checked};
 use super::workflow::Vendor;
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -57,6 +59,8 @@ providers:
 
 # Claude Code plugins a Claude role may load, by name. A role's entry
 # names them, as { use: claude, tier: high, plugins: [superpowers] }.
+# A plugin may also be { path: <folder>, brief: <text> }. The developer's
+# prompts then show the brief to each call that loads it.
 # plugins:
 #   superpowers: ~/.factory/plugins/superpowers
 
@@ -286,13 +290,75 @@ impl Choice {
     }
 }
 
+/// A Claude Code plugin under `plugins:`. The file writes it as its
+/// folder, or as `{ path: <folder>, brief: <text> }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginEntry {
+    /// The folder it loads from, as the file writes it. `~` is the home
+    /// directory.
+    pub path: String,
+    /// What the developer's prompts say about it to a call that loads it.
+    /// None when the file gives none, or an empty one.
+    pub brief: Option<String>,
+}
+
+impl PluginEntry {
+    /// The first line of its brief that has any text, for a person.
+    pub fn brief_first_line(&self) -> Option<String> {
+        self.brief.as_deref()?.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
+    }
+}
+
+impl<'de> Deserialize<'de> for PluginEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Detailed {
+            path: String,
+            #[serde(default)]
+            brief: Option<String>,
+        }
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = PluginEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a folder, or { path: <folder>, brief: <text> }")
+            }
+            fn visit_str<E: de::Error>(self, path: &str) -> Result<PluginEntry, E> {
+                Ok(PluginEntry { path: path.to_string(), brief: None })
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<PluginEntry, A::Error> {
+                let Detailed { path, brief } = Detailed::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                // An empty brief is the same as none.
+                Ok(PluginEntry { path, brief: brief.filter(|text| !text.trim().is_empty()) })
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl Serialize for PluginEntry {
+    /// As the file would write it: the folder alone when there is no brief.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Detailed<'a> {
+            path: &'a str,
+            brief: &'a str,
+        }
+        match &self.brief {
+            None => serializer.serialize_str(&self.path),
+            Some(brief) => Detailed { path: &self.path, brief }.serialize(serializer),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Providers {
-    /// Claude Code plugins, by name: the folder each loads from. `~` is
-    /// the home directory.
+    /// Claude Code plugins, by name: the folder each loads from, and what
+    /// the developer's prompts say about it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugins: BTreeMap<String, String>,
+    pub plugins: BTreeMap<String, PluginEntry>,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
     #[serde(default)]
@@ -316,7 +382,7 @@ impl Providers {
                 .iter()
                 .filter_map(|choice| {
                     let provider = self.providers.get(&choice.provider)?;
-                    let plugins = choice.plugins.iter().map(|name| self.plugins.get(name).map(|dir| Plugin { name: name.clone(), dir: expand(dir) })).collect::<Option<Vec<_>>>()?;
+                    let plugins = choice.plugins.iter().map(|name| self.plugins.get(name).map(|entry| Plugin { name: name.clone(), dir: expand(&entry.path), brief: entry.brief.clone() })).collect::<Option<Vec<_>>>()?;
                     Some(Candidate {
                         provider: choice.provider.clone(),
                         tier: choice.tier.clone(),
@@ -351,7 +417,7 @@ impl Providers {
     /// As `problems`, with `exists` saying whether a path is on disk.
     fn problems_seeing(&self, exists: &dyn Fn(&Path) -> bool) -> Vec<String> {
         let mut problems = Vec::new();
-        for (name, folder) in &self.plugins {
+        for (name, PluginEntry { path: folder, .. }) in &self.plugins {
             let dir = expand(folder);
             if !exists(&dir) {
                 problems.push(format!("plugin {name}: {folder} does not exist"));
@@ -436,6 +502,8 @@ pub struct PluginRow {
     pub path: String,
     /// Whether the folder holds a Claude Code plugin.
     pub found: bool,
+    /// The first line of its brief, or None when it has none.
+    pub brief_first_line: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -578,7 +646,11 @@ fn build(file: &Path, loaded: Option<&Providers>, checks: &qualify::Store, known
             (role.clone(), rows)
         })
         .collect();
-    let plugins = set.plugins.iter().map(|(name, path)| PluginRow { name: name.clone(), path: path.clone(), found: exists(&expand(path).join(PLUGIN_MANIFEST)) }).collect();
+    let plugins = set
+        .plugins
+        .iter()
+        .map(|(name, entry)| PluginRow { name: name.clone(), path: entry.path.clone(), found: exists(&expand(&entry.path).join(PLUGIN_MANIFEST)), brief_first_line: entry.brief_first_line() })
+        .collect();
     Report { file: file.display().to_string(), found: loaded.is_some(), providers, roles, problems, plugins }
 }
 
@@ -626,6 +698,10 @@ pub fn print(report: &Report) {
         println!("\nplugins, for Claude roles");
         for row in &report.plugins {
             println!("  {}  {}{}", row.name, row.path, if row.found { "" } else { " (NOT A PLUGIN)" });
+            match &row.brief_first_line {
+                Some(line) => println!("    brief: {line}"),
+                None => println!("    no brief"),
+            }
         }
     }
     println!("\nroles, in the order tried");
@@ -804,7 +880,7 @@ mod tests {
         assert_eq!(set.roles["develop"][0].plugins, ["superpowers"]);
         // Each call of that entry loads it. Another entry of the same tier does not.
         let develop = set.order("develop").unwrap();
-        assert_eq!(develop[0].runner.plugins, [Plugin { name: "superpowers".into(), dir: folder.clone() }]);
+        assert_eq!(develop[0].runner.plugins, [Plugin { name: "superpowers".into(), dir: folder.clone(), brief: None }]);
         assert!(set.order("review").unwrap()[0].runner.plugins.is_empty());
         // It survives a round trip.
         assert_eq!(parse(&crate::yaml::to_string(&set).unwrap()).unwrap(), set);
@@ -848,16 +924,76 @@ mod tests {
         assert!(parse("roles:\n  develop:\n    - { use: claude, tier: high, plugin: [sp] }\n").unwrap_err().contains("unknown field"));
     }
 
+    /// The superpowers entry the README gives, with its folder at `folder`.
+    fn with_brief(folder: &str) -> String {
+        with_plugin(folder).replace(
+            &format!("  superpowers: {folder}\n"),
+            &format!("  superpowers:\n    path: {folder}\n    brief: |\n      Superpowers skills are loaded in this session.\n      - `superpowers:systematic-debugging` whenever a test fails.\n"),
+        )
+    }
+
+    #[test]
+    fn a_plugin_is_a_folder_or_a_folder_with_a_brief() {
+        let fine = |path: &Path| path.starts_with("/p/sp");
+        // The folder alone, as before: no brief.
+        let plain = parse(&with_plugin("/p/sp")).unwrap();
+        assert_eq!(plain.plugins["superpowers"], PluginEntry { path: "/p/sp".into(), brief: None });
+        // A folder and a brief. Each call that loads it carries the brief.
+        let briefed = parse(&with_brief("/p/sp")).unwrap();
+        let brief = "Superpowers skills are loaded in this session.\n- `superpowers:systematic-debugging` whenever a test fails.\n";
+        assert_eq!(briefed.plugins["superpowers"], PluginEntry { path: "/p/sp".into(), brief: Some(brief.into()) });
+        assert!(briefed.problems_seeing(&fine).is_empty(), "{:?}", briefed.problems_seeing(&fine));
+        let develop = briefed.order("develop").unwrap();
+        assert_eq!(develop[0].runner.plugins, [Plugin { name: "superpowers".into(), dir: "/p/sp".into(), brief: Some(brief.into()) }]);
+        // Only the entries that name it: the reviewer's loads nothing.
+        assert!(briefed.order("review").unwrap()[0].runner.plugins.is_empty());
+        // Both forms survive a round trip, the plain one as a plain folder.
+        for set in [&plain, &briefed] {
+            let text = crate::yaml::to_string(set).unwrap();
+            assert_eq!(&parse(&text).unwrap(), set, "{text}");
+        }
+        assert!(crate::yaml::to_string(&plain).unwrap().contains("superpowers: /p/sp\n"));
+        // `{ path }` alone, or an empty brief, is the same as no brief.
+        for written in ["{ path: /p/sp }", "{ path: /p/sp, brief: \"\" }", "{ path: /p/sp, brief: \"  \" }", "{ path: /p/sp, brief: }"] {
+            let set = parse(&with_plugin(written)).unwrap();
+            assert_eq!(set.plugins["superpowers"], PluginEntry { path: "/p/sp".into(), brief: None }, "{written}");
+            assert!(set.order("develop").unwrap()[0].runner.plugins[0].brief.is_none());
+        }
+        // The path is checked as before, whichever form names it.
+        let missing = parse(&with_brief("/nowhere/sp")).unwrap();
+        assert_eq!(missing.problems_seeing(&fine), ["plugin superpowers: /nowhere/sp does not exist"]);
+        let not_a_plugin = parse(&with_brief("/q/empty")).unwrap();
+        assert_eq!(not_a_plugin.problems_seeing(&|path: &Path| path == Path::new("/q/empty")), ["plugin superpowers: /q/empty has no .claude-plugin/plugin.json, so it is not a Claude Code plugin"]);
+        // A misspelled key, or no path, is an error, as anywhere in the file.
+        let error = parse(&with_plugin("{ path: /p/sp, breif: hi }")).unwrap_err();
+        assert!(error.contains("unknown field `breif`"), "{error}");
+        let error = parse(&with_plugin("{ brief: hi }")).unwrap_err();
+        assert!(error.contains("missing field `path`"), "{error}");
+        let error = parse(&with_plugin("[/p/sp]")).unwrap_err();
+        assert!(error.contains("a folder, or { path: <folder>, brief: <text> }"), "{error}");
+    }
+
     #[test]
     fn the_report_names_each_plugin_and_who_loads_it() {
         let set = parse(&with_plugin("/p/sp")).unwrap();
         let report = build(&PathBuf::from("/home/providers.yaml"), Some(&set), &qualify::Store::new(), &Ledger::default(), 100, &|_| None, &|path| path.starts_with("/p/sp"));
-        assert_eq!(report.plugins, [PluginRow { name: "superpowers".into(), path: "/p/sp".into(), found: true }]);
+        assert_eq!(report.plugins, [PluginRow { name: "superpowers".into(), path: "/p/sp".into(), found: true, brief_first_line: None }]);
         assert_eq!((report.roles["develop"][0].plugins.as_slice(), report.roles["review"][0].plugins.as_slice()), (["superpowers".to_string()].as_slice(), [].as_slice()));
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!((&json["plugins"][0]["name"], &json["roles"]["develop"][0]["plugins"][0]), (&serde_json::Value::from("superpowers"), &serde_json::Value::from("superpowers")));
         assert_eq!(with_plugins(&report.roles["develop"][0].plugins), ", with plugins superpowers");
         assert_eq!(with_plugins(&[]), "");
+        // Whether a plugin has a brief, and its first line.
+        let briefed = parse(&with_brief("/p/sp")).unwrap();
+        let report = build(&PathBuf::from("/home/providers.yaml"), Some(&briefed), &qualify::Store::new(), &Ledger::default(), 100, &|_| None, &|path| path.starts_with("/p/sp"));
+        assert_eq!(report.plugins[0].brief_first_line.as_deref(), Some("Superpowers skills are loaded in this session."));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["plugins"][0]["brief_first_line"], "Superpowers skills are loaded in this session.");
+        assert_eq!((&json["plugins"][0]["path"], &json["plugins"][0]["found"]), (&serde_json::Value::from("/p/sp"), &serde_json::Value::Bool(true)));
+        let plain = serde_json::to_value(build(&PathBuf::from("/home/providers.yaml"), Some(&set), &qualify::Store::new(), &Ledger::default(), 100, &|_| None, &|_| true)).unwrap();
+        assert_eq!(plain["plugins"][0]["brief_first_line"], serde_json::Value::Null);
+        let lines = |brief: &str| PluginEntry { path: "/p".into(), brief: Some(brief.into()) }.brief_first_line();
+        assert_eq!(lines("\n  \n  First.\nSecond.\n").as_deref(), Some("First."));
         // A folder that is not a plugin is reported as such.
         let missing = build(&PathBuf::from("/home/providers.yaml"), Some(&set), &qualify::Store::new(), &Ledger::default(), 100, &|_| None, &|_| false);
         assert!(!missing.plugins[0].found && missing.problems.contains(&"plugin superpowers: /p/sp does not exist".to_string()), "{:?}", missing.problems);

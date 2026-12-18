@@ -6,6 +6,8 @@ Nobody answers questions during this call. Where a skill or a habit would ask a 
 
 This issue is for the {{device}} device. Its acceptance flows ({{acceptance_kind}}) are in `{{acceptance_dir}}`.
 
+{{plugin_briefs}}
+
 # Issue #{{number}}: {{title}}
 
 {{summary}}

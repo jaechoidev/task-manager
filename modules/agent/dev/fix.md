@@ -2,6 +2,8 @@ Your work on issue #{{number}} did not pass. You are still the developer for thi
 
 This is fix round {{round}} of {{max_rounds}}. When the rounds run out, the issue is taken away from you.
 
+{{plugin_briefs}}
+
 # What failed, at the `{{failed_step}}` step
 
 {{feedback}}

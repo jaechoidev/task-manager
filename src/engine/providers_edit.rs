@@ -394,6 +394,13 @@ mod tests {
         // Named, they are what the client says, none included.
         let cleared = Change { tiers: Vec::new(), roles: Some(BTreeMap::from([("develop".to_string(), vec![Entry { plugins: Some(Vec::new()), ..choice("glm", "high") }])])) };
         assert!(apply(&before, &cleared).unwrap().roles["develop"][0].plugins.is_empty());
+        // A plugin with a brief over several lines is left as it is.
+        let briefed = file.replace(&format!("  sp: {}\n", folder.display()), &format!("  sp:\n    path: {}\n    brief: |\n      Use `sp:debugging`.\n      roles: are not a key here.\n", folder.display()));
+        let with_brief = providers::parse(&briefed).unwrap();
+        assert_eq!(with_brief.plugins["sp"].brief.as_deref(), Some("Use `sp:debugging`.\nroles: are not a key here.\n"));
+        let text = rewrite(&briefed, &change, &apply(&with_brief, &change).unwrap()).unwrap();
+        assert!(text.contains("    brief: |\n      Use `sp:debugging`.\n      roles: are not a key here.\n") && text.contains("    - { use: glm, tier: high, plugins: [sp] }\n"), "{text}");
+        assert_eq!(providers::parse(&text).unwrap().plugins, with_brief.plugins);
         // A plugin on a Codex entry is refused like any other problem.
         let codex = Change { tiers: Vec::new(), roles: Some(BTreeMap::from([("develop".to_string(), vec![Entry { plugins: Some(vec!["sp".into()]), ..choice("chatgpt", "sol") }])])) };
         assert!(apply(&before, &codex).unwrap_err().join("\n").contains("takes its plugins from its own account"));

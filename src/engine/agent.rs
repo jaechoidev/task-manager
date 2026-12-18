@@ -78,6 +78,11 @@ impl Runner {
 pub struct Plugin {
     pub name: String,
     pub dir: PathBuf,
+    /// What the developer's prompts say about it, as the providers file
+    /// gave it when the call was chosen. A session keeps its plugins with
+    /// their briefs, so a round that continues it is told the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
 }
 
 pub struct Call<'a> {
@@ -1251,7 +1256,7 @@ mod tests {
     #[test]
     fn a_claude_call_with_plugins_loads_them_and_blocks_people_s_skills_by_name() {
         let dir = worktree_with_people_skills("with");
-        let plugins = vec![Plugin { name: "superpowers".into(), dir: "/plugins/superpowers".into() }, Plugin { name: "other".into(), dir: "/plugins/other".into() }];
+        let plugins = vec![Plugin { name: "superpowers".into(), dir: "/plugins/superpowers".into(), brief: Some("Use them.".into()) }, Plugin { name: "other".into(), dir: "/plugins/other".into(), brief: None }];
         let runner = Runner { plugins, ..Runner::of(Vendor::Claude, Some("m")) };
         assert_eq!(runner.plugin_names(), ["superpowers", "other"]);
         let call = Call { access: Access::ReadOnly, ..call_by(&runner, &dir) };

@@ -624,7 +624,7 @@ The build number is the upload time in UTC, as in `202612151430`. It only goes u
 | `GET /v1/usage` | Calls, tokens, usage limits hit and estimated cost, per vendor, over every run. `?repo=<owner>/<repo>` keeps one project's. `vendor` is an id and `name` is for people: `claude` is Claude, `chatgpt` is ChatGPT, with `codex` calls counted under it, and `glm` is Z.ai. Any other provider keeps its own name for both. Tokens are what each program counted for its own calls: all input, the cached part of it, and output. `cost_usd` is the estimate at API list prices, see [Prices](#prices). `unpriced_calls` counts the calls with no price, whose cost is not in it |
 | `GET /v1/usage/hours` | The same calls by the UTC hour they ended in, such as `2026-11-30T14`, per project and vendor: `hour`, `repo`, `vendor`, calls, tokens, `cost_usd` and `unpriced_calls`. Takes the same `?repo=` |
 | `POST /v1/quota/refresh` | Starts `factory providers refresh`, which reads every provider's plan again |
-| `GET /v1/providers` | What `factory providers` shows, as data: every provider and tier with what its check found, each job's list, the jobs a list can be given for, and the tiers being checked right now |
+| `GET /v1/providers` | What `factory providers` shows, as data: every provider and tier with what its check found, each job's list, the jobs a list can be given for, the plugins with their folders and the first line of each brief, and the tiers being checked right now |
 | `POST /v1/providers` | Changes `providers.yaml`: `{"tiers": [{"provider", "tier", "model"}], "roles": {"<job>": [{"use", "tier", "plugins"}]}, "check": true}`. `plugins` is optional: left out, an entry keeps the plugins it had. Refused with every reason when the result would not be consistent. With `check`, each tier whose model changed is checked at once |
 | `POST /v1/providers/check` | Starts `factory providers check` for `{"provider", "tier"}` |
 | `GET /v1/schedule` | What runs where: each running scheduler's places with what holds them, what waits and what for, what is parked until when, who holds each slot of each pool, who is out of quota, the lent Macs, and `here_paused`, whether this Mac's own simulators are paused for full runs. Each issue has `outside`, true for a running issue the scheduler did not start, such as `factory run` or `factory retry` typed by a person or a retry from this API |
@@ -908,6 +908,28 @@ Here a develop call on `claude highest` loads superpowers. The same tier in anot
 - **Codex takes its plugins from its account.** `codex exec` loads what its own login has. An entry run by `codex` (or `agy`) that names plugins is a problem in the file.
 - **Mistakes stop the run.** A name that is not under `plugins:`, a folder that does not exist or has no `.claude-plugin/plugin.json`, a plugin named twice on one entry, or plugins on an entry not run by `claude`. `factory providers` lists them, and a run refuses to start, as for any problem in the file.
 - **Where it shows.** `factory providers` lists the plugins and their folders, and adds `with plugins superpowers` to each role's entry that loads them. The run's log says `develop: claude highest (fable, anthropic) call, with plugins superpowers, attempt 1`. Each step in `requests.jsonl` that loaded plugins has `"plugins": ["superpowers"]`, `factory status` shows `develop [claude, with plugins superpowers]`, and `GET /v1/providers` (roles and `plugins`) and the steps of `GET /v1/issues/...` carry them in their JSON.
+
+#### A plugin's brief
+
+Loading a plugin does not make the developer use it. Superpowers' start hook tells the session about its skills, but the engine's own prompt is long and exact about what to do, and in five develop sessions on BLNK-Tracker-Water #150 the developer made no `Skill` call at all. So a plugin can carry a brief: a few lines the engine adds to the prompt of each developer call that loads the plugin. Write the plugin as `{ path, brief }` instead of its folder alone:
+
+```yaml
+plugins:
+  superpowers:
+    path: ~/.factory/plugins/superpowers
+    brief: |
+      Superpowers skills are loaded in this session. Load each one with the Skill tool at the moment it applies, and follow it:
+      - `superpowers:brainstorming` before you choose how to build the change. Nobody answers questions here, so weigh the options yourself and say what you chose in `notes`.
+      - `superpowers:systematic-debugging` whenever a self-check, a test or a flow fails, before you change code to fix it.
+      - `superpowers:test-driven-development` when you add or change behaviour a unit test can cover.
+      - `superpowers:verification-before-completion` before you hand over: run the checks that prove what you claim, and say in `notes` what you did not run.
+```
+
+- **Where it goes.** The `agent/dev` prompt, fix prompt and conflict prompt each have `{{plugin_briefs}}` on a line of its own, after their opening paragraphs. A call that loads plugins with a brief gets a section there, `# Skills in this session`, with each brief in the order the plugins load. A call whose plugins have none gets nothing there, not even the heading. A repository with its own copy of `agent/dev` gets the section only once it adds `{{plugin_briefs}}`.
+- **Only the developer, and only the calls that load it.** A develop call is told the briefs of the plugins its own entry names, and no others. Another job's entry may load the same plugin, but no other prompt has the section, so those calls get no brief. The brief above speaks of `notes`, which only the developer's reply has.
+- **A session keeps its briefs.** A fix round or a conflict round that continues the developer's session is told the briefs of the plugins that session started with, as they were then. A brief changed in the file since reaches the next new session, not this one. Like the plugins, they are saved with the run. The short turn a cut-off developer gets to hand over has no section, as its session was told already.
+- **Optional.** `brief` may be left out, and an empty one is the same as none. A plugin written as its folder alone has none, so a file from before reads as it did. The folder is checked as before, whichever way the plugin is written, and a key other than `path` and `brief` is a mistake in the file.
+- **Where it shows.** `factory providers` prints the first line of each plugin's brief under it, or `no brief`. Each plugin in `GET /v1/providers` has `brief_first_line`, null when it has none. What a call was told is in its `<call>.prompt.md` in the run's folder, as for any call.
 
 ### Usage limits
 
