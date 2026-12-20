@@ -131,6 +131,20 @@ struct Ruling {
     reason: String,
 }
 
+/// Older flows an accepted flow change request named: flows already on the
+/// base branch that are not the issue's own. The writer edits none of them.
+/// The developer's next round that commits may, and nothing else in
+/// `.maestro/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FlowEdit {
+    /// The flows, as repo paths. Once committed, those the developer changed.
+    files: Vec<String>,
+    /// Why the acceptance writer accepted.
+    reason: String,
+    /// The developer's commit that changed them. None while it still may.
+    commit: Option<String>,
+}
+
 /// What the acceptance stage left behind.
 #[derive(Clone, Serialize, Deserialize)]
 struct Acceptance {
@@ -618,6 +632,9 @@ struct Progress {
     dev_session: Option<String>,
     earlier_review: Option<Verdict>,
     ruling: Option<(Ruling, Option<String>)>,
+    /// Older flows an accepted request lets the developer edit, or that it did.
+    #[serde(default)]
+    flow_edit: Option<FlowEdit>,
     verify: Option<String>,
     review: Option<(String, Verdict)>,
     /// The follow-ups the reviews of this attempt found, and their issues.
@@ -817,6 +834,9 @@ struct Run<'a> {
     /// An accepted or rejected flow change request, with the commit of an
     /// accepted change.
     ruling: Option<(Ruling, Option<String>)>,
+    /// Older flows an accepted flow change request named. The developer's
+    /// next round that commits may edit them, and the record stays.
+    flow_edit: Option<FlowEdit>,
     /// Whether the developer's last pass changed and committed code. A
     /// rejected flow change request then leaves that code to be judged.
     dev_changed: bool,
@@ -899,6 +919,46 @@ fn with_rejection(reason: &str, rejection: Option<&str>) -> String {
         Some(rejection) => format!("{reason}\n\n{rejection}"),
         None => reason.to_string(),
     }
+}
+
+/// Paths as code, in one line.
+fn code_list(paths: &[String]) -> String {
+    paths.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ")
+}
+
+/// Older flows by name, as `the older flow `a`` or `the older flows `a`, `b``.
+fn older_named(files: &[String]) -> String {
+    let noun = if files.len() == 1 { "flow" } else { "flows" };
+    format!("the older {noun} {}", code_list(files))
+}
+
+/// The changed files in `.maestro/` the developer may not change: every one
+/// but the older flows in `open` that are still there. Those it may edit, an
+/// accepted flow change request said, but not delete.
+fn locked_flows(changed: &[String], open: &[String], there: &dyn Fn(&str) -> bool) -> Vec<String> {
+    changed.iter().filter(|f| f.starts_with(".maestro/") && !(open.contains(f) && there(f))).cloned().collect()
+}
+
+/// The developer prompt's rule on `.maestro/`, with the older flows in
+/// `open` that it may edit in this round.
+fn flow_rule(open: &[String]) -> String {
+    if open.is_empty() {
+        return "Never create or edit a file in `.maestro/`.".to_string();
+    }
+    format!(
+        "Never create or edit a file in `.maestro/`, apart from {}. The acceptance writer accepted your request, so make that change in this round, and only that. Keep every assertion: drop or weaken none, and delete no flow. Change nothing else in `.maestro/`.",
+        older_named(open)
+    )
+}
+
+/// What the developer is told after the acceptance writer accepted its
+/// request to change the older flows in `files`, with the writer's reason.
+fn older_flows_told(files: &[String], reason: &str) -> String {
+    format!(
+        "The acceptance writer accepted your flow change request. Its reason: {reason}\n\nThe request is about {}, not one of this issue's own flows, so the writer changed nothing. Make the change you asked for yourself, in this round, and only that. You may edit {} and no other file in `.maestro/`, even outside the scope. Keep every assertion: drop or weaken none, and delete no flow. The reviewer sees the change. Leave `flow_change_request` null unless another flow is wrong.",
+        older_named(files),
+        code_list(files)
+    )
 }
 
 fn bullets(items: &[String], code: bool) -> String {
@@ -1280,6 +1340,7 @@ impl Run<'_> {
             dev_session: self.dev_session.clone(),
             earlier_review: self.earlier_review.clone(),
             ruling: self.ruling.clone(),
+            flow_edit: self.flow_edit.clone(),
             verify: self.verify.clone(),
             review: self.review.clone(),
             follow_ups: self.follow_ups.clone(),
@@ -1364,6 +1425,7 @@ impl Run<'_> {
         self.dev_session = progress.dev_session;
         self.earlier_review = progress.earlier_review;
         self.ruling = progress.ruling;
+        self.flow_edit = progress.flow_edit;
         self.verify = progress.verify;
         self.review = progress.review;
         self.follow_ups = progress.follow_ups;
@@ -1673,6 +1735,20 @@ impl Run<'_> {
     /// adds, and those it keeps.
     fn flow_paths(&self, new: bool) -> Vec<String> {
         self.issue.marker.flows.iter().filter(|f| f.new == new).map(|f| flows::path_in(&self.device.folder, &f.file)).collect()
+    }
+
+    /// The older flows the developer may edit in this round, because an
+    /// accepted flow change request named them. None once a round committed.
+    fn open_flow_edits(&self) -> Vec<String> {
+        self.flow_edit.as_ref().filter(|edit| edit.commit.is_none()).map(|edit| edit.files.clone()).unwrap_or_default()
+    }
+
+    /// The older flows a flow change request names: flows on the base branch
+    /// the work last took in, other than the issue's `own`.
+    fn older_flows(&self, request: &str, own: &[String]) -> Vec<String> {
+        let base = git::git(&self.worktree, &["merge-base", &self.base_ref, "HEAD"]).unwrap_or_else(|_| self.base_sha.clone());
+        let on_base = |path: &String| git::git(&self.worktree, &["cat-file", "-t", &format!("{base}:{path}")]).is_ok_and(|kind| kind == "blob");
+        flows::named_in(request, &self.device.folder).into_iter().filter(|path| !own.contains(path) && on_base(path)).collect()
     }
 
     /// The flows a scoped verify round runs, as repo paths: the issue's new
@@ -2134,6 +2210,9 @@ impl Run<'_> {
     fn develop(&mut self, index: usize, step: &Step, feedback: Option<&Feedback>) -> Result<Outcome> {
         let mut values = self.issue_values();
         values.push(("self_check", self.self_check_note()));
+        // Older flows an accepted flow change request lets this round edit.
+        let open = self.open_flow_edits();
+        values.push(("flow_rule", flow_rule(&open)));
         // A flow change request turned down while the code went on. The
         // round after it says so once, so the developer doesn't ask again.
         let rejection = self.rejection.take();
@@ -2213,15 +2292,20 @@ impl Run<'_> {
             // Trying again would get the same answer, so a person decides.
             return self.gate("changes", Some(format!("the developer changed no files. Its notes: {}", report.notes)));
         }
-        let flows: Vec<&String> = changed.iter().filter(|f| f.starts_with(".maestro/")).collect();
+        let flows = locked_flows(&changed, &open, &|f| self.worktree.join(f).is_file());
         if !flows.is_empty() {
+            let leave = if open.is_empty() {
+                String::new()
+            } else {
+                format!(" In this round you may edit {}, as the acceptance writer accepted, but delete no flow.", older_named(&open))
+            };
             return self.rework(
                 "locked-flows",
-                format!("acceptance flows are locked, but your change touches {flows:?}. Undo that, and use flow_change_request if a flow is wrong.{earlier}"),
+                format!("acceptance flows are locked, but your change touches {flows:?}.{leave} Undo that, and use flow_change_request if a flow is wrong.{earlier}"),
             );
         }
         self.gate("locked-flows", None)?;
-        let outside = outside_scope(&changed, &self.issue.marker.scope);
+        let outside: Vec<String> = outside_scope(&changed, &self.issue.marker.scope).into_iter().filter(|f| !open.contains(f)).collect();
         if !outside.is_empty() {
             return self.rework(
                 "scope",
@@ -2229,7 +2313,18 @@ impl Run<'_> {
             );
         }
         self.gate("scope", None)?;
-        println!("  scope gate: {} file(s), all inside scope", changed.len());
+        // The older flows this round edited, held to what the writer's own
+        // changes are held to.
+        let edited: Vec<String> = changed.iter().filter(|f| open.contains(f)).cloned().collect();
+        if edited.is_empty() {
+            println!("  scope gate: {} file(s), all inside scope", changed.len());
+        } else {
+            println!("  scope gate: {} file(s), all inside scope but the older flows the acceptance writer let it edit: {}", changed.len(), edited.join(", "));
+            if let Some((gate, problem)) = self.flow_problems(&edited, &[])? {
+                return self.rework(gate, format!("{problem}{earlier}"));
+            }
+            self.gate("flow-ids", None)?;
+        }
         // Flows also use IDs that earlier issues made, on screens outside this
         // issue's scope, such as a tab bar. So an ID counts wherever the
         // app's code has it, as the acceptance step counts it. The flows
@@ -2261,6 +2356,11 @@ impl Run<'_> {
         self.head_sha = Some(head.clone());
         if first_commit {
             self.dev_subject = Some(subject.clone());
+        }
+        // The permission to edit older flows ends with this commit. What it
+        // changed is kept for the reviewer and the pull request.
+        if !open.is_empty() {
+            self.flow_edit = self.flow_edit.take().filter(|_| !edited.is_empty()).map(|edit| FlowEdit { files: edited, commit: Some(head.clone()), ..edit });
         }
         if let Some(feedback) = feedback {
             self.fixes.push(Fix { round: self.round, from: feedback.from.clone(), why: first_line(&feedback.reason), commit: head, subject });
@@ -2324,30 +2424,53 @@ impl Run<'_> {
             }
             "accept" => {
                 let allowed: Vec<String> = self.flow_paths(true).into_iter().chain(self.flow_paths(false)).collect();
+                // A flow already on the base branch that is not the issue's
+                // own is the developer's to change, in its next round. The
+                // writer changes only the issue's flows, if any.
+                let older = self.older_flows(request, &allowed);
                 let changed = git::changed_files(&self.worktree, &self.expected)?;
                 let extra: Vec<&String> = changed.iter().filter(|f| !allowed.contains(f)).collect();
-                if changed.is_empty() || !extra.is_empty() {
+                if (changed.is_empty() && older.is_empty()) || !extra.is_empty() {
+                    let older_note = if older.is_empty() { String::new() } else { format!(" The developer changes {}.", code_list(&older)) };
                     return self.gate(
                         "ruling-files",
-                        Some(format!("an accepted flow change must edit the issue's flows and nothing else. Changed: {changed:?}")),
+                        Some(format!("an accepted flow change must edit the issue's flows and nothing else.{older_note} Changed: {changed:?}")),
                     );
                 }
                 self.gate("ruling-files", None)?;
-                // Development is finished, so a changed flow may only use IDs
-                // that are in the code.
-                let present: Vec<String> = changed.iter().filter(|f| self.worktree.join(f).exists()).cloned().collect();
-                if let Some((gate, problem)) = self.flow_problems(&present, &[])? {
-                    return self.gate(gate, Some(problem));
+                let mut sha = None;
+                if !changed.is_empty() {
+                    // Development is finished, so a changed flow may only use
+                    // IDs that are in the code.
+                    let present: Vec<String> = changed.iter().filter(|f| self.worktree.join(f).exists()).cloned().collect();
+                    if let Some((gate, problem)) = self.flow_problems(&present, &[])? {
+                        return self.gate(gate, Some(problem));
+                    }
+                    self.gate("flow-ids", None)?;
+                    let subject = format!("test(acceptance): accept flow change for #{}", self.issue.number);
+                    let commit = git::commit_all(&self.worktree, &subject, ruling.reason.trim())?;
+                    println!("  committed {} \"{subject}\": {}", &commit[..commit.len().min(10)], changed.join(", "));
+                    self.store.set_head(&self.repo, self.issue.number, &commit)?;
+                    self.expected = commit.clone();
+                    self.head_sha = Some(commit.clone());
+                    sha = Some(commit);
                 }
-                self.gate("flow-ids", None)?;
-                let subject = format!("test(acceptance): accept flow change for #{}", self.issue.number);
-                let sha = git::commit_all(&self.worktree, &subject, ruling.reason.trim())?;
-                println!("  committed {} \"{subject}\": {}", &sha[..sha.len().min(10)], changed.join(", "));
-                self.store.set_head(&self.repo, self.issue.number, &sha)?;
-                self.expected = sha.clone();
-                self.head_sha = Some(sha.clone());
-                self.ruling = Some((ruling, Some(sha)));
-                Ok(Outcome::Pass)
+                let reason = ruling.reason.trim().to_string();
+                self.ruling = Some((ruling, sha));
+                if older.is_empty() {
+                    return Ok(Outcome::Pass);
+                }
+                // Each round runs them until a full run passes, as it runs
+                // the flows a full run failed.
+                for path in &older {
+                    if !self.carried.contains(path) {
+                        self.carried.push(path.clone());
+                    }
+                }
+                println!("  {name}: the developer may edit {} in its next round", older.join(", "));
+                let told = older_flows_told(&older, &reason);
+                self.flow_edit = Some(FlowEdit { files: older, reason, commit: None });
+                Ok(Outcome::Rework(told))
             }
             other => Ok(Outcome::Stop(format!("the acceptance writer returned an unknown decision '{other}'"))),
         }
@@ -2717,8 +2840,9 @@ impl Run<'_> {
 
     /// What the reviewer is told about the acceptance flows.
     fn acceptance_note(&self) -> String {
+        let older = self.older_flows_note();
         let Some(acceptance) = &self.acceptance else {
-            return "No acceptance flows were written in this run.".to_string();
+            return format!("No acceptance flows were written in this run.{older}");
         };
         let mut out = format!(
             "Written before development by {} and committed as `{}`: {}. The developer may not edit them.",
@@ -2736,7 +2860,22 @@ impl Run<'_> {
                 ruling.reason.trim()
             ));
         }
+        out.push_str(&older);
         out
+    }
+
+    /// What the reviewer is told about older flows the developer changed, as
+    /// an accepted flow change request let it. Empty when it changed none.
+    fn older_flows_note(&self) -> String {
+        let Some((edit, sha)) = self.flow_edit.as_ref().and_then(|edit| edit.commit.as_ref().map(|sha| (edit, sha))) else {
+            return String::new();
+        };
+        format!(
+            " The acceptance writer accepted the developer's request to change {}, already on `{}` and not this issue's own. The developer made the change in `{sha}`. The writer's reason: {} Check that the change keeps every assertion.",
+            older_named(&edit.files),
+            self.base,
+            edit.reason
+        )
     }
 
     fn review(&mut self, index: usize, step: &Step) -> Result<Outcome> {
@@ -3624,14 +3763,28 @@ impl Run<'_> {
         out.push_str("## Verification\n\n");
         out.push_str(&format!("- Commit verified: `{head}`\n"));
         out.push_str(&format!("- Device: {}, flows in `{}/`\n", self.device.name, self.device.folder));
-        out.push_str("- Scope gate: passed, every changed file is inside the issue's scope\n");
+        // Older flows the developer changed, as an accepted request let it.
+        let older = self.flow_edit.as_ref().and_then(|edit| edit.commit.as_ref().map(|sha| (edit, sha)));
+        match older {
+            None => out.push_str("- Scope gate: passed, every changed file is inside the issue's scope\n"),
+            Some(_) => out.push_str("- Scope gate: passed, every changed file is inside the issue's scope, apart from the flows under Locked flows\n"),
+        }
         if let Some(conflict) = self.conflict.as_ref().filter(|c| c.merged.is_some()) {
             let outside = outside_scope(&conflict.files, &self.issue.marker.scope);
             if !outside.is_empty() {
                 out.push_str(&format!("- Conflict round: the developer also resolved conflicts with `{}` in {}, outside the scope, and changed nothing else\n", self.base, outside.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
             }
         }
-        out.push_str("- Locked flows: the developer's change touches no file in `.maestro/`\n");
+        match older {
+            None => out.push_str("- Locked flows: the developer's change touches no file in `.maestro/`\n"),
+            Some((edit, sha)) => out.push_str(&format!(
+                "- Locked flows: the developer's change touches no file in `.maestro/` but {}, already on `{}`, which it changed in `{}` after the acceptance writer accepted its request: {}\n",
+                older_named(&edit.files),
+                self.base,
+                &sha[..sha.len().min(10)],
+                edit.reason
+            )),
+        }
         out.push_str(&format!("- `./verify.sh`, run by the engine on this commit: {}\n", self.verify.as_deref().unwrap_or("not run")));
         if let Some((vendor, verdict)) = &self.review {
             let shipped = match self.shipped.as_ref().filter(|_| self.shipped_on(&verdict.head_sha)) {
@@ -3984,6 +4137,7 @@ pub fn run(opts: &RunOptions) -> Result<bool> {
         dev_session: None,
         earlier_review: None,
         ruling: None,
+        flow_edit: None,
         dev_changed: false,
         can_rule: acceptance_step.is_some_and(|s| s.ruling_prompt.is_some()),
         rejection: None,
@@ -4747,6 +4901,65 @@ mod tests {
             }
         }
         assert_eq!(plugin_briefs(&[plugin("blank", Some(" \n "))]), "");
+    }
+
+    #[test]
+    fn only_the_older_flows_an_accepted_request_named_may_change() {
+        let paths = |list: &[&str]| list.iter().map(|path| path.to_string()).collect::<Vec<_>>();
+        let older = ".maestro/0.2.0_edit_screenshots.yaml";
+        let changed = paths(&["Sources/UI/Edit/EditView.swift", older, ".maestro/other.yaml"]);
+        let there = |_: &str| true;
+        // Without a leave, every flow is locked, as before.
+        assert_eq!(locked_flows(&changed, &[], &there), paths(&[older, ".maestro/other.yaml"]));
+        // With one, the flow it names may change, and no other.
+        let open = paths(&[older]);
+        assert_eq!(locked_flows(&changed, &open, &there), paths(&[".maestro/other.yaml"]));
+        // It may not go.
+        assert_eq!(locked_flows(&changed, &open, &|f| f != older), paths(&[older, ".maestro/other.yaml"]));
+
+        // The developer's rule says so, and is as before without one.
+        assert_eq!(flow_rule(&[]), "Never create or edit a file in `.maestro/`.");
+        let rule = flow_rule(&open);
+        assert!(rule.starts_with(&format!("Never create or edit a file in `.maestro/`, apart from the older flow `{older}`.")), "{rule}");
+        assert!(rule.contains("Keep every assertion: drop or weaken none, and delete no flow"), "{rule}");
+        assert!(flow_rule(&paths(&[older, ".maestro/b.yaml"])).contains(&format!("apart from the older flows `{older}`, `.maestro/b.yaml`.")));
+        let told = older_flows_told(&open, "Centering the card before tapping keeps every assertion.");
+        assert!(told.starts_with("The acceptance writer accepted your flow change request. Its reason: Centering the card"), "{told}");
+        assert!(told.contains(&format!("You may edit `{older}` and no other file in `.maestro/`, even outside the scope.")), "{told}");
+        // The built-in fix prompt has the rule where it said never to edit a flow.
+        let fix = workflow::builtin("agent/dev", "fix.md").unwrap();
+        assert!(fix.contains("\n- {{flow_rule}}\n") && !fix.contains("Never create or edit"), "{fix}");
+    }
+
+    #[test]
+    fn the_flow_ruling_rules_on_an_older_flow_and_keeps_its_assertions() {
+        // BLNK-Swipe #231's writer accepted, then found no flow it could
+        // change. #230's rejected for the same reason.
+        let brief = workflow::builtin("agent/acceptance", "ruling.md").unwrap();
+        assert!(brief.contains("That the list above leaves it out, or is empty, is no reason to reject."), "{brief}");
+        assert!(brief.contains("reject a change that drops or weakens any of its assertions"), "{brief}");
+        assert!(brief.contains("If you accept, edit nothing: the engine lets the developer make the change you accepted, in that file only, in its next round."), "{brief}");
+        // The issue's own flows go as before.
+        assert!(brief.contains("If you accept, change only files in the list above."), "{brief}");
+    }
+
+    #[test]
+    fn a_progress_file_keeps_the_leave_to_edit_an_older_flow() {
+        let mut value = json!({
+            "names": ["develop", "verify", "review", "full"], "index": 0, "used": {"local": 2, "github": 0, "syncs": 0}, "feedback": null,
+            "base_sha": "16ba0ba6d6", "expected": "3c862fe14c", "head_sha": "3c862fe14c", "acceptance": null, "red": null,
+            "ids": [], "fixes": [], "pr": null, "merged": false, "dev": null, "dev_vendor": "claude", "dev_subject": null,
+            "first_subject": null, "dev_session": null, "earlier_review": null, "ruling": null, "verify": null, "review": null
+        });
+        // A file from before has none.
+        let progress: Progress = serde_json::from_value(value.clone()).unwrap();
+        assert!(progress.flow_edit.is_none());
+        // A run cut off before the round that may edit the flow keeps the leave.
+        value["ruling"] = json!([{"decision": "accept", "reason": "r"}, null]);
+        value["flow_edit"] = json!({"files": [".maestro/0.2.0_edit_screenshots.yaml"], "reason": "r", "commit": null});
+        let progress: Progress = serde_json::from_value(value).unwrap();
+        let edit = FlowEdit { files: vec![".maestro/0.2.0_edit_screenshots.yaml".to_string()], reason: "r".to_string(), commit: None };
+        assert_eq!(progress.flow_edit, Some(edit));
     }
 
     #[test]

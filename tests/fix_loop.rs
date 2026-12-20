@@ -434,6 +434,28 @@ case "$STUB_DEV" in
     else
       echo "// meets the flow as written" >> Sources/A.swift
     fi ;;
+  asks-about-an-older-flow)
+    # As on BLNK-Swipe #231: the new layout puts a card under the tab bar,
+    # and an older flow on dev taps it without scrolling. The first pass
+    # changes the code and asks for a scroll in that flow. Once the writer
+    # accepted, the next pass makes that change and checks it. With
+    # STUB_OLDER=touches-another it also edits another flow, and the pass
+    # after takes that back. With STUB_OLDER=missing it names a flow dev
+    # doesn't have.
+    case "$n" in
+      1)
+        printf 'let a = 1\n' > Sources/A.swift
+        flow=.maestro/older.yaml
+        if [ "$STUB_OLDER" = missing ]; then flow=.maestro/missing.yaml; fi
+        request="\"$flow: scroll the card to the centre before the tap, as AGENTS.md asks\"" ;;
+      2)
+        echo "// FIXED" >> Sources/A.swift
+        printf '%s\n' '- scrollUntilVisible:' '    element:' '      text: "Card"' '    centerElement: true' >> .maestro/older.yaml
+        if [ "$STUB_OLDER" = touches-another ]; then echo '- launchApp' >> .maestro/other.yaml; fi
+        mcp-call "$STUB_DIR/codex.argv.$n" '{}' >> "$STUB_DIR/checks" ;;
+      *)
+        git checkout --quiet HEAD -- .maestro/other.yaml ;;
+    esac ;;
   self-checks)
     # Checks its work before it hands over, through the engine's MCP
     # server: the first try fails the check, and the fix passes it. Each
@@ -632,6 +654,9 @@ if grep -q "Rule on that request" "$STUB_DIR/claude.prompt.$n"; then
   if [ "$STUB_RULING" = accept ]; then
     printf '%s\n' '- assertVisible:' '    id: "a.b"' >> .maestro/a.yaml
     reply '{"decision":"accept","reason":"the flow asserted more than the criteria ask"}'
+  elif [ "$STUB_RULING" = accept-only ]; then
+    # Accepts a change to a flow that is not the issue's, and edits nothing.
+    reply '{"decision":"accept","reason":"Centering the card before the tap follows AGENTS.md and keeps every assertion."}'
   else
     reply '{"decision":"reject","reason":"the criteria require that assertion"}'
   fi
@@ -1691,6 +1716,90 @@ fn a_request_with_no_code_change_is_ruled_on_and_an_acceptance_edits_the_flow() 
         trial.commits(),
         vec!["test(acceptance): flows for #7", "feat(a): attempt 1", "test(acceptance): accept flow change for #7", "feat(a): attempt 3"]
     );
+}
+
+/// An issue with no flows of its own, whose scope leaves out `.maestro/`,
+/// as BLNK-Swipe #231's.
+const ISSUE_WITHOUT_FLOWS: &str = "<!-- factory:issue {\"v\":1,\"plan\":\"trial\",\"key\":\"a\",\"scope\":[\"Sources/\"],\"accept\":[\"A.swift carries the marker\"],\"flows\":[],\"accessibility_ids\":[]} -->\n\nRedraw the screen.\n";
+
+/// A trial of that issue in a scoped workflow with an acceptance writer,
+/// whose repository already has the flows `older.yaml` and `other.yaml`.
+fn older_flow_trial(name: &str) -> Trial {
+    let workflow = "workflow:\n  - acceptance: { module: agent/acceptance, vendor: claude }\n  - develop:    { module: agent/dev, vendor: codex }\n  - verify:     { module: check/verify-flows }\n  - review:     { module: agent/review, vendor: claude }\n  - full:       { module: check/verify-full }\non_fail:\n  verify: develop\n  review: develop\n  full: develop\n";
+    flows_trial(name, workflow, ISSUE_WITHOUT_FLOWS, &["older", "other"])
+}
+
+#[test]
+fn an_accepted_change_to_an_older_flow_is_the_developers_next_round() {
+    // It opens its pull request, with no github block to wait on.
+    let trial = older_flow_trial("older-flow");
+    let (output, text) = trial.factory(&[], &[("STUB_DEV", "asks-about-an-older-flow"), ("STUB_REVIEW", "approve"), ("STUB_RULING", "accept-only")]);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("passed after 1 fix round(s)"), "{text}");
+    assert_eq!(trial.stub("claude.roles"), "ruling\nreview");
+
+    // The writer was told an issue without flows is no reason to reject, and
+    // changed nothing. The gate let that pass.
+    let ruling = trial.stub("claude.prompt.1");
+    assert!(ruling.contains("## Flows you may change\n\nNone.") && ruling.contains("is no reason to reject"), "{ruling}");
+    assert!(rows_of(&trial, "ruling-files").iter().all(|row| row["verdict"] == "pass"), "{text}");
+    assert!(text.contains("flow-ruling: the developer may edit .maestro/older.yaml in its next round"), "{text}");
+
+    // The next round was told it may edit that flow, and only that one, and
+    // that every assertion stays.
+    let prompt = trial.stub("codex.prompt.2");
+    assert!(prompt.contains("accepted your flow change request") && prompt.contains("Centering the card before the tap"), "{prompt}");
+    assert!(prompt.contains("You may edit `.maestro/older.yaml` and no other file in `.maestro/`"), "{prompt}");
+    assert!(prompt.contains("- Never create or edit a file in `.maestro/`, apart from the older flow `.maestro/older.yaml`.") && prompt.contains("Keep every assertion"), "{prompt}");
+    assert!(!trial.stub("codex.prompt.1").contains("apart from the older flow"));
+
+    // Its self-check took the edited flow, and so did the round after.
+    let answers = checks(&trial);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let said = answer_text(&answers[0]);
+    assert!(said.starts_with("Self-check 1 of 3 passed") && said.contains("`./verify.sh --only '.maestro/older.yaml'` exited 0"), "{said}");
+    assert_eq!(stub_lines(&trial, "verify.args"), ["--only .maestro/older.yaml", "--only .maestro/older.yaml", ""], "{text}");
+
+    // The developer's commit holds the flow change, and the reviewer was told.
+    assert_eq!(trial.commits(), vec!["feat(a): attempt 1", "feat(a): attempt 2"]);
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert_eq!(trial.git(&worktree, &["log", "--format=%s", "origin/dev..HEAD", "--", ".maestro"]), "feat(a): attempt 2");
+    let review = trial.stub("claude.prompt.2");
+    assert!(review.contains("the older flow `.maestro/older.yaml`, already on `dev`") && review.contains("Check that the change keeps every assertion"), "{review}");
+    // So was the pull request.
+    let body = trial.json("pr.json")["body"].as_str().unwrap().to_string();
+    assert!(body.contains("- Scope gate: passed, every changed file is inside the issue's scope, apart from the flows under Locked flows\n"), "{body}");
+    assert!(body.contains("- Locked flows: the developer's change touches no file in `.maestro/` but the older flow `.maestro/older.yaml`, already on `dev`, which it changed in `"), "{body}");
+}
+
+#[test]
+fn an_accepted_change_to_an_older_flow_lets_no_other_flow_change() {
+    let trial = older_flow_trial("older-flow-other");
+    let env = [("STUB_DEV", "asks-about-an-older-flow"), ("STUB_REVIEW", "approve"), ("STUB_RULING", "accept-only"), ("STUB_OLDER", "touches-another")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(output.status.success(), "{text}");
+    // Neither the self-check nor the gate took the other flow.
+    let refused = answer_text(&checks(&trial)[0]).to_string();
+    assert!(refused.contains("acceptance flows are locked, but your change touches [\".maestro/other.yaml\"]"), "{refused}");
+    let prompt = trial.stub("codex.prompt.3");
+    assert!(prompt.contains("locked-flows gate") && prompt.contains("touches [\".maestro/other.yaml\"]"), "{prompt}");
+    assert!(prompt.contains("In this round you may edit the older flow `.maestro/older.yaml`"), "{prompt}");
+    // The leave held until the round that committed.
+    assert_eq!(trial.commits(), vec!["feat(a): attempt 1", "feat(a): attempt 3"]);
+    let worktree = trial.dir.join("home/worktrees/o__r/issue-7");
+    assert_eq!(trial.git(&worktree, &["diff", "--name-only", "origin/dev..HEAD", "--", ".maestro"]), ".maestro/older.yaml");
+}
+
+#[test]
+fn an_accepted_request_for_a_flow_the_base_lacks_changes_nothing() {
+    // Only a flow already on the base branch is an older flow. Otherwise
+    // the writer must edit the issue's flows, as before.
+    let trial = older_flow_trial("older-flow-missing");
+    let env = [("STUB_DEV", "asks-about-an-older-flow"), ("STUB_REVIEW", "approve"), ("STUB_RULING", "accept-only"), ("STUB_OLDER", "missing")];
+    let (output, text) = trial.factory(&["--no-pr"], &env);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("ruling-files gate: an accepted flow change must edit the issue's flows and nothing else. Changed: []"), "{text}");
+    assert_eq!(trial.stub("codex.count"), "1", "{text}");
 }
 
 /// An issue that adds `a.b` and whose flows also use `tabs.bar.home`, the

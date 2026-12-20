@@ -145,6 +145,32 @@ pub fn files_named(worktree: &Path, folder: &str, names: &[String]) -> (Vec<Stri
     (paths, unmatched)
 }
 
+/// The folder every Maestro flow is under.
+const MAESTRO: &str = ".maestro";
+
+/// The flow files a text such as a flow change request names, as repo paths,
+/// each once and in order: a path to a flow under `.maestro/`, or a flow's
+/// bare file name, taken as a file in `folder`. A path whose folders climb
+/// out of `.maestro/` or are hidden never counts.
+pub fn named_in(text: &str, folder: &str) -> Vec<String> {
+    let safe_folder = |part: &str| !part.is_empty() && !part.starts_with('.') && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let mut paths: Vec<String> = Vec::new();
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))) {
+        // A sentence may end right after a name.
+        let word = word.trim_start_matches("./").trim_end_matches('.');
+        let path = if word.contains('/') { word.to_string() } else { path_in(folder, word) };
+        let Some((dir, file)) = path.rsplit_once('/') else {
+            continue;
+        };
+        let mut folders = dir.split('/');
+        let inside = folders.next() == Some(MAESTRO) && folders.all(safe_folder);
+        if inside && safe_name(file) && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 /// `<part>.<part>[.<part>...]`, lowercase, words inside a part joined by `-`.
 pub fn valid_id(id: &str) -> bool {
     let parts: Vec<&str> = id.split('.').collect();
@@ -308,6 +334,24 @@ appId: com.example.todotrial
         assert_eq!(unmatched, vec!["a"]);
         assert_eq!(path_in(".maestro/ipad", "b.yaml"), ".maestro/ipad/b.yaml");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_names_flow_files_by_path_or_by_file_name() {
+        // As the developer asked on BLNK-Swipe #231, then a second flow by
+        // its name and an iPad flow, each once.
+        let request = "`.maestro/0.2.0_edit_screenshots.yaml`: before the `tapOn` for `edit.tools.row` with text \"Screenshots.*\", add a scroll. collect_0.2.1_edit_done.yaml may need the same, and so may ./.maestro/ipad/b.yml. Nothing else in .maestro/0.2.0_edit_screenshots.yaml.";
+        assert_eq!(
+            named_in(request, ".maestro"),
+            vec![".maestro/0.2.0_edit_screenshots.yaml", ".maestro/collect_0.2.1_edit_done.yaml", ".maestro/ipad/b.yml"]
+        );
+        // A bare name is a file in the device's folder.
+        assert_eq!(named_in("a.yaml: drop the last assertion", ".maestro/ipad"), vec![".maestro/ipad/a.yaml"]);
+        // Nothing outside .maestro/, nothing that climbs out of it or hides in
+        // it, and nothing that isn't a flow file.
+        let elsewhere = "Sources/A.yaml, .maestro/../verify.yaml, .maestro/.hidden/a.yaml, .maestro//a.yaml, AGENTS.md, edit.tools.row, .maestro/";
+        assert_eq!(named_in(elsewhere, ".maestro"), Vec::<String>::new());
+        assert_eq!(named_in("a.yaml", "UITests"), Vec::<String>::new());
     }
 
     #[test]
