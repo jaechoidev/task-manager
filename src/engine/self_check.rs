@@ -27,10 +27,11 @@
 //!
 //! A self-check runs only a change the engine would accept after the call:
 //! git history untouched, nothing in `.maestro/`, nothing outside the issue's
-//! scope. So it never runs a `verify.sh` the agent edited, unless the scope
-//! allows that edit and verify would run it as well. In a conflict round with
-//! the base branch the conflicted files may change, wherever they are, and
-//! nothing else may.
+//! scope, apart from the older flows an accepted flow change request lets the
+//! round edit. So it never runs a `verify.sh` the agent edited, unless the
+//! scope allows that edit and verify would run it as well. In a conflict
+//! round with the base branch the conflicted files may change, wherever they
+//! are, and nothing else may.
 //!
 //! The time a call waits on its self-checks is not its own: the engine works
 //! and the agent waits. So the clock of the call's limit stops from the
@@ -43,7 +44,7 @@ use super::proc;
 use super::providers::{Candidate, Cli};
 use super::util;
 use super::workflow::{Role, Step};
-use super::{first_line, git, last_line, minutes, outside_scope, seconds, slot_env, tail, Evidence, Run, COULD_NOT_RUN};
+use super::{code_list, first_line, git, last_line, locked_flows, minutes, outside_scope, seconds, slot_env, tail, Evidence, Run, COULD_NOT_RUN};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -453,10 +454,13 @@ impl Run<'_> {
                 flows.iter().map(|flow| format!("`{flow}`")).collect::<Vec<_>>().join(", ")
             )
         };
+        let open = self.open_flow_edits();
         let accepted = if self.conflict_left.is_some() {
-            "It checks only a change the engine would accept in this round: the conflicted files, and nothing else."
+            "It checks only a change the engine would accept in this round: the conflicted files, and nothing else.".to_string()
+        } else if open.is_empty() {
+            "It checks only a change the engine would accept: nothing in `.maestro/` and nothing outside the scope.".to_string()
         } else {
-            "It checks only a change the engine would accept: nothing in `.maestro/` and nothing outside the scope."
+            format!("It checks only a change the engine would accept: nothing in `.maestro/` but {}, and nothing else outside the scope.", code_list(&open))
         };
         format!(
             "Your sandbox can't build the app, run the unit tests or start a simulator. The engine can. Call the `self_check` tool, and the engine checks your work as it is now, outside your sandbox: it runs `{command}` on one of this Mac's simulators, which builds the app, runs the unit tests, then runs the flows. It answers in the same call, after some minutes, with how it went and the end of its output.\n\n{which}\n- You may ask at most {MAX_SELF_CHECKS_PER_CALL} times in this call. A request that finds no free simulator doesn't count: try again later, or hand over.\n- {accepted}\n\nIf you changed code or tests, ask for a self-check before you hand over, so a broken build, a failing test or a failing flow is caught now and not in a later round. Fix what it finds. Set `verify_ran` to what your last self-check said, `passed` or `failed`, or to `not_run` if you asked for none. The engine runs verify again after you finish, and that run is the one that counts."
@@ -637,11 +641,13 @@ impl Run<'_> {
             return Ok(None);
         }
         let changed = git::changed_now(&self.worktree, &self.expected)?;
-        let flows: Vec<&String> = changed.iter().filter(|f| f.starts_with(".maestro/")).collect();
+        // Older flows an accepted flow change request lets this round edit.
+        let open = self.open_flow_edits();
+        let flows = locked_flows(&changed, &open, &|f| self.worktree.join(f).is_file());
         if !flows.is_empty() {
             return Ok(Some(format!("acceptance flows are locked, but your change touches {flows:?}")));
         }
-        let outside = outside_scope(&changed, &self.issue.marker.scope);
+        let outside: Vec<String> = outside_scope(&changed, &self.issue.marker.scope).into_iter().filter(|f| !open.contains(f)).collect();
         if !outside.is_empty() {
             return Ok(Some(format!("you changed files outside the issue's scope: {}", outside.join(", "))));
         }

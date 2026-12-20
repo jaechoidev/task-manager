@@ -34,6 +34,7 @@ The current directory holds the developer's work at commit `{{head_sha}}`. Read 
 - Reject when the flow is right and the code should change to meet it. Then edit nothing.
 - The acceptance criteria decide. Do not weaken a flow to make the developer's code pass.
 - If you accept, change only files in the list above. Plain Maestro commands only, as before.
+- The request may be about an older flow: one already on the base branch and not in the list above, such as a flow this issue's change broke. Rule on it all the same. That the list above leaves it out, or is empty, is no reason to reject. An older flow checks what an earlier issue required, so reject a change that drops or weakens any of its assertions. A change to how the flow gets there, such as a scroll before a tap, may be accepted, and so may a change to what an assertion expects where this issue's criteria require the app to change. If you accept, edit nothing: the engine lets the developer make the change you accepted, in that file only, in its next round. Say in `reason` what the change is.
 - Development is finished, so a changed flow may only use accessibility IDs that are already in the code.
 - Do not edit any other file, and do not run git commands that change anything. The engine commits an accepted change.
 
