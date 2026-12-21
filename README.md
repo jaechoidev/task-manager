@@ -826,6 +826,7 @@ price_aliases:
 - **Which price a call gets:** that of the model that answered it, when it is listed. Otherwise the name the engine started the program with, when that is a listed model. Otherwise that name through `price_aliases`. A call with none of these has no price, and counts in `unpriced_calls`.
 - **Alias keys** are `<vendor>/<name it was started with>`, with the vendor as the engine stored it, such as `codex/...` or `glm/haiku`. A call stored as `codex` needs a `codex/...` key, even though it counts under `chatgpt`.
 - **Claude's estimates run low.** Writing to a cache costs more than plain input, but a call's counts don't tell the writes apart, so they count as plain input.
+- **The engine's own table** has Claude Opus 5.5, Fable 5.2, Sonnet 5.5 and Haiku 5.5, Z.ai's GLM-5.3 and GLM-5.3 Flash, and OpenAI's gpt-6.1-sol, gpt-6.2-sol, gpt-6.2-astra and gpt-6.3-astra, at each vendor's standard tier. gpt-6.3-astra costs $8 per million input tokens, $0.40 cached and $40 output, the price for prompts up to 272K input tokens.
 
 ### Picking up an interrupted run
 
