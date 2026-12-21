@@ -737,6 +737,15 @@ fi
 # Each call leaves its arguments as one line of verify.args, and the
 # simulator slots it holds as one line of verify.slots.
 echo "$*" >> "$STUB_DIR/verify.args"
+# With STUB_VERIFY=hang, it works until it is stopped, with a child of its
+# own in its process group, as Maestro is under verify.sh.
+if [ "$STUB_VERIFY" = "hang" ]; then
+  sleep 300 &
+  echo "$$ $!" > "$STUB_DIR/verify-hang.pids"
+  touch "$STUB_DIR/verify-hang.ready"
+  wait
+  exit 1
+fi
 # With STUB_CHECK_SLEEP, a run of no flows, as a self-check asks for, takes
 # that many seconds.
 if [ "$1" = "--only" ] && [ $# -eq 1 ] && [ -n "$STUB_CHECK_SLEEP" ]; then sleep "$STUB_CHECK_SLEEP"; fi
@@ -5182,6 +5191,49 @@ fn stop_ends_a_running_issue_and_run_picks_it_up_where_it_stopped() {
     assert!(text.contains("resuming run") && text.contains("at 'develop'"), "{text}");
     assert_eq!(trial.commits(), vec!["feat(a): attempt 2"]);
     assert!(!trial.dir.join("home/worktrees/o__r/issue-7/Sources/Half.swift").exists());
+}
+
+/// The processes a stand-in's pid file names that are still at work after
+/// 15 seconds. They are killed then, so a failing test leaves none running.
+fn all_end(trial: &Trial, file: &str) -> Vec<String> {
+    let pids: Vec<String> = trial.stub(file).split_whitespace().map(str::to_string).collect();
+    assert!(!pids.is_empty(), "{file} names no process");
+    for _ in 0..150 {
+        if !pids.iter().any(|pid| running(pid)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let left: Vec<String> = pids.into_iter().filter(|pid| running(pid)).collect();
+    for pid in &left {
+        let _ = Command::new("kill").args(["-KILL", pid]).status();
+    }
+    left
+}
+
+#[test]
+fn a_run_killed_by_a_service_restart_leaves_no_check_running() {
+    // launchd ends the service's process group with SIGTERM: the run, not
+    // the check in a group of its own, as on 2026-12-20.
+    let trial = Trial::new("killed-check", 3);
+    let mut run = trial.spawn_run(&[("STUB_DEV", "never-breaks"), ("STUB_REVIEW", "approve"), ("STUB_VERIFY", "hang")]);
+    trial.wait_for("verify-hang.ready");
+    assert!(Command::new("kill").args(["-TERM", &run.0.id().to_string()]).status().unwrap().success());
+    assert!(!ended(&mut run).success());
+    let left = all_end(&trial, "verify-hang.pids");
+    assert!(left.is_empty(), "verify.sh or its child outlived the run: {left:?}\n{}", trial.stub("run.log"));
+}
+
+#[test]
+fn a_run_killed_outright_leaves_no_agent_running() {
+    let trial = Trial::new("killed-agent", 3);
+    let mut run = trial.spawn_run(&[("STUB_DEV", "hang"), ("STUB_REVIEW", "approve")]);
+    trial.wait_for("hang.ready");
+    // SIGKILL: nothing in the run gets to clean up.
+    let _ = run.0.kill();
+    assert!(!ended(&mut run).success());
+    let left = all_end(&trial, "hang.pids");
+    assert!(left.is_empty(), "the agent or its child outlived the run: {left:?}\n{}", trial.stub("run.log"));
 }
 
 #[test]

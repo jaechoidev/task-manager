@@ -479,6 +479,10 @@ Without a `judgment` block, a stuck issue goes straight to a person. `factory bl
 
 `factory stop` ends an issue that is running: its run, and every process the run started, such as the agent at work or Maestro under `verify.sh`. The issue keeps its worktree, branch and pull request, and waits for a person with the `blocked` label, so no scheduler picks it up. `factory run` picks it up at the step it stopped at, and `factory retry` starts it over. A parked issue can be stopped too, so it doesn't continue by itself.
 
+### When a run dies
+
+A run that dies takes its agent and its check with it. Each agent call and each check, such as `./verify.sh` with the flows runner and Maestro under it, runs in a process group of its own, so its timeout can end all of it. That also keeps it out of reach of what ends the run itself: launchd ending the service's group when it restarts, a Ctrl-C, a SIGKILL or a crash. So next to each one the run starts a keeper, a small `sh` in a group of its own that reads a pipe only the run holds open. However the run dies, the system closes that pipe, and the keeper ends the group: TERM, then KILL for whatever is left after 5 seconds. When a check ends while its run lives, the run tells its keeper so, and the keeper leaves the group as it was. Without this, a `verify.sh` cut off by a service restart went on driving its simulator for 15 minutes, while the resumed run and another issue's full run used the simulators too.
+
 ### Keeping the flows
 
 A new attempt the judgment starts with `retry`, `switch-vendor` or `research` keeps the earlier attempt's acceptance flows instead of having them written again, unless one of these holds:
@@ -741,7 +745,7 @@ factory service uninstall
 - **It needs a registered project.** `install` refuses when `factory project list` is empty. Projects added or removed later need no new install: the scheduler and the API read the list again at each look. A project removed while its issues run lets them finish and starts nothing new of it.
 - **To change how it runs,** run `install` again with other flags. It stops what is loaded and starts the new settings. It waits up to 10 seconds for launchd to finish removing each old agent, offers the new file up to five times, and tries both agents even when one is refused. It says the API runs only once `/v1/health` answers with the agent's own process id, which it waits up to 10 seconds for. When an agent is not loaded, or another process answers on the API's address, it says which and exits 1.
 - **The agents run the program where it was when `install` ran.** Building again replaces that file, and an agent picks the new build up the next time it starts.
-- **`uninstall` cuts off issues at work.** They pick up at the step they were on the next time they are run.
+- **`uninstall` cuts off issues at work.** They pick up at the step they were on the next time they are run. So does `install` run again. Their agents and checks end with them: see [When a run dies](#when-a-run-dies).
 - **Don't also start `factory serve` by hand** on the same address. The second one can't listen. `install` and `status` name the process that holds it.
 
 ### What a machine can run at once
