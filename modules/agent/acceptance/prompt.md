@@ -54,11 +54,11 @@ The feature does not exist yet. Read the current code to see what the screens lo
 - Find the app's own elements by `id`, using only the IDs listed for this issue, IDs already in the app's source code, or IDs you list in `added_ids`. Write each as a literal string, such as `id: "home.screen.title"`: never a regular expression, never a variable such as `${maestro.copiedText}`.
 - Find elements the system draws by their exact visible `text`, anchored, such as `text: "^Days$"`. They can't carry the app's IDs. These are navigation titles, the system Back button, alerts and their buttons, tab bar items, swipe action buttons and picker rows.
 - Find content the flow typed itself by `text` too.
-- Cover every acceptance criterion with at least one assertion. Say in a comment which criterion each part covers.
+- Cover every acceptance criterion with at least one assertion. Write no comments in a flow. Name the criteria each flow covers in `summary` instead.
 - Each new flow must fail on the app as it is now. A flow that already passes tests nothing new, and the run fails.
 - Assert behavior, not layout or wording. Leave the developer free on anything the criteria do not fix.
 - Wait for what is on screen, not for time. Use `assertVisible`, or `extendedWaitUntil` with a `visible` or `notVisible` condition, instead of relying on timing or a fixed sleep.
-- When a step must happen inside a time window the app sets, such as tapping Undo within its 4 seconds, say so in a comment above that step. Keep the steps between the event and that step as few as possible. Maestro waits up to 3 seconds after each tap for animations to end, so two taps after an animation can already use most of a 4 second window. A screen that keeps animating, such as one with a new glass effect, makes each of those waits last the full 3 seconds.
+- When a step must happen inside a time window the app sets, such as tapping Undo within its 4 seconds, say so in `notes`, naming the flow and the step. Keep the steps between the event and that step as few as possible. Maestro waits up to 3 seconds after each tap for animations to end, so two taps after an animation can already use most of a 4 second window. A screen that keeps animating, such as one with a new glass effect, makes each of those waits last the full 3 seconds.
 - Plain Maestro commands only. No AI commands (`assertWithAI`, `assertNoDefectsWithAI`, `extractTextWithAI`), no `runScript`, no `evalScript`.
 - Keep flows short. One flow per file.
 - Check each file with `maestro check-syntax <file>` if you can run it.
