@@ -801,6 +801,12 @@ fi
 round_report() {
   mkdir -p build/verify
   printf '%s\n' "<testsuites><testsuite name=\"Test Suite\"><testcase id=\"$1\" name=\"$1\" classname=\"$1\" time=\"1.0\" status=\"ERROR\"><failure>Element not found</failure></testcase></testsuite></testsuites>" > build/verify/report.xml
+  # What Maestro leaves for the flow that failed, under the debug output.
+  run="build/verify/debug/.maestro/tests/$(date +%Y-%m-%d_%H%M%S)-$$"
+  mkdir -p "$run/$1/logs" "$run/$1/screenshots"
+  echo "the whole run" > "$run/maestro.log"
+  echo "$1: Element not found" > "$run/$1/logs/maestro.log"
+  echo "png" > "$run/$1/screenshots/step-2-tap.png"
   echo "flows: failed"
   exit 1
 }
@@ -2394,29 +2400,46 @@ if [ "$1" = "--version" ]; then
   echo 2.12.1
   exit 0
 fi
-out=""; flows=""; device=""
+out=""; flows=""; device=""; debug=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --output) out="$2"; shift 2 ;;
     --device) device="$2"; shift 2 ;;
-    --debug-output|--format) shift 2 ;;
+    --debug-output) debug="$2"; shift 2 ;;
+    --format) shift 2 ;;
     test) shift ;;
     *) flows="$flows $1"; shift ;;
   esac
 done
+# A folder for each flow under the debug output, as Maestro leaves.
+if [ -n "$debug" ]; then
+  for f in $flows; do
+    stem=$(basename "$f" .yaml)
+    mkdir -p "$debug/.maestro/tests/2026-12-20_201304/$stem/logs"
+    echo "$stem on $device" > "$debug/.maestro/tests/2026-12-20_201304/$stem/logs/maestro.log"
+  done
+fi
 # With STUB_NO_REPORT naming a device, its first run dies with no report.
 if [ -n "$STUB_NO_REPORT" ] && [ "$device" = "$STUB_NO_REPORT" ] && [ ! -f "$STUB_DIR/maestro.lost" ]; then
   touch "$STUB_DIR/maestro.lost"
   exit 1
 fi
+# With STUB_MAESTRO_FLAKY naming a flow, it fails the first time it runs.
+code=0
 {
   echo '<testsuites><testsuite name="Test Suite">'
   for f in $flows; do
     stem=$(basename "$f" .yaml)
-    echo "<testcase id=\"$stem\" name=\"$stem\" file=\"$f\" time=\"1.0\" status=\"SUCCESS\"/>"
+    status=SUCCESS
+    if [ "$stem" = "$STUB_MAESTRO_FLAKY" ] && [ ! -f "$STUB_DIR/maestro.flaky" ]; then
+      touch "$STUB_DIR/maestro.flaky"
+      status=ERROR; code=1
+    fi
+    echo "<testcase id=\"$stem\" name=\"$stem\" file=\"$f\" time=\"1.0\" status=\"$status\"/>"
   done
   echo '</testsuite></testsuites>'
 } > "$out"
+exit $code
 "#;
 
 #[test]
@@ -5423,6 +5446,68 @@ fn a_round_whose_flow_fails_once_passes_on_its_rerun() {
     assert!(trial.stub("claude.prompt.1").contains("verify: a failed, then passed on a rerun (flaky)"), "{text}");
     let body = trial.json("pr.json")["body"].as_str().unwrap_or_default().to_string();
     assert!(body.contains("- Flaky flow in pass 1: verify: a failed, then passed on a rerun (flaky)"), "{body}");
+}
+
+/// The one folder of `failed-flows` in issue 7's run folder.
+fn kept_failed(trial: &Trial) -> Vec<PathBuf> {
+    let kept = run_folder(trial).join("failed-flows");
+    let mut found: Vec<PathBuf> = fs::read_dir(&kept).map(|dir| dir.flatten().map(|entry| entry.path()).collect()).unwrap_or_default();
+    found.sort();
+    found
+}
+
+#[test]
+fn what_maestro_left_for_a_flaky_round_flow_outlives_the_worktree() {
+    let trial = flows_trial("round-flaky-kept", &queued_workflow(), ISSUE_KEEPING_A_FLOW, &["a", "b"]);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green"), ("STUB_ROUND_FLAKY", "a")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("  verify: a failed, then passed on a rerun (flaky)"), "{text}");
+    // The issue merged, and its worktree is gone with Maestro's output in it.
+    assert!(!trial.dir.join("home/worktrees/o__r/issue-7").exists(), "{text}");
+    // The run's folder kept the first try's, where the flow failed, on the
+    // round's simulator. The second try passed, so nothing of it is kept.
+    let kept = kept_failed(&trial);
+    assert_eq!(kept.len(), 1, "{kept:?}\n{text}");
+    let batch = &kept[0];
+    assert!(batch.file_name().unwrap().to_string_lossy().ends_with("-verify"), "{kept:?}");
+    assert!(batch.join("sim-1/a/logs/maestro.log").is_file() && batch.join("sim-1/a/screenshots/step-2-tap.png").is_file() && batch.join("sim-1/maestro.log").is_file(), "{text}");
+    // The run's log and the step's flows summary log say where.
+    let line = format!("verify: kept Maestro's output of 1 failed flow attempt in {} (", batch.display());
+    assert!(text.contains(&format!("  {line}")), "{text}");
+    let summary = run_folder(&trial).join(format!("{}.flows.log", batch.file_name().unwrap().to_string_lossy()));
+    assert!(fs::read_to_string(&summary).unwrap_or_default().contains(&line), "{}", summary.display());
+}
+
+#[test]
+fn a_round_that_fails_without_a_new_report_keeps_nothing() {
+    // The developer's code doesn't build the first time: no report, and
+    // nothing of Maestro's is that round's.
+    let trial = full_run_trial("round-no-report");
+    let (output, text) = trial.run("fix-on-second", "approve");
+    assert!(output.status.success(), "{text}");
+    assert!(kept_failed(&trial).is_empty(), "{text}");
+    assert!(!text.contains("kept Maestro's output") && !text.contains("Maestro left no output"), "{text}");
+}
+
+#[test]
+fn a_full_run_keeps_what_maestro_left_for_its_flaky_flow() {
+    let trial = flows_trial("flows-runner-kept", &queued_workflow(), ISSUE_BODY, &["a", "b"]);
+    executable(&trial.dir.join("bin/maestro"), MAESTRO);
+    let env = [("STUB_DEV", "right-first-time"), ("STUB_REVIEW", "approve"), ("STUB_GITHUB", "green"), ("STUB_FULL", "runner"), ("STUB_MAESTRO_FLAKY", "b")];
+    let (output, text) = trial.factory(&[], &env);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("  full: b failed, then passed on a rerun (flaky)"), "{text}");
+    assert!(!trial.dir.join("home/worktrees/o__r/issue-7").exists(), "{text}");
+    // The runner kept the first try's output, and the engine added nothing of its own.
+    let kept = kept_failed(&trial);
+    assert_eq!(kept.len(), 1, "{kept:?}\n{text}");
+    let batch = &kept[0];
+    assert!(batch.file_name().unwrap().to_string_lossy().ends_with("-full"), "{kept:?}");
+    let place = fs::read_dir(batch).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().to_string()).find(|name| name.starts_with("sim-")).expect("a simulator's folder");
+    assert!(batch.join(&place).join("b/logs/maestro.log").is_file(), "{text}");
+    assert!(!batch.join(&place).join("a").exists(), "{text}");
+    assert!(text.contains(&format!("  full: kept Maestro's output of 1 failed flow attempt in {} (", batch.display())), "{text}");
 }
 
 /// An issue that adds the flow `a.yaml` and keeps `b.yaml`, which the

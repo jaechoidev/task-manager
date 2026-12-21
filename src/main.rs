@@ -475,6 +475,10 @@ enum FlowsCommand {
         /// A file to append the summary line to
         #[arg(long)]
         summary: Option<PathBuf>,
+        /// Where to copy what Maestro left for each failed flow attempt. The
+        /// folder it is in holds every check's, at most 200 MB in all
+        #[arg(long)]
+        keep_failed: Option<PathBuf>,
         /// Flow files, or directories of them
         #[arg(required = true)]
         flows: Vec<String>,
@@ -738,8 +742,8 @@ fn run() -> Result<bool> {
             Ok(repo::passed(&checks))
         }
 
-        Top::Flows { command: FlowsCommand::Run { app, devices, report, debug_output, repo, issue, step, summary, flows } } => {
-            engine::shards::run_flows(&engine::shards::RunFlows { app, devices, report, debug_output, repo, issue, step, summary, flows })
+        Top::Flows { command: FlowsCommand::Run { app, devices, report, debug_output, repo, issue, step, summary, keep_failed, flows } } => {
+            engine::shards::run_flows(&engine::shards::RunFlows { app, devices, report, debug_output, repo, issue, step, summary, keep_failed, flows })
         }
         Top::Skills { command: SkillsCommand::Check { repo } } => {
             let (branch, drift) = skills::status(&repo)?;

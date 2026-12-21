@@ -12,6 +12,7 @@ pub mod capacity;
 pub mod checkout;
 pub mod config;
 pub mod editing;
+pub mod failed_flows;
 pub mod flows;
 pub mod follow_ups;
 pub mod git;
@@ -53,7 +54,7 @@ use serde_json::{json, Value};
 use state::{StepRecord, Store};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use workflow::{Access, DeviceInfo, Kind, Role, SimulatorKind, Step, Vendor, VerifyPlan, Workflow};
 
 /// Longest diff handed to a reviewer inline. The reviewer can read the rest.
@@ -2573,6 +2574,8 @@ impl Run<'_> {
         };
         let mut held = Vec::new();
         let mut env: Vec<(String, String)> = self.device_env();
+        // Where its flows run, for what is kept of those that fail.
+        let mut simulators_held: Vec<u32> = Vec::new();
         for name in &wanted {
             let size = self.config.pool(name);
             let who = self.holding(&step.name);
@@ -2592,6 +2595,7 @@ impl Run<'_> {
                     held.push(extra);
                     slots.push(slot);
                 }
+                simulators_held = slots.clone();
             }
             if slots.len() > 1 {
                 let list = slots.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
@@ -2627,13 +2631,16 @@ impl Run<'_> {
         if full && self.verify_plan == VerifyPlan::IssueFlowsThenAll {
             let runner = self.run_dir.join(format!("{stem}.flows-runner"));
             let exe = std::env::current_exe().context("finding this program, for the flows runner")?;
+            // It keeps what Maestro left for each flow that failed, in the run's folder.
+            let keep = self.run_dir.join(failed_flows::FOLDER).join(&stem);
             let script = format!(
-                "#!/bin/sh\nexec {} flows run --repo {} --issue {} --step {} --summary {} \"$@\"\n",
+                "#!/bin/sh\nexec {} flows run --repo {} --issue {} --step {} --summary {} --keep-failed {} \"$@\"\n",
                 util::sh_quote(&exe.display().to_string()),
                 util::sh_quote(&self.repo),
                 self.issue.number,
                 util::sh_quote(&step.name),
                 util::sh_quote(&summary.display().to_string()),
+                util::sh_quote(&keep.display().to_string()),
             );
             std::fs::write(&runner, script).with_context(|| format!("writing {}", runner.display()))?;
             std::fs::set_permissions(&runner, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -2659,9 +2666,21 @@ impl Run<'_> {
                 unset: vec!["FACTORY_SIMULATOR".to_string(), "FACTORY_FLOWS_RUNNER".to_string()],
             })
         };
+        // What Maestro left for a failed flow is kept in the run's folder,
+        // since the worktree goes once the issue merges. A red check's new
+        // flows fail on purpose, so nothing of theirs is kept.
+        let place = match simulators_held.as_slice() {
+            [slot] => format!("sim-{slot}"),
+            _ => "here".to_string(),
+        };
+        let since = SystemTime::now() - Duration::from_secs(1);
+        let said_before = std::fs::metadata(&summary).map_or(0, |meta| meta.len());
         let mut outcome = run(&command, &stdout, &stderr)?;
-        // The runner's lines, and the flows it found flaky.
+        // The runner's lines, and the flows it found flaky. A check the
+        // runner ran its flows for, which then wrote its lines, has its
+        // failed flows kept by the runner.
         let mut flaky: Vec<String> = Vec::new();
+        let by_runner = std::fs::metadata(&summary).map_or(0, |meta| meta.len()) > said_before;
         if let Ok(lines) = std::fs::read_to_string(&summary) {
             for line in lines.lines() {
                 println!("  {line}");
@@ -2669,6 +2688,9 @@ impl Run<'_> {
                     flaky.push(line.to_string());
                 }
             }
+        }
+        if !red && !by_runner {
+            self.keep_failed_flows(&stem, &step.name, since, &place, &summary);
         }
         let files = [None, None, Some(stdout.as_path()), Some(stderr.as_path())];
         self.record(step, &step.name, 1, if outcome.ok() { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
@@ -2687,7 +2709,9 @@ impl Run<'_> {
             let (again_out, again_err) = (self.run_dir.join(format!("{stem}-again.stdout.log")), self.run_dir.join(format!("{stem}-again.stderr.log")));
             // What the second try says is read from its own report only.
             let _ = std::fs::remove_file(self.worktree.join(flows::REPORT));
+            let since = SystemTime::now() - Duration::from_secs(1);
             outcome = run(&again, &again_out, &again_err)?;
+            self.keep_failed_flows(&format!("{stem}-again"), &step.name, since, &place, &summary);
             took += outcome.duration;
             let files = [None, None, Some(again_out.as_path()), Some(again_err.as_path())];
             self.record(step, &step.name, 2, if outcome.ok() { "pass" } else { "fail" }, Evidence { outcome: Some(&outcome), files, session: None, by: None })?;
@@ -2773,6 +2797,36 @@ impl Run<'_> {
         }
         println!("  {}: passed in {}", step.name, seconds(took));
         Ok(Outcome::Pass)
+    }
+
+    /// Keeps what Maestro left for each flow the report says failed, from a
+    /// check that ran its flows without the flows runner, in the run's
+    /// `failed-flows/<batch>`. Only a report and Maestro output written
+    /// since the check began count. The line that says where goes in the
+    /// run's log and in the step's flows summary log. Nothing about it
+    /// fails the check.
+    fn keep_failed_flows(&self, batch: &str, label: &str, since: SystemTime, place: &str, summary: &Path) {
+        let report = self.worktree.join(flows::REPORT);
+        let fresh = std::fs::metadata(&report).and_then(|meta| meta.modified()).is_ok_and(|at| at >= since);
+        let failed = if fresh { flows::failed_in_report(&std::fs::read_to_string(&report).unwrap_or_default()) } else { Vec::new() };
+        if failed.is_empty() {
+            return;
+        }
+        let wanted: Vec<failed_flows::Wanted> = failed_flows::stamps(&self.worktree.join(failed_flows::DEBUG), Some(since))
+            .into_iter()
+            .map(|(below, stamp)| failed_flows::Wanted { place: if below.is_empty() { place.to_string() } else { below }, stamp, flows: failed.clone() })
+            .collect();
+        let base = self.run_dir.join(failed_flows::FOLDER).join(batch);
+        let line = match failed_flows::keep(&base, label, &wanted, failed_flows::MOST) {
+            Ok(Some(line)) => line,
+            Ok(None) => format!("{label}: Maestro left no output under {} for the failed flows, so none was kept", failed_flows::DEBUG),
+            Err(e) => format!("{label}: could not keep Maestro's output of the failed flows: {e:#}"),
+        };
+        println!("  {line}");
+        let written = std::fs::OpenOptions::new().create(true).append(true).open(summary).and_then(|mut file| std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()));
+        if let Err(e) = written {
+            eprintln!("warning: could not write {}: {e}", summary.display());
+        }
     }
 
     /// The report `verify.sh` left, read for the flows of the device's
