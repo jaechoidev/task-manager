@@ -15,16 +15,34 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 printf '%s\n' "$*" >> "$STUB_LOG/maestro"
-device=""; out=""; flows=""
+device=""; out=""; debug=""; flows=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --device) device="$2"; shift 2 ;;
     --output) out="$2"; shift 2 ;;
-    --debug-output|--format|--shard-split) shift 2 ;;
+    --debug-output) debug="$2"; shift 2 ;;
+    --format|--shard-split) shift 2 ;;
     test) shift ;;
     *) flows="$flows $1"; shift ;;
   esac
 done
+# What Maestro leaves under its debug output: the run's own log, and a
+# folder for each flow with its log and a screenshot. With STUB_VIDEO, a
+# recording too.
+if [ -n "$debug" ]; then
+  run="$debug/.maestro/tests/2026-12-20_201304"
+  mkdir -p "$run"
+  echo "maestro on $device" > "$run/maestro.log"
+  for f in $flows; do
+    case "$f" in *.yaml) ;; *) continue ;; esac
+    stem=$(basename "$f" .yaml)
+    mkdir -p "$run/$stem/logs" "$run/$stem/screenshots" "$run/$stem/screen-hierarchy"
+    echo "$stem on $device" > "$run/$stem/logs/maestro.log"
+    echo "png" > "$run/$stem/screenshots/step-1-tap.png"
+    echo "{}" > "$run/$stem/screen-hierarchy/step-1-tap.json"
+    if [ -n "${STUB_VIDEO:-}" ]; then echo "video" > "$run/$stem/recording.mp4"; fi
+  done
+fi
 # With STUB_WATCH, each call notes whether that file exists as it starts.
 if [ -n "${STUB_WATCH:-}" ]; then
   if [ -e "$STUB_WATCH" ]; then seen=present; else seen=absent; fi
@@ -138,6 +156,15 @@ for f in $flows; do
 done
 mkdir -p "$debug"
 echo "ran on $device" > "$debug/maestro.log"
+run="$debug/.maestro/tests/2026-12-20_191401"
+mkdir -p "$run"
+echo "maestro on $device" > "$run/maestro.log"
+for f in $flows; do
+  stem=$(basename "$f" .yaml)
+  mkdir -p "$run/$stem/logs" "$run/$stem/screenshots"
+  echo "$stem on $device" > "$run/$stem/logs/maestro.log"
+  echo "png" > "$run/$stem/screenshots/step-1-tap.png"
+done
 code=0
 {
   echo "<?xml version='1.0' encoding='UTF-8'?>"
@@ -372,6 +399,48 @@ fn a_flow_that_fails_once_passes_on_its_rerun_here() {
     let history: serde_json::Value = serde_json::from_str(&fs::read_to_string(bench.path("home/flow-times/o__r.json")).unwrap()).unwrap();
     let passed: Vec<bool> = history["outcomes"][".maestro/b.yaml"].as_array().unwrap().iter().map(|outcome| outcome["passed"].as_bool().unwrap()).collect();
     assert_eq!(passed, [false, true], "{history}");
+}
+
+#[test]
+fn what_maestro_left_for_each_failed_attempt_is_kept() {
+    let bench = Bench::new("keep");
+    bench.history(PAST);
+    let summary = bench.path("summary.log");
+    let keep = bench.path("run/failed-flows/07-full-r1");
+    let args = ["--devices", "U1,U2", "--repo", "o/r", "--step", "full", "--summary", &summary.display().to_string(), "--keep-failed", &keep.display().to_string(), ".maestro"];
+    // An earlier run's output in a simulator's folder is not this run's.
+    let old = bench.path("repo/build/verify/debug/sim-1/.maestro/tests/2026-12-19_090000/a");
+    fs::create_dir_all(&old).unwrap();
+    // b fails once and passes on its rerun, c fails both times. a and d,
+    // on simulator 1, pass. b and c are on simulator 2.
+    let env = [("STUB_FLAKY", ".maestro/b.yaml"), ("STUB_FAIL", ".maestro/c.yaml"), ("STUB_VIDEO", "1")];
+    let (output, text) = bench.run(&args, &env);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(!old.exists(), "{text}");
+    // The first try of each, where both failed, and c's second try.
+    let again = if keep.join("again-1/c").is_dir() { "again-1" } else { "again-2" };
+    for file in ["sim-2/maestro.log", "sim-2/b/logs/maestro.log", "sim-2/b/screenshots/step-1-tap.png", "sim-2/b/screen-hierarchy/step-1-tap.json", "sim-2/c/logs/maestro.log"] {
+        assert!(keep.join(file).is_file(), "{file} was not kept: {text}");
+    }
+    assert!(keep.join(format!("{again}/c/logs/maestro.log")).is_file() && keep.join(format!("{again}/maestro.log")).is_file(), "{text}");
+    // Nothing of what passed: simulator 1, and b's second try.
+    assert!(!keep.join("sim-1").exists() && !keep.join("again-1/b").exists() && !keep.join("again-2/b").exists(), "{text}");
+    // Videos stay behind, and the list says so.
+    assert!(!keep.join("sim-2/b/recording.mp4").exists(), "{text}");
+    assert!(fs::read_to_string(keep.join("left-out.txt")).unwrap().contains("sim-2/b/recording.mp4"), "{text}");
+    // The summary log, which the engine copies into its own, says where, last.
+    let line = format!("full: kept Maestro's output of 3 failed flow attempts in {} ", keep.display());
+    let said = fs::read_to_string(&summary).unwrap();
+    let last = said.lines().last().unwrap_or_default();
+    assert!(last.starts_with(&line) && last.ends_with(". Left out 3 videos"), "{said}");
+    assert!(stdout(&output).contains(&line), "{text}");
+
+    // Without --keep-failed nothing is kept, as before.
+    let bench = Bench::new("keep-none");
+    bench.history(PAST);
+    let (output, text) = bench.run(FULL, &[("STUB_FAIL", ".maestro/c.yaml")]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(!text.contains("kept Maestro's output"), "{text}");
 }
 
 #[test]
@@ -815,12 +884,19 @@ fn a_real_failure_on_the_host_counts_once_it_fails_here_too() {
 #[test]
 fn a_real_failure_on_the_host_that_passes_here_is_flaky() {
     let bench = lent_bench("real-flaky");
-    let (output, text) = bench.run(FULL, &[("STUB_MAC_FAIL", ".maestro/c.yaml"), ("STUB_MAC_FAIL_TEXT", "Element not found: x")]);
+    let keep = bench.path("run/failed-flows/07-full");
+    let keep_arg = keep.display().to_string();
+    let args = [FULL, &["--keep-failed", &keep_arg]].concat();
+    let (output, text) = bench.run(&args, &[("STUB_MAC_FAIL", ".maestro/c.yaml"), ("STUB_MAC_FAIL_TEXT", "Element not found: x")]);
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(stdout(&output).contains("full: c failed, then passed on a rerun (flaky)\n"), "{text}");
     let report = bench.report();
     assert_eq!(report.matches("status=\"SUCCESS\"").count(), 4, "{report}");
     assert!(!report.contains("Element not found"), "{report}");
+    // What the MacBook's Maestro left for the failure is kept under its name.
+    assert!(keep.join("m-1/c/logs/maestro.log").is_file() && keep.join("m-1/c/screenshots/step-1-tap.png").is_file(), "{text}");
+    assert!(keep.join("m-1/maestro.log").is_file() && !keep.join("m-2").exists() && !keep.join("again-1").exists(), "{text}");
+    assert!(stdout(&output).contains(&format!("full: kept Maestro's output of 1 failed flow attempt in {} (", keep.display())), "{text}");
 }
 
 #[test]

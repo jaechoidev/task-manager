@@ -1,7 +1,8 @@
 //! Runs one child process with a time limit.
 //!
 //! Each child gets its own process group, so a hung agent is killed together
-//! with everything it started.
+//! with everything it started. A keeper ends that group too when this
+//! process dies first, however it dies: see `Keeper`.
 //!
 //! A child's limit can grow while it runs, by the time it spends waiting on
 //! something that is not its own work: see `Extra`.
@@ -11,7 +12,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -114,6 +115,77 @@ impl Extra {
     }
 }
 
+/// What a keeper runs, with the child's process group as `$1`. It waits on
+/// its pipe. `done` means the child ended while the engine lived, and it
+/// leaves. The pipe closing without it means the engine died, and it ends
+/// the group: TERM, then KILL if anything of it is left after 5 s.
+const KEEP: &str = r#"read -r said
+[ "$said" = done ] && exit 0
+kill -TERM -- "-$1" 2>/dev/null || exit 0
+n=0
+while [ "$n" -lt 10 ]; do
+  sleep 0.5
+  kill -0 -- "-$1" 2>/dev/null || exit 0
+  n=$((n + 1))
+done
+kill -KILL -- "-$1" 2>/dev/null
+exit 0"#;
+
+/// Ends a child's process group if this process dies while the child runs.
+///
+/// The child's own group lets its timeout end all of it, and also keeps it
+/// out of reach of what ends this process: launchd ending the service's
+/// group on a restart, Ctrl-C in a terminal, a SIGKILL or a crash. Left
+/// alone, a check's `verify.sh` and the Maestro under it would go on driving
+/// a simulator another run now holds. The keeper is a shell in a group of
+/// its own, so it outlives this process, reading a pipe only this process
+/// holds open. The system closes that pipe when this process dies, and the
+/// keeper ends the group. Nothing has to run in this process for that.
+struct Keeper {
+    shell: Option<Child>,
+    pipe: Option<ChildStdin>,
+}
+
+impl Keeper {
+    /// Starts a keeper for the group `pgid`. None when it could not start:
+    /// the child then runs as it did before keepers.
+    fn watch(pgid: u32) -> Option<Keeper> {
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", KEEP, "factory-keeper", &pgid.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .ok()?;
+        let pipe = shell.stdin.take();
+        Some(Keeper { shell: Some(shell), pipe })
+    }
+
+    /// The child has ended here, and the keeper leaves its group alone.
+    fn release(mut self) {
+        if let Some(mut pipe) = self.pipe.take() {
+            let _ = pipe.write_all(b"done\n");
+        }
+        if let Some(mut shell) = self.shell.take() {
+            let _ = shell.wait();
+        }
+    }
+}
+
+impl Drop for Keeper {
+    /// Dropped without `release`, as when waiting on the child failed, the
+    /// child is left to the keeper, which ends its group.
+    fn drop(&mut self) {
+        drop(self.pipe.take());
+        if let Some(mut shell) = self.shell.take() {
+            std::thread::spawn(move || {
+                let _ = shell.wait();
+            });
+        }
+    }
+}
+
 fn signal_group(pgid: u32, signal: &str) {
     // `kill -TERM -- -<pgid>` signals every process in the group. The kill
     // after the grace finds an empty group when everything ended on TERM,
@@ -153,6 +225,7 @@ pub fn run_with(spec: &Spec, stop: &dyn Fn() -> bool, extra: &Extra) -> Result<O
     let started = Instant::now();
     let mut child = command.spawn().with_context(|| format!("starting {}", spec.program))?;
     let pgid = child.id();
+    let keeper = Keeper::watch(pgid);
 
     // Written from a thread so a child that reads slowly can't block the timer.
     let writer = spec.stdin.map(|text| {
@@ -185,6 +258,11 @@ pub fn run_with(spec: &Spec, stop: &dyn Fn() -> bool, extra: &Extra) -> Result<O
     };
     if let Some(writer) = writer {
         let _ = writer.join();
+    }
+    // Ended while this process lives: what is left of the group, if
+    // anything, stays as it did before keepers.
+    if let Some(keeper) = keeper {
+        keeper.release();
     }
 
     Ok(Outcome { exit_code: status.code(), timed_out, duration: started.elapsed() })
@@ -299,6 +377,85 @@ mod tests {
         most.wait();
         let outcome = run_with(&spec(&dir, &["-c", "sleep 30"], None, &out, &err, 1), &|| false, &most).unwrap();
         assert!(outcome.timed_out && outcome.duration < Duration::from_secs(10), "{outcome:?}");
+    }
+
+    /// Whether a process is still at work: it exists and has not ended.
+    fn at_work(pid: &str) -> bool {
+        let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+        let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    /// The engine that `a_dead_engine_leaves_no_child_behind` kills: it runs
+    /// a child that starts one of its own and waits. With
+    /// `FACTORY_PROC_KILLED_STUBBORN`, both ignore TERM. Does nothing when
+    /// run as a test of its own.
+    #[test]
+    fn engine_that_gets_killed() {
+        let Some(dir) = std::env::var_os("FACTORY_PROC_KILLED_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let (out, err) = (dir.join("out"), dir.join("err"));
+        let trap = if std::env::var_os("FACTORY_PROC_KILLED_STUBBORN").is_some() { "trap '' TERM; " } else { "" };
+        let script = format!("{trap}sleep 120 & echo $! > pid.part && mv pid.part pid; wait");
+        let _ = run(&spec(&dir, &["-c", &script], None, &out, &err, 120));
+    }
+
+    #[test]
+    fn a_dead_engine_leaves_no_child_behind() {
+        // SIGTERM is how launchd ends the service, SIGKILL how `factory stop`
+        // ends a run. Neither gives this process a chance to clean up. A child
+        // that ignores TERM is killed once the grace is over.
+        for (signal, stubborn) in [("-TERM", false), ("-KILL", false), ("-KILL", true)] {
+            let dir = std::env::temp_dir().join(format!("factory-proc-killed{signal}-{stubborn}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut engine = Command::new(std::env::current_exe().unwrap());
+            if stubborn {
+                engine.env("FACTORY_PROC_KILLED_STUBBORN", "1");
+            }
+            let mut engine = engine
+                .args(["--exact", "engine::proc::tests::engine_that_gets_killed", "--test-threads=1"])
+                .env("FACTORY_PROC_KILLED_DIR", &dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = dir.join("pid");
+            let started = Instant::now();
+            while !pid.exists() && started.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let grandchild = std::fs::read_to_string(&pid).unwrap_or_default().trim().to_string();
+            assert!(!grandchild.is_empty() && at_work(&grandchild), "the child never started its own ({signal}, stubborn: {stubborn})");
+            Command::new("/bin/kill").args([signal, &engine.id().to_string()]).status().unwrap();
+            engine.wait().unwrap();
+            // The keeper ends the group as soon as the engine is gone.
+            let ended = Instant::now();
+            while at_work(&grandchild) && ended.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let alive = at_work(&grandchild);
+            if alive {
+                let _ = Command::new("/bin/kill").args(["-KILL", &grandchild]).status();
+            }
+            assert!(!alive, "process {grandchild} outlived an engine ended with {signal} (stubborn: {stubborn})");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_child_that_ends_while_the_engine_lives_keeps_what_it_left_running() {
+        let dir = std::env::temp_dir();
+        let out = dir.join(format!("factory-proc-{}-e.out", std::process::id()));
+        let err = dir.join(format!("factory-proc-{}-e.err", std::process::id()));
+        // Its keeper is told the child ended, and leaves its group alone, as
+        // before keepers.
+        assert!(run(&spec(&dir, &["-c", "sleep 30 > /dev/null 2>&1 & echo $!"], None, &out, &err, 5)).unwrap().ok());
+        let left = std::fs::read_to_string(&out).unwrap().trim().to_string();
+        std::thread::sleep(Duration::from_millis(1500));
+        let alive = at_work(&left);
+        let _ = Command::new("/bin/kill").args(["-KILL", &left]).status();
+        assert!(alive, "process {left} was ended though the engine lives");
     }
 
     #[test]

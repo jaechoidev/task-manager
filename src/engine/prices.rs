@@ -57,7 +57,9 @@ impl Prices {
     ///   times as much.
     /// - Z.ai: https://docs.z.ai/guides/overview/pricing
     /// - OpenAI: https://developers.openai.com/api/docs/pricing, short context,
-    ///   and https://openai.com/index/introducing-gpt-6-2-astra-sol/
+    ///   and https://openai.com/index/introducing-gpt-6-2-astra-sol/.
+    ///   gpt-6.3-astra was read there on 2026-12-20. Its price is for prompts
+    ///   up to 272,000 input tokens.
     ///
     /// Writing to a cache costs more than plain input, but a call's counts
     /// don't tell writes apart, so an estimate for Claude runs low.
@@ -74,6 +76,7 @@ impl Prices {
                 ("gpt-6.1-sol", price(2.0, 0.1, 10.0)),
                 ("gpt-6.2-sol", price(2.0, 0.1, 10.0)),
                 ("gpt-6.2-astra", price(8.0, 0.4, 40.0)),
+                ("gpt-6.3-astra", price(8.0, 0.4, 40.0)),
             ],
             &[
                 ("claude/opus", "claude-opus-5-5"),
@@ -208,5 +211,16 @@ mod tests {
         for tier in ["claude/opus", "claude/sonnet", "claude/haiku"] {
             assert!(defaults.aliases.contains_key(tier), "no alias for {tier}");
         }
+    }
+
+    #[test]
+    fn each_astra_has_its_own_price() {
+        let defaults = Prices::defaults();
+        let astra = Price { input: 8.0, cached: 0.4, output: 40.0 };
+        assert_eq!(defaults.for_call("chatgpt", Some("gpt-6.3-astra"), None), Some(astra));
+        assert_eq!(defaults.for_call("codex", None, Some("gpt-6.3-astra-20261210")), Some(astra));
+        // The older one keeps its own entry.
+        assert_eq!(defaults.for_call("chatgpt", Some("gpt-6.2-astra"), None), Some(astra));
+        assert!(defaults.models.contains_key("gpt-6.2-astra") && defaults.models.contains_key("gpt-6.3-astra"));
     }
 }

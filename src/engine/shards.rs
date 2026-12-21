@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::config::{Config, RemoteHost};
+use super::failed_flows::{self, Wanted};
 use super::remote::{self, Manifest, Probe, ShareClock, SlotFlows, Status};
 use super::workflow::SimulatorKind;
 use super::{flows, lock, state, util};
@@ -471,6 +472,9 @@ pub struct RunFlows {
     pub step: Option<String>,
     /// A file the summary line is appended to, for the engine's own log.
     pub summary: Option<PathBuf>,
+    /// Where to keep what Maestro left for each failed flow attempt, in the
+    /// run's `failed-flows` folder. Without it nothing is kept.
+    pub keep_failed: Option<PathBuf>,
     /// Flow files, or directories of them.
     pub flows: Vec<String>,
 }
@@ -662,6 +666,11 @@ struct Shard {
     name: String,
     /// `here`, or the lent Mac's name, for the history.
     host: String,
+    /// Where it ran, as the folder of its debug output names it: `sim-2`,
+    /// `rerun-2`, `again-2` or `m-1`.
+    place: String,
+    /// Maestro's debug output for it.
+    debug: PathBuf,
     flows: Vec<String>,
     /// Its JUnit report, when it left one.
     report: Option<String>,
@@ -724,18 +733,21 @@ fn run_here(opts: &RunFlows, lists: &[Vec<String>], shard_dir: &Path, pass: Pass
             Pass::Lost => (shard_dir.join(format!("rerun-{n}.xml")), format!("rerun-{n}"), format!("[rerun {n}] "), format!("simulator {n}'s rerun")),
             Pass::Again => (shard_dir.join(format!("again-{n}.xml")), format!("again-{n}"), format!("[again {n}] "), format!("simulator {n}'s second try")),
         };
+        // An earlier run's output must not be kept as this run's.
+        let debug_dir = opts.debug_output.join(&debug);
+        let _ = std::fs::remove_dir_all(&debug_dir);
         let mut child = Command::new("maestro")
             .args(["--device", &opts.devices[i], "test", "--format", "junit", "--output"])
             .arg(&output)
             .arg("--debug-output")
-            .arg(opts.debug_output.join(debug))
+            .arg(&debug_dir)
             .args(list)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("starting maestro")?;
         let relays = [relay(child.stdout.take(), prefix.clone(), false), relay(child.stderr.take(), prefix.clone(), true)];
-        running.push((child, relays, output, prefix, Shard { name, host: HERE.to_string(), flows: list.clone(), report: None, exit: String::new() }));
+        running.push((child, relays, output, prefix, Shard { name, host: HERE.to_string(), place: debug, debug: debug_dir, flows: list.clone(), report: None, exit: String::new() }));
     }
     let mut shards = Vec::new();
     for (mut child, relays, output, prefix, mut shard) in running {
@@ -1044,7 +1056,8 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             std::fs::write(shard_dir.join(format!("{host}-{n}.xml")), &report).with_context(|| format!("writing {host}'s report for simulator {n}"))?;
             let debug = opts.debug_output.join(format!("{host}-{n}"));
             let _ = std::fs::remove_dir_all(&debug);
-            let _ = std::fs::rename(from.join("debug"), &debug);
+            // Left in the share's folder when it can't be moved.
+            let debug = if std::fs::rename(from.join("debug"), &debug).is_ok() { debug } else { from.join("debug") };
             let found = cases(&report);
             for case in found.iter().filter(|case| !case.passed) {
                 match driver_lost(case, &flows, &cwd) {
@@ -1064,7 +1077,7 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             }
             let exit = status.slots.iter().find(|done| done.slot == n).map_or("unknown".to_string(), |done| done.exit.clone());
             lent_reports.push(report.clone());
-            shards.push(Shard { name: format!("{host}'s simulator {n}"), host: host.clone(), flows: slot.flows.clone(), report: Some(report), exit });
+            shards.push(Shard { name: format!("{host}'s simulator {n}"), host: host.clone(), place: format!("{host}-{n}"), debug, flows: slot.flows.clone(), report: Some(report), exit });
         }
         if let Some(line) = busy_note(label, host, &status, failed_for_real) {
             note(opts, &line)?;
@@ -1125,7 +1138,48 @@ pub fn run_flows(opts: &RunFlows) -> Result<bool> {
             note(opts, &format!("{label}: {} left no result (maestro exit {}), so {} didn't run: {}", shard.name, shard.exit, plural(none.len(), "flow"), none.join(", ")))?;
         }
     }
+    // Last, so the summary log ends with where to look. Keeping it never
+    // fails the run.
+    if let Some(base) = &opts.keep_failed {
+        let all: Vec<&Shard> = shards.iter().chain(&reruns).chain(&again).collect();
+        match failed_flows::keep(base, label, &wanted_output(&all, &flows, &cwd), failed_flows::MOST) {
+            Ok(Some(line)) => note(opts, &line)?,
+            Ok(None) => {}
+            Err(e) => note(opts, &format!("{label}: could not keep Maestro's output of the failed flows: {e:#}"))?,
+        }
+    }
     Ok(passed)
+}
+
+/// The name Maestro gives a flow: its `name:`, or else its file name
+/// without the extension.
+fn maestro_name(flow: &str, cwd: &Path) -> String {
+    std::fs::read_to_string(cwd.join(flow)).ok().and_then(|text| flows::flow_name(&text)).unwrap_or_else(|| flow_label(flow).to_string())
+}
+
+/// What Maestro left that is worth keeping, by shard: the flows its report
+/// says failed, a lent Mac's lost driver too, and the flows it left no
+/// result for, as when its simulator died. A shard whose flows all passed
+/// has nothing worth keeping.
+fn wanted_output(shards: &[&Shard], flows: &[String], cwd: &Path) -> Vec<Wanted> {
+    let mut wanted = Vec::new();
+    for shard in shards {
+        let found = shard.report.as_deref().map(cases).unwrap_or_default();
+        let mut names: Vec<String> = found.iter().filter(|case| !case.passed).map(|case| case.name.clone()).collect();
+        for flow in &shard.flows {
+            if !found.iter().any(|case| file_of(case, flows, cwd).as_deref() == Some(flow.as_str())) {
+                names.push(maestro_name(flow, cwd));
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        for (below, stamp) in failed_flows::stamps(&shard.debug, None) {
+            let place = if below.is_empty() { shard.place.clone() } else { format!("{}/{below}", shard.place) };
+            wanted.push(Wanted { place, stamp, flows: names.clone() });
+        }
+    }
+    wanted
 }
 
 #[cfg(test)]
@@ -1544,7 +1598,7 @@ mod tests {
                 .collect();
             format!("<testsuites><testsuite name=\"Test Suite\">{body}</testsuite></testsuites>")
         });
-        Shard { name: "simulator 1".into(), host: HERE.into(), flows: Vec::new(), report, exit: "1".into() }
+        Shard { name: "simulator 1".into(), host: HERE.into(), place: "sim-1".into(), debug: PathBuf::new(), flows: Vec::new(), report, exit: "1".into() }
     }
 
     /// The first pass, where after-drop failed and launch passed, then the
