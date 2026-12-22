@@ -5,7 +5,12 @@
 //! - A change blocks only when it is tied to a criterion, an anti-goal, or a
 //!   regression the change introduces. Any other change is a suggestion.
 //! - A person check never blocks, unless it asks the developer for code. Then
-//!   it is a change.
+//!   it is a change. It asks for code with a phrase such as "the developer
+//!   should" or "add a test", or with a sentence that starts with a verb such
+//!   as "rename" and names code: a source path, a backticked name, a call such
+//!   as `reset()`, or a word such as "function". In an item that opens with a
+//!   source path, as a change does, the sentence needn't name code. A step for
+//!   a person, such as "Then change a drink's amount on Today", names none.
 //! - A suggestion never blocks.
 //!
 //! A reviewer from before kinds lists plain text. Its items count as they
@@ -48,10 +53,10 @@ pub enum Kind {
     Suggestion,
 }
 
-/// Words a sentence asking the developer for code starts with. A person
-/// check with such a sentence asks for code, so it is a change. None of them
-/// is how a person's check on a device starts, such as "compare", "open" or
-/// "check".
+/// Words a sentence asking the developer for code starts with. A person's
+/// steps on a device start with some of them too, such as "add a drink" or
+/// "change its amount", so such a sentence asks for code only when it names
+/// code.
 const CODE_VERBS: &[&str] = &[
     "add", "adjust", "change", "delete", "extract", "fix", "gate", "guard", "implement", "move", "preserve", "refactor", "remove", "rename",
     "replace", "require", "rewrite", "store", "suppress", "update", "wrap", "write",
@@ -59,6 +64,24 @@ const CODE_VERBS: &[&str] = &[
 
 /// Phrases that ask the developer for code wherever they stand in a sentence.
 const CODE_PHRASES: &[&str] = &["the developer should", "the developer must", "add a test", "add tests", "add a regression test", "add regression tests", "add coverage"];
+
+/// Folders a path in a project's code starts with.
+const CODE_ROOTS: &[&str] = &["sources/", "shared/", "tests/", "src/", ".maestro/"];
+
+/// Extensions of a file in a project's code. Not any extension: an
+/// accessibility ID such as `today.add` reads as a file name too.
+const CODE_EXTENSIONS: &[&str] = &[
+    "swift", "rs", "cpp", "hpp", "metal", "sh", "md", "yaml", "yml", "json", "toml", "plist", "pbxproj", "xcconfig", "entitlements", "strings",
+    "xcstrings", "storyboard", "xib",
+];
+
+/// Words only code has. Not "type", "file" or "test": a person sets Dynamic
+/// Type, picks File › Add Images… and runs a test on a device.
+const CODE_WORDS: &[&str] = &[
+    "function", "functions", "method", "methods", "property", "properties", "variable", "variables", "parameter", "parameters", "initializer",
+    "closure", "struct", "enum", "protocol", "class", "unit test", "unit tests", "ui test", "ui tests", "test case", "test cases", "test target",
+    "view model",
+];
 
 impl Item {
     pub fn text(&self) -> &str {
@@ -137,21 +160,75 @@ impl Item {
     }
 }
 
-/// Whether text asks the developer to change code: a sentence that starts
-/// with a code verb, or a phrase such as "add a test" anywhere.
+/// Whether text asks the developer to change code: a phrase such as "add a
+/// test" anywhere, or a sentence that starts with a code verb and names code.
+/// In text that opens with a path, as a change does, the sentence needn't.
 pub fn asks_for_code(text: &str) -> bool {
     let lower = text.to_lowercase();
     if CODE_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
         return true;
     }
-    lower.split(['.', ':', ';', '!', '?', '\n']).any(|sentence| {
+    let heading = lower.split_whitespace().next().is_some_and(path);
+    sentences(&lower).into_iter().any(|sentence| {
         let mut words = sentence.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()));
         let first = match words.next() {
             Some("please") | Some("then") | Some("also") => words.next(),
             other => other,
         };
-        first.is_some_and(|word| CODE_VERBS.contains(&word))
+        first.is_some_and(|word| CODE_VERBS.contains(&word)) && (heading || names_code(sentence))
     })
+}
+
+/// The sentences of text. A stop, a colon, a semicolon, `!` or `?` ends one
+/// only before a space, so `JarView.swift:12` stays whole. So does a line end.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut list = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, next)| next);
+        if c == '\n' || (".:;!?".contains(c) && next.is_none_or(char::is_whitespace)) {
+            list.push(&text[start..at]);
+            start = at + c.len_utf8();
+        }
+    }
+    list.push(&text[start..]);
+    list
+}
+
+/// Whether a lowercased sentence names code: a backticked name, a call such
+/// as `reset()` or `save(_:)`, a path, or a word only code has.
+fn names_code(sentence: &str) -> bool {
+    if sentence.contains('`') || call(sentence) || sentence.split_whitespace().any(path) {
+        return true;
+    }
+    let words = sentence.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let words = format!(" {words} ");
+    CODE_WORDS.iter().any(|word| words.contains(&format!(" {word} ")))
+}
+
+/// Whether a sentence has a call: a name right before brackets that are
+/// empty or hold argument labels, as in `reset()` or `save(_:)`. Not
+/// "drink(s)".
+fn call(sentence: &str) -> bool {
+    sentence.match_indices('(').any(|(at, _)| {
+        let named = sentence[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let args = sentence[at + 1..].find(')').map(|end| &sentence[at + 1..at + 1 + end]);
+        named && args.is_some_and(|args| args.is_empty() || args.ends_with(':'))
+    })
+}
+
+/// Whether a lowercased word is a path in the code: it starts with a code
+/// folder, such as `sources/`, or names a file with a code extension, such
+/// as `jarview.swift:12`. Not "today/days" or "9 a.m.".
+fn path(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)));
+    let word = word.split(':').next().unwrap_or("").trim_end_matches('.');
+    if CODE_ROOTS.iter().any(|root| word.starts_with(root)) {
+        return true;
+    }
+    let name = word.rsplit('/').next().unwrap_or("");
+    name.rsplit_once('.').is_some_and(|(stem, extension)| stem.len() > 1 && CODE_EXTENSIONS.contains(&extension))
 }
 
 /// Whether a criterion line says the criterion is unmet.
@@ -236,7 +313,7 @@ mod tests {
             assert!(!regression_only(tie), "{tie}");
         }
         // A person check that asks for code, or a plain-text item, names no tie.
-        assert!(!marked("person_check", "Preserve the original Undo expiration.", header).regression("changes"));
+        assert!(!marked("person_check", "Sources/UI/Home/HomeView.swift:107: Preserve the original Undo expiration.", header).regression("changes"));
         assert!(!Item::Text("Sources/A.swift: rename the constant".into()).regression("changes"));
         assert!(!marked("suggestion", "Move the alert", header).regression("changes"));
     }
@@ -260,6 +337,48 @@ mod tests {
         ] {
             assert_eq!(marked("person_check", text, "").sort("changes"), (Kind::Change, Some("it asks the developer for code, so it is a change")), "{text}");
         }
+    }
+
+    #[test]
+    fn a_person_check_asks_for_code_only_with_a_sentence_that_names_code() {
+        // #175: an approved review's checks, steps on an iPhone that start
+        // with "change" and "delete". The third sentence names unit tests but
+        // asks for nothing.
+        for text in [
+            "A person should, on an iPhone, add a drink on Today, switch to Jar and confirm its stones visibly drop in from the top after the tab appears. Then change a drink's amount, delete a drink and change a logged drink's drink on Today or Days, and confirm on return to Jar that stones are added, lift out and recolour in place. No flow covers this, and the unit tests exercise only JarSimulation, not the tab wiring.",
+            "A person should repeat the add-then-switch check with Reduce Motion on and confirm the jar shows the settled new pile shortly after returning, without a flash of an empty jar.",
+            "On an iPhone, add a drink on Today. Then change its amount, delete it and move between Today/Days.",
+            "Then change the Dynamic Type size and confirm the jar still fits.",
+            "Add images through File › Add Images… on a Mac and confirm the board shows them.",
+            "Then add a drink with today.add at 9 a.m. Then delete it from days.shelf.day.",
+            "Then delete the drink(s) and confirm the jar empties.",
+            "A person should compare the jar in Sources/UI/Jar/JarView.swift:40-80 on an iPad. Then add a drink and confirm the stones settle.",
+        ] {
+            assert_eq!(marked("person_check", text, "").sort("approve"), (Kind::PersonCheck, None), "{text}");
+        }
+        for text in [
+            "A person should check the jar on an iPhone. Then rename `JarView.reset()` in Sources/UI/Jar/JarView.swift.",
+            "A person should check the jar. Then update Sources/UI/Jar/JarView.swift:40 so the stones drop in.",
+            "A person should check the jar. Move the timer into JarSimulation.swift.",
+            "A person should check the jar. Then wrap reset() in a transaction.",
+            "A person should check the jar. Extract the drop into a function.",
+            "A person should check the jar. Update the unit-tests for the drop.",
+            "A person should check the flow. Then fix .maestro/0.4.0_tabs_days_tab.yaml so it runs on Sundays.",
+        ] {
+            assert_eq!(marked("person_check", text, "").sort("approve"), (Kind::Change, Some("it asks the developer for code, so it is a change")), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_ends_before_a_space_and_a_path_needs_a_code_folder_or_extension() {
+        assert_eq!(sentences("a. Sources/A.swift:12: b; c\nd"), vec!["a", " Sources/A.swift:12", " b", " c", "d"]);
+        for word in ["sources/ui/jar/jarview.swift:40-80,", "(shared/health/healthsync.swift:103)", "tests/ui/home/", "jarview.swift.", "readme.md", ".maestro/flow.yaml"] {
+            assert!(path(word), "{word}");
+        }
+        for word in ["today/days", "a.m.", "today.add", "e.g.", "drink's", "photo.jpg", "iphone/ipad"] {
+            assert!(!path(word), "{word}");
+        }
+        assert!(call("wrap reset() in it") && call("call save(_:) once") && !call("the drink(s)") && !call("on ipados 26 (the drop path)"));
     }
 
     #[test]
